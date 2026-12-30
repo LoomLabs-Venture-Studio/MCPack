@@ -44,6 +44,7 @@ import { canPromptHold, heldHoldOf, holdIdOfState, holdPromptResult, mintHoldPro
 import type { HoldPromptCall, ServedProtocol } from './holds/mrtr.js';
 import { createApprovalQueue } from './approvals/queue.js';
 import type { ApprovalQueue } from './approvals/queue.js';
+import { deadLetterRolesOf } from './approvals/dead-letter.js';
 import type { ProofVerifier } from './approvals/dead-letter.js';
 import { createRunner } from './approvals/run.js';
 import type { RunContext } from './approvals/run.js';
@@ -465,7 +466,8 @@ export interface Gate {
    * (`hold.upstream_changed`, `plan.upstream_changed`), and every `v: 1` call hold `pending` or `approved` (`hold.legacy`), `v: 1` plan hold `pending` and `v: 1`
    * plan not closed (`plan.legacy`), each with its record and its person's limits given back, one batch each; one whose
    * record can't be made, since a key changed, ends without either. Holds `executing` or `uncertain` are left to
-   * settle. Rejects when a batch is refused for a reason other than another copy having ended the record, and with what
+   * settle. It also counts what it leaves but the rulebook in force blocks: items made under another one, and dead letters
+   * that no role may settle (an enforcing copy only). Rejects when a batch is refused for a reason other than another copy having ended the record, and with what
    * `stopIfSuperseded` throws once this copy has read a higher configuration generation.
    */
   legacyPass(stopIfSuperseded?: () => void): Promise<LegacyReport>;
@@ -1741,7 +1743,12 @@ export function createGate(opts: GateOptions): Gate {
       }
       return expired;
     },
-    legacyPass: (stopIfSuperseded) => runLegacyPass({ store, holds: holdStore, now, binding: binding(), stopIfSuperseded }),
+    legacyPass: (stopIfSuperseded) =>
+      runLegacyPass({
+        store, holds: holdStore, now, binding: binding(), stopIfSuperseded,
+        // A watch copy approves and settles nothing and refuses no call, so its rulebook blocks nothing either.
+        ...(mode === 'watch' ? {} : { rules: { policyHash: policy, deadLetterRoles: (tool: string) => deadLetterRolesOf(rulebook, tool) } }),
+      }),
     async openCreatedAfter(at) {
       const after = (record: { readonly createdAt?: unknown; readonly expiresAt?: unknown }): boolean =>
         typeof record.createdAt === 'number' && record.createdAt > at && typeof record.expiresAt === 'number' && record.expiresAt > at;

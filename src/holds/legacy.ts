@@ -17,6 +17,10 @@
  * given back, and counted ({@link LegacyReport.unrecorded}): refusing would refuse every start. That is asked of the item
  * and the keys, before anything is built; any other failure still refuses the start.
  *
+ * **What it leaves but the rulebook blocks** (21D). An item made under another rulebook ends nothing and changes nothing:
+ * with that rulebook back it can be used again, until it expires. The pass counts such items in the scan it makes anyway
+ * ({@link LegacyReport.blocked}), and the dead letters that no role may settle ({@link LegacyReport.unsettleable}).
+ *
  * **Several copies.** Once this copy's `writer` record is on disk, no copy of an older generation can create or approve
  * a hold or a plan (the generation fence), so one pass sees them all. A copy that reads a still newer generation during
  * its pass ends nothing more ({@link LegacyPassOptions.stopIfSuperseded}). A hold, or a plan ended without a
@@ -50,19 +54,22 @@
 import { randomBytes } from 'node:crypto';
 import { SealOpenError } from '../crypto/seal.js';
 import { parseKeyedDigest } from '../journal/format.js';
+import type { Digest } from '../crypto/digest.js';
 import type { UpstreamBinding } from '../manifest/fingerprint.js';
 import { giveBack, USER_ADMISSION_PREFIX, WATCH_USER_ADMISSION_PREFIX } from '../plans/admission.js';
 import type { AdmissionReturn, UserAdmission } from '../plans/admission.js';
 import { admissionKeyOfPerson } from '../plans/plan-store.js';
 import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
+import { underAnotherRulebook } from '../rulebook/validate.js';
 import { buildCallerEvidence, withRecords } from '../state/records.js';
 import type { EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
+import { deadLetterEnded } from './hold-store.js';
 import type { CallHoldRecord, EndReason, HoldStore } from './hold-store.js';
 
 /** Compare-and-set tries for one record: another copy or an approver changing it meanwhile re-reads it. */
 const ATTEMPTS = 8;
 
-/** What was ended with a record for one reason, by kind. @since v2.0 (Phase 21) */
+/** How many items of each kind: those ended with a record for one reason, or those the rulebook blocks. @since v2.0 (Phase 21) */
 export interface EndedCounts {
   readonly holds: number;
   readonly planHolds: number;
@@ -75,12 +82,16 @@ export const NONE_ENDED: EndedCounts = Object.freeze({ holds: 0, planHolds: 0, p
 /**
  * What the pass ended: what an earlier build wrote and, when there was any, what was made for another tool server or
  * credential, and how many of either kind it ended without a record of their own ({@link canRecord}), counted only there.
+ * And what it left: `blocked`, the items that wait or are open but were made under another rulebook, and `unsettleable`, the
+ * dead letters within their retention that no role may settle. Each only when there was any.
  *
  * @since v2.0 (Phase 21)
  */
 export interface LegacyReport extends EndedCounts {
   readonly changed?: EndedCounts;
   readonly unrecorded?: number;
+  readonly blocked?: EndedCounts;
+  readonly unsettleable?: number;
 }
 
 /** A record the pass reads: `hold/` holds call holds and plan holds, `plan/` plans. */
@@ -92,16 +103,21 @@ export const kindOf = (record: StoredItem): keyof EndedCounts => (!('kind' in re
 /** The stored plans by their IDs, whatever their status, for {@link endReason}. A plan's tools and binding never change. */
 export type PlansById = ReadonlyMap<string, PlanRecord>;
 
+/** Whether somebody can still approve or use an item: it waits for its approver, or is an approved plan, and hasn't expired. */
+function isOpen(record: StoredItem, now: number): boolean {
+  const kind = kindOf(record);
+  // 'approved' is still usable for a plan; for a call hold only a `v: 1` record could say it.
+  const live = record.status === 'pending' || (record.status === 'approved' && (kind === 'plans' || (kind === 'holds' && record.v === 1)));
+  return live && now < record.expiresAt;
+}
+
 /**
  * Why a startup ends a stored item, or undefined when it leaves it: nobody can use it any more (decided, running,
  * uncertain, final or past its expiry), or it is this copy's own. An earlier build's item is asked first. A held call is
  * compared through its plan too, which `plans` has.
  */
 export function endReason(record: StoredItem, now: number, binding: UpstreamBinding | undefined, plans: PlansById): EndReason | undefined {
-  const kind = kindOf(record);
-  // 'approved' is still usable for a plan; for a call hold only a `v: 1` record could say it.
-  const live = record.status === 'pending' || (record.status === 'approved' && (kind === 'plans' || (kind === 'holds' && record.v === 1)));
-  if (!live || now >= record.expiresAt) return undefined;
+  if (!isOpen(record, now)) return undefined;
   if (record.v === 1) return 'legacy';
   const plan = 'planId' in record && record.kind === 'call' && record.planId !== null ? plans.get(record.planId) : undefined;
   const compared = binding?.compare(record, plan) ?? 'same';
@@ -237,6 +253,14 @@ export async function itemEnd(from: EndSource, key: string, version: number, rec
   });
 }
 
+/** What the rulebook in force decides about the items the pass leaves. */
+export interface RulesInForce {
+  /** Its hash; the hash of null for a risk engine without a rulebook. */
+  readonly policyHash: Digest;
+  /** The roles that may act on a tool's dead letters. */
+  readonly deadLetterRoles: (tool: string) => readonly string[];
+}
+
 /** What {@link runLegacyPass} reads and writes through. */
 export interface LegacyPassOptions {
   /** The gate's store: its commits carry the upstream stamp, D9 and the evidence profile. */
@@ -246,6 +270,11 @@ export interface LegacyPassOptions {
   readonly now: () => number;
   /** This copy's upstreams; default none: only `v: 1` items end. */
   readonly binding?: UpstreamBinding | undefined;
+  /**
+   * Counts what these rules block. Default none, for a watch copy: it approves and settles nothing whatever its rulebook
+   * says, and refuses no call for its plan.
+   */
+  readonly rules?: RulesInForce | undefined;
   /**
    * Throws the start's refusal once this copy has read a higher configuration generation. Asked after every read and
    * every commit, since not every batch is fenced: past it, an item may be the newer generation's. Default never.
@@ -259,12 +288,12 @@ export interface LegacyPassOptions {
  * limits in it: a crash leaves every item untouched or ended whole, and the
  * next start ends the rest. A record another copy ended first (or an approver
  * decided) is read again and judged as it is now. Resolves with what this copy
- * ended; throws when a batch is refused for any other reason (D9, a failed
+ * ended, and what it left that the rules in force block, as the scan found it; throws when a batch is refused for any other reason (D9, a failed
  * journal), an end can't be built or a newer generation started, so a copy
  * never serves with a hold or plan it could not end.
  */
 export async function runLegacyPass(options: LegacyPassOptions): Promise<LegacyReport> {
-  const { store, holds, now, binding } = options;
+  const { store, holds, now, binding, rules } = options;
   const stopIfSuperseded = options.stopIfSuperseded ?? ((): void => undefined);
   const ended: Record<EndReason, EndedCounts> = { legacy: NONE_ENDED, upstream_changed: NONE_ENDED };
   let unrecorded = 0;
@@ -294,15 +323,27 @@ export async function runLegacyPass(options: LegacyPassOptions): Promise<LegacyR
     throw new Error("MCPack: couldn't end a hold or plan from before this start: it kept changing; start again.");
   };
   const todo: string[] = [];
+  let blocked = NONE_ENDED;
+  let unsettleable = 0;
+  /** An item the pass leaves, counted when the rules in force block it. */
+  const count = (record: StoredItem, at: number, { policyHash, deadLetterRoles }: RulesInForce): void => {
+    const kind = kindOf(record);
+    // A plan that a watch copy approved is used by no enforcing copy, under its own rulebook neither.
+    if (isOpen(record, at) && underAnotherRulebook(record, policyHash) && !('watch' in record)) blocked = { ...blocked, [kind]: blocked[kind] + 1 };
+    if ('kind' in record && record.kind === 'call' && record.status === 'uncertain' && !deadLetterEnded(record, at) && deadLetterRoles(record.tool).length === 0) unsettleable += 1;
+  };
   for (const prefix of ['hold/', 'plan/']) {
     for await (const [key, entry] of store.scan(prefix, { fresh: true })) {
-      if (endReason(entry.value as StoredItem, now(), binding, plans) !== undefined) todo.push(key);
+      const record = entry.value as StoredItem;
+      const at = now();
+      if (endReason(record, at, binding, plans) !== undefined) todo.push(key);
+      else if (rules !== undefined) count(record, at, rules);
     }
   }
   for (const key of todo) await end(key);
   stopIfSuperseded();
   const { legacy, upstream_changed: changed } = ended;
-  return Object.freeze({ ...legacy, ...(changed === NONE_ENDED ? {} : { changed }), ...(unrecorded === 0 ? {} : { unrecorded }) });
+  return Object.freeze({ ...legacy, ...(changed === NONE_ENDED ? {} : { changed }), ...(unrecorded === 0 ? {} : { unrecorded }), ...(blocked === NONE_ENDED ? {} : { blocked }), ...(unsettleable === 0 ? {} : { unsettleable }) });
 }
 
 /** Whose item a refusal is about. */

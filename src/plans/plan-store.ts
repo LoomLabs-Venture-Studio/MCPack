@@ -55,7 +55,7 @@ import { onceFor } from '../pipeline/stages.js';
 import type { CallMemo, PlanCheck, PlanLookup, PlanQuery } from '../pipeline/stages.js';
 import { canonicaliseTarget, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
-import { planApproverFor, planCapFor } from '../rulebook/validate.js';
+import { planApproverFor, planCapFor, underAnotherRulebook } from '../rulebook/validate.js';
 import { isLost, notWritten } from '../session/over-time.js';
 import { buildCallerEvidence, buildHoldEvent, commitDenied, committedBytesOf, fitRecord, recordBytesOf, takesEvidence, withRecords } from '../state/records.js';
 import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
@@ -685,7 +685,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     if (watching && record.watch?.wouldBe === 'deny') return { ok: false, hint: 'invalid', rule: 'plan.unknown' };
     if (record.status === 'pending' || (watching && record.watch?.wouldBe === 'hold')) return { ok: false, hint: 'pending', rule: 'plan.pending' };
     if (query.now >= record.expiresAt) return { ok: false, hint: 'expired', rule: 'plan.expired' };
-    if (record.policyHash !== query.policyHash) return { ok: false, hint: 'expired', rule: 'plan.policy_changed' };
+    if (underAnotherRulebook(record, query.policyHash)) return { ok: false, hint: 'expired', rule: 'plan.policy_changed' };
     // Plans outlive generations and bind only to the policy hash, which the mode doesn't change: an enforce copy never
     // accepts a plan a watch copy approved, which no person did (21A-19, G21A-6). The agent declares again.
     if (!watching && record.watch !== undefined) return { ok: false, hint: 'expired', rule: 'plan.watch_only' };

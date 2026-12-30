@@ -121,6 +121,7 @@ import { readMeasure } from '../rulebook/target.js';
 import { planKeyOf } from '../plans/plan-store.js';
 import type { PlanRecord } from '../plans/plan-store.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
+import { underAnotherRulebook } from '../rulebook/validate.js';
 import { sessionView } from '../session/record.js';
 import { buildHoldEvent } from '../state/records.js';
 import type { ApprovalEvidence, ReadOptions } from '../state/store.js';
@@ -699,7 +700,7 @@ export function createRunner(opts: RunnerOptions): Runner {
       }
 
       // Check 4's policy, and check 5's visibility under the current role mapping.
-      if (record.policyHash !== policyHash) return { kind: 'final', refusal: 'policy_changed', rule: 'plan.policy_changed' };
+      if (underAnotherRulebook(record, policyHash)) return { kind: 'final', refusal: 'policy_changed', rule: 'plan.policy_changed' };
       if (!opts.isVisible(record.tool, opts.roleOf(stored.principal))) {
         return { kind: 'final', refusal: 'tool_not_available', rule: 'role.not_visible' };
       }

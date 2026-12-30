@@ -100,6 +100,7 @@ import type { SessionChange } from '../session/record.js';
 import { joinSession, readSession, sessionNames } from '../session/store.js';
 import type { SessionNames, SessionRead } from '../session/store.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
+import { underAnotherRulebook } from '../rulebook/validate.js';
 import type { EvidenceProfile } from '../evidence/profile.js';
 import { buildCallerEvidence, EVIDENCE_PREFIX, fitRecord, mergedCut, OUTBOX_PREFIX, takesEvidence, toolRefOf, withRecords } from '../state/records.js';
 import { metaEvidenceOf } from '../meta/evidence.js';
@@ -1752,7 +1753,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         const plan = planFound?.value;
         if (
           planFound === undefined || plan === undefined || plan.id !== op.planId || plan.status !== 'approved' ||
-          plan.policyHash !== policy || !plan.tools.includes(call.tool)
+          underAnotherRulebook(plan, policy) || !plan.tools.includes(call.tool)
         ) {
           return refused('plan.not_usable');
         }
