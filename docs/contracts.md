@@ -2731,7 +2731,7 @@ mcpack manifest pins --upstream <id> --url <https-url> [--bearer <file>] [--secr
   - Plain: a JSON array sorted by name, one entry per line, ready to paste into `tools`.
   - `--json`: `{ "upstream": "<id>", "tools": [...] }`.
 - **A pin's `name`** is the name as the server lists it. The rulebook, the roles and everything else use the tool's full name, which follows from the pin alone: `name` itself under `local` and `wrap`, else `<upstream>.<name>` (§4.1). `mcpack manifest check` compares the rulebook with the pins by full name.
-- **Names a tool server's tools may have.** The command, `manifestToolPins` and the gate's startup share one check. Refused: an empty name; more than 128 bytes in UTF-8 with the ID and the dot in front; a `*`; an invisible, control or BiDi character, or a space other than U+0020; a lone surrogate; a name of an `Object.prototype` member. The refusal gives the tool's place in the list, never its name. The three names of §4.1 are refused only under `local` and `wrap`.
+- **Names a tool server's tools may have.** The command, `manifestToolPins` and the gate's startup share one check. Refused: an empty name; more than 128 bytes in UTF-8 with the ID and the dot in front; a `*`; an invisible, control or BiDi character, or a space other than U+0020; a lone surrogate; a name of an `Object.prototype` member. The refusal gives the tool's place in the list, never its name. The three names of §4.1 are refused only under `local` and `wrap`. A manifest whose pins break these rules, or name an ID that MCPack keeps, is refused where it is read: by startup, `mcpack manifest check` and `mcpack manifest hash`.
 - **Exit codes:**
 
   | Code | Meaning |
