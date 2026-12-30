@@ -841,10 +841,9 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   // In use (21C contracts §2.1) with a label, a session condition or the engine's response hook; else nothing of a session exists.
   const usesSessions = riskEngine?.evaluateResponse !== undefined || rulebookUsesSessions(rulebook);
   // The tool pins (§5.4 step 4): taken from the definitions as served, before the engine adds plan_handle.
-  const pinned = servers.length > 0 ? servers.map(({ id, listed }) => ({ upstream: id, tools: listed })) : [{ upstream: input.toolUpstream ?? 'local', tools: input.toolDefinitions }];
-  const toolSources: readonly ToolSource[] = Object.freeze(
-    servers.length > 0 ? servers.map((server) => Object.freeze({ upstream: server.id, ...upstreamRoute(server) })) : [Object.freeze({ upstream: pinned[0]!.upstream })],
-  );
+  const tools = input.listed ?? input.toolDefinitions;
+  const pinned = servers.length > 0 ? servers.map((server) => ({ upstream: server.id, tools: server.listed })) : [{ upstream: input.toolUpstream ?? 'local', tools }];
+  const toolSources: readonly ToolSource[] = Object.freeze(pinned.map(({ upstream }, i) => Object.freeze({ upstream, ...(servers[i] === undefined ? {} : upstreamRoute(servers[i])) })));
   if (sealed !== undefined) checkToolSurface(sealed.manifest, pinned);
 
   if (config.defaultRole !== undefined && config.identity !== undefined) {

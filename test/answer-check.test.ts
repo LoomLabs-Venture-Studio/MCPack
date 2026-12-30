@@ -143,7 +143,8 @@ const remote = async (extra: Record<string, Fault> = {}) => {
   const read = readUpstreams([{ id: 'remote', transport: 'http', url: upstream.url, caFile: ca, secretHeaders: { Authorization: { scheme: 'Bearer', file: token } } }]) as HttpUpstream;
   const proxied = await createHttpBackend(read, readHttpUpstreamFiles(read), { identity: { name: 'n', version: '1' }, peerMissing: PROXY_PEER_MISSING });
   cleanups.push(() => proxied.backend.close?.());
-  return { ...proxied, upstream };
+  // Assembled without the server's ID, as the other modes here, so its tools are pinned under `local`.
+  return { ...proxied, upstream: undefined, https: upstream };
 };
 const wrapped = async (handlers: Record<string, Handler>) => {
   const server = new Server({ name: 'w', version: '1' }, { capabilities: { tools: {} } });
@@ -247,7 +248,7 @@ describe('RH-2: exactly one run for a direct answer that somebody can receive', 
     await d.call('search_tools', { query: 'late' });
     await d.call('declare_intent', {});
     await d.call('no_such_tool');
-    await parts.upstream.close();
+    await parts.https.close();
     expect(textOf(await d.call('remote.ok'))).toContain('Not run');
     expect(seen).toHaveLength(0);
     // The tools ran, so they joined; nothing was marked, and a withheld answer settles as before.
