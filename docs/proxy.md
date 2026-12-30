@@ -115,6 +115,9 @@ MCPack: ended 2 call holds, 1 plan: a tool server's ID, address or credential ch
 
 - **What ends nothing:** an unchanged restart, a secret file at another path with the same content, a trailing line break added to one or removed.
 - **Another `id`** ends what waits, also with the same command and secret. It renames every tool of the upstream too, so the rulebook and the roles need the new names. Decide what is waiting first.
+- **Settle a server's [dead letters](approvals.md#dead-letters-and-the-override-role) before you remove or rename it.** Without its tools in the rulebook nobody can. After another address or credential they can be settled, but no `ProofVerifier` is asked: "not done" needs the override role, and without one only "done" can be recorded.
+- **Never give a used `id` to another server.** Its operators could then read the requests of the old server's dead letters.
+- **Another rulebook** ends nothing, but what was made under the old one [can't be used while it differs](approvals.md#when-the-rulebook-changes). The start says how many.
 - **Reordering the names in `env` counts as a change,** though the upstream gets the same variables: keep the order.
 - **A new key for the same account ends them too,** and so does an upgrade that changes the command line: MCPack can't tell either from another account. Decide what is waiting first.
 - **The change is noticed at startup only.** MCPack reads the files and variables once, and a start with other values needs a higher `deployment.generation`.
