@@ -369,7 +369,7 @@ function fits({ says }: Outcome, { ask, reply }: Sent): Told | undefined {
 /** `left` without the one record of this answer; undefined without one. */
 function without(left: readonly Entry[], { record: want }: Outcome, { ask, reply }: Sent): Entry[] | undefined {
   if (want === undefined) return [...left];
-  const id = /dec_[\w-]{22}/.exec(textOf(reply))?.[0];
+  const id = /(?:decision |")(dec_[\w-]{22})/.exec(textOf(reply))?.[1];
   const tool = want.rules?.includes('tool.unknown') === true ? undefined : ask.tool;
   const at = left.findIndex(({ phase, rulesFired, decisionId, tool: named, facts }) =>
     phase === want.phase && (id === undefined || decisionId === id) && (tool === undefined || named === tool || phase === 'plan') &&
@@ -395,9 +395,11 @@ function explain(s: State, sent: readonly Sent[], records?: readonly Entry[]): S
   return undefined;
 }
 
+/** A reply's JSON without its random IDs, in which any word could turn up by chance. */
+const bare = (reply: Reply): string => JSON.stringify(reply).replace(/\b(?:dec|pln|hold|ses)_[\w-]{16,}/g, '');
 /** Nothing an agent reads may name a hidden tool, a rule, a cap or an approver's role, save a name it sent itself. */
 function tellsNothing(reply: Reply, ask: { readonly who: number; readonly tool?: string }): void {
-  const text = JSON.stringify(reply).replace(`Unknown tool: ${ask.tool}`, '').replaceAll('payroll_canary', WHO[ask.who]!.role === 'clerk' ? '' : 'payroll_canary');
+  const text = bare(reply).replace(`Unknown tool: ${ask.tool}`, '').replaceAll('payroll_canary', WHO[ask.who]!.role === 'clerk' ? '' : 'payroll_canary');
   check(!/canary|secret|rulesFired|approver|threshold/i.test(text), 'an answer holds nothing hidden', { ask, reply });
 }
 
@@ -489,7 +491,7 @@ async function decide(s: State, { decide: n, plan, approve }: Extract<Step, { de
   if (ran.length > 0) world.claimed.add(first);
   arrivals([]);
   const status = !approve ? 'denied' : ran.length === 0 ? 'refused' : fails(args!) && world.setup.book.tools[one.tool]!.sideEffects !== 'none' ? 'uncertain' : 'completed';
-  const next: Hold = { ...one, status, secret, ...(ran.length > 0 ? { result: `did-${first}`, ranAt: s.now } : {}) };
+  const next: Hold = { ...one, status, secret, endedAt: s.now, ...(ran.length > 0 ? { result: `did-${first}` } : {}) };
   const then = ran.length > 0 ? settled(after()) : s;
   return { ...then, holds: s.holds.map((other) => (other === one ? next : other)) };
 }
@@ -503,7 +505,7 @@ async function look(who: number, query: string): Promise<void> {
   check(isDeepStrictEqual(names.sort(), ['call_tool', 'declare_intent', 'search_tools']), 'the list holds the three standard tools', names);
   const found = await ask('tools/call', `{"name":"search_tools","arguments":{"query":${JSON.stringify(query)}}}`);
   tellsNothing(found, { who });
-  const text = JSON.stringify(found);
+  const text = bare(found);
   const role = WHO[who]!.role as keyof typeof ROLES;
   check(TOOLS.every((name) => ROLES[role].includes(name) || !text.includes(name)), 'a search finds only the tools of the role', found);
   check(!/4999|8191|9973|19997|7919|19991/.test(text), 'a search tells no cap', found);

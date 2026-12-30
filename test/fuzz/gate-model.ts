@@ -64,9 +64,11 @@ export interface Hold {
   readonly at: number;
   readonly expiresAt: number;
   readonly status: 'pending' | 'denied' | 'refused' | 'uncertain' | 'completed';
-  /** What the tool answered, and when: it is kept for a day. */
+  /** When its plan ends; 0 without one. */
+  readonly planEnds: number;
+  /** When it was decided. What the tool answered is kept for a day from then. */
+  readonly endedAt?: number;
   readonly result?: string;
-  readonly ranAt?: number;
   /** Its run was refused for a cap that no answer may tell of. */
   readonly secret?: boolean;
 }
@@ -357,7 +359,7 @@ export function expectedCall(s: State, setup: Setup, who: Who, tool: string, sen
     // Sent together with the one that was held, it may meet the full count before it sees that hold.
     if (twin !== undefined) return [...[record, undefined].map((left) => ({ says: { held: twin.id, until }, record: left, after: stays })), ...(twin.at === s.now ? full : [])];
     if (full.length > 0) return full;
-    const hold = (told: Told): State => ({ ...s, holds: [...s.holds, { by: who, id: told.hold_id!, tool, sent, key, fired: verdict.hold, at: s.now, expiresAt: Date.parse(told.expires_at!), status: 'pending' }] });
+    const hold = (told: Told): State => ({ ...s, holds: [...s.holds, { by: who, id: told.hold_id!, tool, sent, key, fired: verdict.hold, at: s.now, planEnds: plan?.expiresAt ?? 0, expiresAt: Date.parse(told.expires_at!), status: 'pending' }] });
     return [{ says: { held: undefined, until }, record, after: hold }];
   });
 }
@@ -368,11 +370,13 @@ function checkBack(s: State, who: Who, tool: string, { hold_id: id }: Args): Out
   const status = (name: string, words: string): RegExp => new RegExp(`^\\{"status":"${name}","hold_id":"${hold?.id}","decision":"(dec_[A-Za-z0-9_-]{22})","message":"${words}[^"]*\\(decision \\1\\)"\\}$`);
   const answer = (says: Outcome['says']): Outcome => ({ says, record: { phase: 'denied', rules: ['hold.check_back'] }, after: () => s });
   if (hold === undefined) return [answer(GENERIC)];
-  if (hold.status === 'pending') return s.now < hold.expiresAt ? [answer({ held: hold.id, until: hold.expiresAt })] : [answer(status('expired', 'This hold has expired and the call did not run\\.'))];
-  if (hold.status === 'denied') return [answer(status('denied', 'This call was not approved\\. It did not run\\.'))];
+  // The hold itself goes a day after its end and its plan's, whichever is later; from then on it may be unknown.
+  const gone = hold.status !== 'uncertain' && s.now >= Math.max(hold.endedAt ?? hold.expiresAt, hold.planEnds) + 86_400_000 ? [answer(GENERIC)] : [];
+  if (hold.status === 'pending') return s.now < hold.expiresAt ? [answer({ held: hold.id, until: hold.expiresAt })] : [answer(status('expired', 'This hold has expired and the call did not run\\.')), ...gone];
+  if (hold.status === 'denied') return [answer(status('denied', 'This call was not approved\\. It did not run\\.')), ...gone];
   // A refused run gives a plan hint, the changed rules or the generic text. Over a secret cap it is always the generic one.
   if (hold.status === 'refused') return [answer(GENERIC), ...(hold.secret === true ? [] : [answer(status('refused', '(?:Refused|The rules changed after this call was approved, so it did not run\\.)'))])];
-  if (hold.status === 'completed' && s.now - hold.ranAt! >= 86_400_000) return [answer(status('completed', ''))];
+  if (hold.status === 'completed' && s.now - hold.endedAt! >= 86_400_000) return [answer(status('completed', '')), ...gone];
   return [answer(hold.status === 'uncertain' ? status('uncertain', '') : new RegExp(`^${hold.result}$`))];
 }
 
