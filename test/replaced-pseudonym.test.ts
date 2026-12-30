@@ -1,19 +1,23 @@
 /**
  * A caller whose pseudonym a principal-key change couldn't make again, because the hold's request was gone or unreadable
  * then (docs/contracts.md §9.2): every record about the hold is still written, and names the caller by the digest of the
- * stored pseudonym, with `caller.pseudonym_replaced`; and the caller still finds the hold. Over a real journal with real
+ * stored pseudonym, with `caller.pseudonym_replaced` as its second rule; and the caller still finds the hold. Over a real journal with real
  * switches at startup; after each story the chain and `mcpack journal verify` pass.
  */
 import { rm } from 'node:fs/promises';
 import { afterAll, describe, expect, it } from 'vitest';
+import { PERSISTED_LIMITS } from '../src/contracts.js';
 import { keyedDigest } from '../src/crypto/digest.js';
+import type { RiskEngine } from '../src/engine/risk-engine.js';
 import { holdKeyOf, requestKeyOf } from '../src/holds/hold-store.js';
 import type { LoadedKey } from '../src/keys/provider.js';
 import { recordedCaller } from '../src/plans/plan-store.js';
 import type { Rulebook } from '../src/rulebook/types.js';
+import { createMemoryStateStore } from '../src/state/memory-store.js';
+import { buildCallerEvidence, committedBytesOf, fitRecord } from '../src/state/records.js';
 import { textOf } from './support/counting-upstream.js';
 import { ALICE, BOB, journalEvidence, journalHome, json, key, LEAD, OPS, person, ring, RULEBOOK, startGate } from './support/journal-gate.js';
-import type { GateKeys, JournalGate, JournalHome } from './support/journal-gate.js';
+import type { GateKeys, JournalGate, JournalHome, StartGateOptions } from './support/journal-gate.js';
 
 const homes: JournalHome[] = [];
 afterAll(async () => {
@@ -31,14 +35,14 @@ const RULES = refunds({ deadLetter: { role: 'ops', overrideRole: 'lead' } });
 type Fields = Readonly<Record<string, unknown>>;
 
 /** The stories: a first start under p1, then one start for each of `next`; `last` runs on the last one. Gives every record about a hold once the journal has verified. */
-async function story<T>(first: (g: JournalGate) => Promise<T>, next: readonly GateKeys[], last: (g: JournalGate, made: T) => Promise<void>, rulebook = RULES): Promise<(holdId: string) => Fields[]> {
+async function story<T>(first: (g: JournalGate) => Promise<T>, next: readonly GateKeys[], last: (g: JournalGate, made: T) => Promise<void>, options: Partial<StartGateOptions> = {}): Promise<(holdId: string) => Fields[]> {
   const h = await journalHome('mcpack-rp-');
   homes.push(h);
-  let g = await startGate(h, { keys: FIRST, rulebook });
+  let g = await startGate(h, { rulebook: RULES, ...options, keys: FIRST });
   const made = await first(g);
   for (const k of next) {
     await g.close();
-    g = await startGate(h, { keys: k, rulebook });
+    g = await startGate(h, { rulebook: RULES, ...options, keys: k });
   }
   await last(g, made);
   await g.settled();
@@ -49,14 +53,14 @@ async function story<T>(first: (g: JournalGate) => Promise<T>, next: readonly Ga
 }
 /** What a record under `active` calls the caller of a hold whose `held` record is `held`: the auditor's own sum. */
 const replaced = (active: LoadedKey, held: Fields): string => keyedDigest(ring(active), 'mcpack-replaced-pseudonym-v1', Buffer.from(held['principalKey'] as string));
-/** The records after the switches, as `[phase, rules]`; each must name the caller as `active` replaces it, its rule last. */
+/** The records after the switches, as `[phase, rules]`; each must name the caller as `active` replaces it, that rule second. */
 const after = (all: readonly Fields[], active: LoadedKey): unknown[] =>
   all
     .filter((r) => (r['principalKey'] as string).startsWith(`hmac-sha384:${active.id}:`))
     .map((r) => {
       const rules = r['rulesFired'] as string[];
-      expect([r['principalKey'], rules.at(-1), r['role']]).toEqual([replaced(active, all[0]!), RULE, 'agent']);
-      return [r['phase'], rules.slice(0, -1).join('+')];
+      expect([r['principalKey'], rules[1], r['role']]).toEqual([replaced(active, all[0]!), RULE, 'agent']);
+      return [r['phase'], rules.filter((_, i) => i !== 1).join('+')];
     });
 const requestOf = (g: JournalGate, holdId: string) => g.store.get(requestKeyOf(holdKeyOf(g.keys.content, holdId)));
 const refund = async (g: JournalGate, n: number): Promise<string> => g.held('issue_refund', { invoice_id: `inv-${n}`, amount: 15_000, plan_handle: await g.planHandle() });
@@ -161,6 +165,42 @@ describe("a hold whose request couldn't be read when the principal key changed, 
   });
 });
 
+describe('the rule is never cut from a record that has more rules than it may keep', () => {
+  const HITS = Array.from({ length: 16 }, (_, i) => `screen.${String(i).padStart(2, '0')}_${'x'.repeat(54)}`);
+
+  it("a run whose answer the response hook marks with 16 rules: the record keeps 16 of the 18, this one second, and `cut` names them", async () => {
+    let held = '';
+    const riskEngine: RiskEngine = {
+      name: 'screen',
+      version: '1',
+      evaluateCall: (ctx) => ({ decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'screen', version: '1' }, outcome: 'allow', scores: {}, rulesFired: [] }),
+      evaluateResponse: () => ({ scores: { injection: 0.9 }, rulesFired: HITS.map((id) => ({ id })) }),
+    };
+    const about = await story(async (g) => void (held = await refund(g, 1)), [keys([P2, P1], ring(R2)), keys([P2, P1], ring(R2, [R1]))], async (g) => {
+      expect(await g.decide(BOB, held)).toEqual({ ok: true, status: 'executing' });
+      await g.settled();
+      expect((await g.record(held))!.status).toBe('completed');
+    }, { riskEngine });
+    const all = about(held);
+    expect(all.at(-1)).toMatchObject({ phase: 'completed', principalKey: replaced(P2, all[0]!), rulesFired: ['hold.completed', RULE, ...HITS.slice(0, 14)], cut: ['rulesFired'], scores: { injection: 0.9 } });
+  });
+
+  it('a record over the size limit keeps its first 4 rules, this one second', () => {
+    const named = recordedCaller(ring(P2), `hmac-sha384:p1:${'1'.repeat(96)}`, ['hold.completed', ...HITS]);
+    const sized = (pad: number) =>
+      buildCallerEvidence({
+        ts: 1, phase: 'completed', decisionId: 'dec_1', ...named, role: 'agent', tool: 'issue_refund', argHash: null, outcome: 'allow',
+        planId: null, holdId: 'hold_1', policyHash: `sha384:${'4'.repeat(96)}`, facts: { pad: 'x'.repeat(pad) },
+      });
+    const store = createMemoryStateStore();
+    const record = sized(PERSISTED_LIMITS.recordBytes - committedBytesOf(store, sized(0)) + 1);
+    expect(committedBytesOf(store, record)).toBe(PERSISTED_LIMITS.recordBytes + 1);
+    const fitted = fitRecord(store, record, 'denied');
+    expect(fitted.fits).toBe(true);
+    expect(fitted.record).toMatchObject({ principalKey: named.principalKey, rulesFired: ['hold.completed', RULE, HITS[0], HITS[1]], cut: ['rulesFired'] });
+  });
+});
+
 describe('the closing records of a switch of both keys', () => {
   it.each<[string, readonly [LoadedKey, ...LoadedKey[]]]>([
     ['loaded', [P2, P1]],
@@ -179,7 +219,7 @@ describe('the closing records of a switch of both keys', () => {
         first.release();
         expect(g.switched).toMatchObject({ unrecorded: 0 });
       },
-      refunds({ handlerTimeoutMs: 600_000 }),
+      { rulebook: refunds({ handlerTimeoutMs: 600_000 }) },
     );
     const all = about(running);
     expect(all.at(-1)).toMatchObject({ phase: 'uncertain', rulesFired: ['hold.uncertain', 'hold.switch'], principalKey: all[0]!['principalKey'] });
@@ -189,6 +229,6 @@ describe('the closing records of a switch of both keys', () => {
     const stored = `hmac-sha384:p0:${'1'.repeat(96)}` as const;
     const empty = { ...ring(P1), active: { id: 'p1', key: new Uint8Array(0), checkValue: '' } };
     expect(recordedCaller(empty, stored, ['hold.uncertain'])).toEqual({ principalKey: stored, rulesFired: ['hold.uncertain'] });
-    expect(recordedCaller(ring(P1), stored, ['hold.uncertain']).rulesFired).toEqual(['hold.uncertain', RULE]);
+    expect(recordedCaller(ring(P1), stored, ['hold.uncertain', 'hold.switch']).rulesFired).toEqual(['hold.uncertain', RULE, 'hold.switch']);
   });
 });
