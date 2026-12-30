@@ -47,6 +47,12 @@ async function start(h: JournalHome, content: GateKeys['content'], more: Partial
   return g;
 }
 const journalOf = (h: JournalHome): Buffer => readFileSync(join(h.dir, 'journal'));
+/** Where each batch of a journal starts and ends. */
+function batchesOf(raw: Buffer): { readonly at: number; readonly end: number }[] {
+  const out: { at: number; end: number }[] = [];
+  for (let at = 0; at < raw.length; at = out.at(-1)!.end) out.push({ at, end: at + 44 + raw.readUInt32LE(at + 24) });
+  return out;
+}
 const listed = async (g: JournalGate): Promise<ReadonlySet<string>> => carriedIds((await g.store.get(CARRIED_KEY))?.value);
 
 /** `n` more usage windows of other people under the active key, as a call of theirs would leave them. */
@@ -90,7 +96,9 @@ async function compact(g: JournalGate, checkpoints = false): Promise<CompactOutc
 async function verifies(h: JournalHome): Promise<void> {
   let out = '';
   const io = { stdout: { write: (text: string) => (out += text) }, stderr: { write: (text: string) => (out += text) } };
-  expect([await runMcpackCli(['journal', 'verify', h.dir], io), out]).toEqual([0, expect.any(String)]);
+  expect([await runMcpackCli(['journal', 'verify', h.dir, '--json'], io), out]).toEqual([0, expect.any(String)]);
+  // The report is about the file; it doesn't print the names.
+  expect(out.length).toBeLessThan(4_000);
 }
 async function recordsOf(path: string): Promise<JournalRecord[]> {
   const records: JournalRecord[] = [];
@@ -110,12 +118,17 @@ describe('a content-key change with a long list', () => {
     for (let i = 0; i < 300; i += 100) expect(await old.store.commit({ put: Object.fromEntries(Object.entries(filler).slice(i, i + 100)) })).toEqual({ ok: true });
     await old.close();
 
+    // The large filler records above are said to be near the limit; what is said from here on is about the list.
+    const said = h.logs.length;
     const a = await start(h, C2);
     const list = await listed(a);
     for (const name of names) if (!list.has(name)) expect.fail(`${name} isn't on the list`);
     // The names are made once, not at each call.
     expect(await listed(a)).toBe(list);
     await stillCounts(a);
+    // One long record is no sign of records near their limit: nothing is counted or said.
+    expect(a.store.recordMetrics().nearCap).toBe(0);
+    expect(h.logs.slice(said).filter((line) => line.includes('near their size limit'))).toEqual([]);
     // A stray window under the old key, never on the list, is refused as before.
     expect(await a.store.commit({ put: { [`usage/hmac-sha384:c1:${'e'.repeat(96)}`]: { v: 1, buckets: [], windowSeconds: 1 } } })).toMatchObject({ ok: false });
 
@@ -203,6 +216,25 @@ describe('a content-key change with a long list', () => {
     const third = await start(h, C3);
     expect((await listed(third)).has(`usage/hmac-sha384:c2:${'0'.repeat(96)}`)).toBe(true);
     expect((await listed(third)).has(`usage/hmac-sha384:c1:${'0'.repeat(96)}`)).toBe(false);
+  }, 240_000);
+
+  it('the largest announcing batch, cut one byte short by a crash, is a torn tail: the old key goes on, and the new key makes the change again', async () => {
+    const h = await home();
+    const old = await start(h, C1);
+    await usedUp(old);
+    await windows(old, 'c1', 23_000);
+    await old.close();
+    await (await start(h, C2)).close();
+    const raw = journalOf(h);
+    const long = batchesOf(raw).find(({ at, end }) => end - at > 4_000_000)!;
+    for (const content of [C1, C2]) {
+      writeFileSync(join(h.dir, 'journal'), raw.subarray(0, long.end - 1));
+      const g = await start(h, content);
+      expect((await listed(g)).size > 23_000).toBe(content === C2);
+      await stillCounts(g);
+      await g.close();
+      await verifies(h);
+    }
   }, 240_000);
 
   it('3,000 dead letters beside 17,000 windows are carried by name through two changes and a compaction, and one is settled between them', async () => {
@@ -310,13 +342,7 @@ describe('a content-key change with a long list', () => {
     await (await start(h, C2)).close();
     // The same bytes under format 2, as the build before wrote them: only the header names the format.
     const raw = journalOf(h);
-    const batches: Uint8Array[] = [];
-    for (let at = 0; at < raw.length; ) {
-      const end = at + 44 + raw.readUInt32LE(at + 24);
-      batches.push(withHeader(raw.subarray(at, end), { format: 2 }));
-      at = end;
-    }
-    writeFileSync(join(h.dir, 'journal'), Buffer.concat(batches));
+    writeFileSync(join(h.dir, 'journal'), Buffer.concat(batchesOf(raw).map(({ at, end }) => withHeader(raw.subarray(at, end), { format: 2 }))));
     await verifies(h);
     const a = await start(h, C2);
     await windows(a, 'c2', 10_000);
@@ -339,13 +365,11 @@ describe('what the longer record leaves as it was', () => {
     await (await start(h, C2)).close();
     const raw = journalOf(h);
     const long: string[] = [];
-    for (let at = 0; at < raw.length; ) {
-      const end = at + 44 + raw.readUInt32LE(at + 24);
+    for (const { at, end } of batchesOf(raw)) {
       expect(end - at - 44).toBeLessThanOrEqual(MAX_PAYLOAD_BYTES);
       for (let f = at + 44; f < end; f += 4 + raw.readUInt32LE(f)) {
         if (raw.readUInt32LE(f) > MAX_FRAME_BYTES) long.push((JSON.parse(raw.toString('utf8', f + 4, f + 4 + raw.readUInt32LE(f))) as { key: string }).key);
       }
-      at = end;
     }
     expect(long).toEqual([CARRIED_KEY]);
   });

@@ -420,6 +420,8 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | A switch with copies running | `MCPack: a hash or key switch needs every other copy of this deployment stopped. Stop them (for a desktop client, quit it) and start again.` |
 | A weaker hash method | `MCPack: this copy's hash method is sha256, weaker than the journal's sha384: hash method switches are one-way (sha256, then sha384, then sha512). Start with sha384 or a stronger method.` |
 | A retired key made active again | `MCPack: this copy's active content key "c1" was retired by an earlier switch, and a retired key ID is never active again. The journal's active content key is "c2": start with it, or with a new key ID.` |
+| A list of running limits too long for one batch ([below](#switching-keys-or-the-hash-method)) | `MCPack: the key switch would carry 24,004 running limits and dead letters by name, more than one journal batch holds (4,316,340 bytes; the limit is 4,194,304, about 23,325 names of this length). The switch changed nothing. Keep the current key, and try again when fewer limits are running. See docs/journal.md ("Switching keys or the hash method").` |
+| No room for another retired key ID ([below](#switching-keys-or-the-hash-method)) | `MCPack: the key switch would add to a list of retired key IDs that is full (17,434 bytes; the limit is 17,408). The switch changed nothing. Keep the current keys. See docs/journal.md ("Switching keys or the hash method").` |
 | Sessions still need an older principal key ([below](#peoples-sessions-and-the-principal-key)) | `MCPack: 3 sessions still need the principal key "p1", until 2026-12-10T12:01:00.000Z. Keep it in config.keys until then.` |
 | Sessions would need two older principal keys | `MCPack: the principal key can't change again yet: 3 sessions still use "p1", from before the last change, until 2026-12-10T12:01:00.000Z.` |
 | Session records that can't be read ([below](#peoples-sessions-and-the-principal-key)) | `MCPack: warning: session records in the journal that can't be read: 2. Calls of the people they belong to are refused until the sweep deletes the records, once it has seen them unchanged for 24 hours and a minute.` |
@@ -538,6 +540,7 @@ Changing the active content key, the principal key or the hash method is a **swi
 2. For a content-key or method change, it closes every live hold and plan made under the old key (one made for another tool server ends with a record: [below](#which-key-changes-cost-a-record)): a pending hold is closed and its stored request deleted, and the sweep removes the hold itself as it does an expired one; a hold whose call was running becomes a dead letter, as when the copy running it dies: an `uncertain` evidence record with the rule `hold.switch`, and a `hold.uncertain` event; a plan is closed (the agent declares a new one). If that record can't be made (the old content key isn't loaded, or the record couldn't be built), the hold is still a dead letter, without its record and event, and the start logs `MCPack: warning: the hash or key switch closed 1 running hold without an evidence record (…)` to stderr. This is written in batches of at most 128 items; a switch stopped partway is continued by the next start.
 3. Dead letters, and every running rolling cap, usage window and admission counter, are **carried**: they keep their old-key names, and the retired key reads them until their windows end, so a rotation never resets a limit (board decision Q5 (a)). Keep the old content key in the key file's `retired` list until the longest window has ended and every dead letter is settled.
    The carried list is one journal record, which must fit one 4 MiB batch: with short key IDs it holds about 22,000 names (fewer with longer key IDs), dead letters and the names an earlier change left included. The switch measures the list before it closes anything, and if it doesn't fit the start stops with `the key switch would carry <n> running limits and dead letters by name … The switch changed nothing`. Start again with the current key in that case, and change it when fewer limits run: usage windows and rolling caps leave the list when they have ended, dead letters when they are settled. A person's admission counters stay while any of their lists holds an entry, so waiting doesn't take those off.
+   The IDs of replaced keys are kept for good, in an ordinary record of at most 17,408 bytes: room for more than 460 changes with 32-character IDs, and for more with shorter ones. A change that no longer fits is refused in the same way, before anything is closed.
    After a switch a person's carried counters still count against the admission limits and the creation rate, and the bucket the new key's record keeps is the lowest of the two. A compaction drops a counter the carried list doesn't name.
 4. The switch's `checkpoint` record is appended to the checkpoint store, and the copy serves only once it is acknowledged.
 
@@ -577,6 +580,23 @@ MCPack: 2 holds and plans were ended without a record of their own, because a de
 ```
 
 So keep replaced keys in `retired`, and [change keys and the tool server in two steps](manifest.md#changing-keys-and-the-tool-server).
+
+### When a key has leaked
+
+`mcpack keys init` puts all five keys in one file. If the file leaked, replace all five.
+
+New keys protect what is written from then on. They don't protect older records: whoever has the old content key and can read the journal, `journal.kept`, the evidence files or a backup can still find short values, such as an invoice number, by trying them all.
+
+1. **Make the new keys.** In the key file, for each leaked purpose, move the active key to `retired` and add a new active key with a new ID. `mcpack keys init` with another path gives you five new keys, but always with the IDs `r1`, `s1`, `c1`, `w1` and `p1`: give each one an ID this deployment never used.
+2. **Raise `deployment.generation`** in the manifest, and put the manifest's new hash in the configuration. Without it the start is refused (`another configuration already runs as generation …`).
+3. **Stop every copy.** The next start closes waiting holds and open plans made under the old content key, so people ask again.
+4. **Start one copy and wait until it serves,** then start the others. If it refuses because the list of running limits is too long, nothing has changed. Go back to the old key file and the old manifest, start, and make the list shorter: settle [dead letters](approvals.md#dead-letters-and-the-override-role), or wait until usage windows and rolling caps have ended. Then go on from step 1.
+5. **Treat every older record and backup as readable** by whoever has the key, and restrict who can open them.
+6. **Later, delete the old keys from `retired`:** when the longest window has ended and every dead letter is settled, and for a principal key a day after the change at the earliest ([why](#peoples-sessions-and-the-principal-key)). That is a configuration change too: raise the generation again.
+
+If the webhook key leaked, replace it in each receiver's `keyRing` as well, and leave the old one out: a receiver accepts a message signed with any key in its ring.
+
+**When you can't wait and the list stays too long,** the way out is a new history. It costs more than the wait: every running limit starts from zero, so people can use their allowance again, and the gate forgets its dead letters and waiting holds. Look at each dead letter first and find out by hand whether its call ran. Then stop every copy, move the whole journal directory away and keep it, and start with the new keys and a higher generation. If your evidence sink or checkpoint store is somewhere else, move its files away too, or give the deployment an empty one; otherwise the start is refused, because the store knows a later record than the new journal has.
 
 ## Recovering a damaged journal
 
