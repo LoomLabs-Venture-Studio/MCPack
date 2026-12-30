@@ -33,9 +33,12 @@ const hooked: RiskEngine = { ...old, name: 'hooked', evaluateResponse: () => ({ 
 
 const stores = new Map<string, EvidenceWireRecord[]>();
 const ackedIn = new Map<string, number>();
+const hashesIn = new Map<string, Map<number, string>>();
 const open = (skip: boolean) => ({ storage }: { storage: string }): EvidenceSink => {
   const held = stores.get(storage) ?? [];
   stores.set(storage, held);
+  const hashes = hashesIn.get(storage) ?? new Map<number, string>();
+  hashesIn.set(storage, hashes);
   return {
     name: 'memory',
     destination: 'memory:' + storage,
@@ -43,9 +46,12 @@ const open = (skip: boolean) => ({ storage }: { storage: string }): EvidenceSink
     async write(batch: readonly EvidenceWireRecord[], signal: AbortSignal) {
       signal.throwIfAborted();
       let acked = ackedIn.get(storage) ?? 0;
+      // A replay is the record held under that number; anything else rejects the whole batch, before a write.
+      if (batch.some((r) => r.evidenceSeq <= acked && hashes.get(r.evidenceSeq) !== r.hash)) throw new Error('another record is held under this number');
       for (const record of batch) {
         if (record.evidenceSeq <= acked) continue;
         if (!skip || record.phase !== 'conformance_probe') held.push(record);
+        hashes.set(record.evidenceSeq, record.hash);
         acked = record.evidenceSeq;
       }
       ackedIn.set(storage, acked);
@@ -57,6 +63,7 @@ const readBack = async ({ storage }: { storage: string }) => stores.get(storage)
 const failed = async (skip: boolean) => {
   stores.clear();
   ackedIn.clear();
+  hashesIn.clear();
   const report = await checkEvidenceSink(open(skip), { readBack, backlogBytes: 2 * 1024 * 1024 });
   return report.results.filter((r) => r.status === 'fail').map((r) => r.id);
 };

@@ -73,6 +73,14 @@ interface Variant {
   readonly onBatch?: (storage: MemoryStorage, batch: readonly EvidenceRecord[], fresh: EvidenceRecord[]) => EvidenceRecord[] | void;
   /** Under an already-aborted signal, resolve with this instead of checking the signal. */
   readonly onAborted?: () => unknown;
+  /** Skips a number it holds without looking at the record (default false: it rejects another record, rule 3). */
+  readonly skipsByNumber?: boolean;
+  /** Compares held records only in a batch that reaches the highest number held; a batch below it is skipped by number. */
+  readonly comparesOnlyAtTop?: boolean;
+  /** Rejects a conflicting batch once; when the same batch comes again it takes it and skips what it holds. */
+  readonly acceptsRetry?: boolean;
+  /** A batch it rejects still moves its position to the batch's end: later records up to there are taken, not stored. */
+  readonly movesPositionOnReject?: boolean;
 }
 
 /** Per-instance state a variant may keep (a write-behind cache, a pending record). */
@@ -80,6 +88,10 @@ interface Instance {
   pending: EvidenceRecord[];
   /** What a caching instance believes it holds. */
   cached?: number;
+  /** The batches a retry-accepting instance has rejected. */
+  readonly rejected?: Set<string>;
+  /** Where a rejected batch left a position-moving instance. */
+  position?: number;
 }
 
 // The suite's records are deep-frozen, so storage keeps them as they are (no copy: a write's time is the sink's own);
@@ -89,6 +101,15 @@ function append(storage: MemoryStorage, fresh: readonly EvidenceRecord[]): void 
     storage.records.push(record);
     storage.held = Math.max(storage.held, record.evidenceSeq);
   }
+}
+
+/** Whether the batch has another record than the one held (or pending) under a number at or below `top`. */
+function otherHeld(storage: MemoryStorage, instance: Instance, batch: readonly EvidenceRecord[], top: number): boolean {
+  return batch.some((record) => {
+    if (record.evidenceSeq > top) return false;
+    const held = [...(storage.records as EvidenceRecord[]), ...instance.pending].find((r) => r.evidenceSeq === record.evidenceSeq);
+    return held !== undefined && held.hash !== record.hash;
+  });
 }
 
 /** The correct sink, changed by `variant`. */
@@ -106,7 +127,7 @@ function harness(variant: Variant = {}): SinkHarness {
   const open: SinkOpener = (place) => {
     counts.opened += 1;
     const storage = storageOf(place);
-    const instance: Instance = { pending: [] };
+    const instance: Instance = { pending: [], rejected: new Set() };
     // What the instance has taken: stored, or pending in it.
     const top = (): number => Math.max(variant.cachesHeld === true ? (instance.cached ??= storage.held) : storage.held, ...instance.pending.map((r) => r.evidenceSeq));
     const sink: EvidenceSink = {
@@ -129,12 +150,21 @@ function harness(variant: Variant = {}): SinkHarness {
           return { ackedThroughSeq: answer };
         }
         await variant.before?.(storage, instance);
-        const filtered = batch.filter((r) => r.evidenceSeq > top());
+        const compares = variant.skipsByNumber !== true && (variant.comparesOnlyAtTop !== true || batch.at(-1)!.evidenceSeq >= top());
+        if (compares && otherHeld(storage, instance, batch, top())) {
+          const key = batch.map((r) => r.hash).join();
+          const retried = variant.acceptsRetry === true && instance.rejected!.has(key);
+          instance.rejected!.add(key);
+          if (variant.movesPositionOnReject === true) instance.position = Math.max(instance.position ?? 0, batch.at(-1)!.evidenceSeq);
+          if (!retried) throw fail('another record is held under a number of the batch');
+        }
+        const position = instance.position ?? 0;
+        const filtered = batch.filter((r) => r.evidenceSeq > Math.max(top(), position));
         const fresh = variant.onBatch?.(storage, batch, filtered) ?? filtered;
         await (variant.store ?? ((s, f) => append(s, f)))(storage, fresh, signal, instance);
         if (variant.cachesHeld === true) instance.cached = Math.max(instance.cached ?? 0, ...fresh.map((r) => r.evidenceSeq));
         storage.answered += 1;
-        return { ackedThroughSeq: variant.answer?.(top(), batch) ?? top() };
+        return { ackedThroughSeq: variant.answer?.(top(), batch) ?? Math.max(top(), Math.min(position, batch.at(-1)!.evidenceSeq)) };
       },
       async close() {
         counts.closed += 1;
@@ -162,9 +192,55 @@ function harness(variant: Variant = {}): SinkHarness {
   };
 }
 
-/** A correct sink: idempotent by evidenceSeq, stores as given, refuses an aborted signal and a down storage. */
+/** A correct sink: idempotent by evidenceSeq, rejects another record under a held number, stores as given, refuses an aborted signal and a down storage. */
 export function memorySinks(): SinkHarness {
   return harness();
+}
+
+/** Skips a record whose number it holds, whatever the record: I6. */
+export function numberAloneSinks(): SinkHarness {
+  return harness({ skipsByNumber: true });
+}
+
+/** Compares hashes only when a batch reaches the highest number it holds; a batch wholly below it is skipped by number: I6. */
+export function topOnlySinks(): SinkHarness {
+  return harness({ comparesOnlyAtTop: true });
+}
+
+/** Rejects a batch with another record once, and takes the same batch when the drain sends it again: I6. */
+export function retryAcceptingSinks(): SinkHarness {
+  return harness({ acceptsRetry: true });
+}
+
+/** Moves its position on a batch it rejects, then acknowledges the true records up to there without storing them: I6. */
+export function positionMovingSinks(): SinkHarness {
+  return harness({ movesPositionOnReject: true });
+}
+
+/** Writes each record over the one it holds under that number, and never rejects: I6. */
+export function overwritingSinks(): SinkHarness {
+  return harness({
+    skipsByNumber: true,
+    onBatch: (storage, batch) => {
+      for (const record of batch) {
+        const at = storage.records.findIndex((held) => (held as EvidenceRecord).evidenceSeq === record.evidenceSeq);
+        if (at >= 0) storage.records[at] = record;
+      }
+    },
+  });
+}
+
+/** Stores a batch's new records first, and only then rejects it for another record under a held number: I6. */
+export function storingThenRejectingSinks(): SinkHarness {
+  return harness({
+    skipsByNumber: true,
+    onBatch: (storage, batch, fresh) => {
+      const other = otherHeld(storage, { pending: [] }, batch, storage.held);
+      if (!other) return undefined;
+      append(storage, fresh);
+      throw fail('another record is held under a number of the batch');
+    },
+  });
 }
 
 /** A correct sink that, while its storage is down, waits until the write's signal aborts, then rejects. */

@@ -35,7 +35,7 @@ import { memoryCheckpointStores } from './support/memory-checkpoint-store.js';
 /** The engine checks, in the order the suite runs them. */
 const ENGINE_CHECKS = ['D1', 'D2', 'D3', 'D5', 'D4', 'F1', 'F2', 'F3', 'F4', 'F5', 'PD1', 'PD2', 'PD3', 'PF1', 'PF2', 'PF3', 'RD1', 'RD2', 'RF1', 'RF2', 'RF3', 'RF4'];
 /** The sink checks, in the order the suite runs them. */
-const SINK_CHECKS = ['I1', 'I2', 'I3', 'I4', 'I5', 'O1', 'O2', 'O3', 'O4', 'S1', 'S2', 'S3', 'B1', 'B2'];
+const SINK_CHECKS = ['I1', 'I2', 'I3', 'I4', 'I5', 'I6', 'O1', 'O2', 'O3', 'O4', 'S1', 'S2', 'S3', 'B1', 'B2'];
 /** The store checks, in the order the suite runs them. */
 const STORE_CHECKS = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'R1', 'R2', 'R3', 'R4', 'X1', 'X2', 'X3', 'X4', 'V1', 'V2'];
 /** The sink's throughput check (B1) writes for a while: generous, as on a slow runner. */
