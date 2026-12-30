@@ -8,7 +8,11 @@ This page is for the person who runs the gate. The exact rules are in [contracts
 
 ## What a session is
 
-There is one session per person (`userKey`), shared by every agent, client and copy that acts for them. It holds:
+There is one session per person (`userKey`), shared by every agent, client and copy of one deployment that acts for them. A deployment is one gate and its copies.
+
+**Two gates never share a session, whatever the person.** A rule from one tool to another works only when the same gate serves both: a server you [build or wrap](proxy.md) that has both, or one upstream that offers both (in 2.0 a [proxy gate](proxy.md) has exactly one). If customer records are in one server and email is in another, each behind its own gate, nothing is held and nothing warns.
+
+A session holds:
 
 - the tools they reached, and those tools' data classes;
 - the highest score a detector gave each thing, if you have a detector;
@@ -17,6 +21,10 @@ There is one session per person (`userKey`), shared by every agent, client and c
 A session is **in use** only when your rulebook labels a tool with `dataClasses` or has a session condition, or your risk engine has `evaluateResponse`. Otherwise MCPack keeps none. It lasts until 24 hours, and up to one more minute, after the person's last activity. There is no reset button and no setting for the 24 hours.
 
 Sessions live in the [journal](journal.md#peoples-sessions-and-the-principal-key), so every copy of a deployment on one machine sees the same ones. They are kept across restarts.
+
+## Before you start
+
+The rulebook below doesn't run on its own. In watch mode as much as in enforce mode it needs a sealed [manifest](manifest.md) (the rulebook goes in it, not in `config.rulebook`), [deployment keys](manifest.md#configuration) and a [journal](journal.md) (`journal.dir`). Every role the rulebook names as an approver (`privacy` here) must be in your `roles`. See [approvals](approvals.md) for how a held call gets decided, and [enforce mode](enforce-mode.md) for what enforce mode adds.
 
 ## A rulebook
 
@@ -34,8 +42,6 @@ const rulebook = {
       effect: 'sends an email',
       hold: { approverRole: 'privacy', when: [{ id: 'after_pii', session: 'reached', dataClass: 'pii' }] },
     },
-    // Refused while an earlier answer is unchecked.
-    delete_account: { needsPlan: false, denyIf: [{ id: 'after_unchecked', session: 'unscreened' }] },
   },
 };
 ```
@@ -91,19 +97,27 @@ Put it in the issuer's `person: { resolver: person, version: 'owners-1' }`. [Age
 A detector is a risk engine with `evaluateResponse`. It looks at each tool answer and returns scores and rule IDs. It can't block the answer it looked at. Your engine can read the scores on later calls (`ctx.session.scores`) and decide; the rulebook's conditions don't read scores.
 
 - **What it costs:** every checked answer needs one more flush to disk before the caller gets it. If the record isn't on disk within 10 seconds, the caller gets a fixed text that says the call ran and not to repeat it (or that it is safe to repeat, for a tool with `sideEffects: 'none'`).
-- **If it is slow or fails:** it has 1 second. The answer still goes through, and the person's session is marked for 48 hours (rules with `unscreened` act on it).
+- **If it is slow or fails:** it has 1 second. The answer still goes through, and the person's session is marked for up to 48 hours, or until the session ends, if that is sooner. Rules with `unscreened` act on the mark, for example:
+
+```js
+// Refused while an earlier answer is unchecked.
+delete_account: { needsPlan: false, denyIf: [{ id: 'after_unchecked', session: 'unscreened' }] },
+```
+
+  Without a detector no answer is ever marked, and MCPack warns at startup that such a rule can't fire for new answers.
 - **Score names must be fixed words,** such as `injection`. Never build one from the answer: names are written into the evidence. So are rule IDs.
 - **If it never yields** (a tight loop) it stops the gate.
 
 ## Limits
 
+- **One gate, one session.** Two gates never share a session, whatever the person. See [What a session is](#what-a-session-is).
 - **Copied data isn't recognised.** 2.0 goes by what was reached, not by what a later call says.
 - **A label is coarse.** After one customer read, a harmless email waits for approval too.
 - **Different persons share nothing.** Data that one person's agent passes to another person's agent isn't noticed.
 - **24 quiet hours end a session.** An agent that never rests keeps one for good.
-- **Two direct calls at the same moment can both run,** even when each tool's rule would refuse it once the other had run. What must be kept apart for certain needs an approval on both tools.
+- **Two direct calls at the same moment can both run,** even when each tool's rule would refuse it once the other had run. What must be kept apart for certain needs, beside the session rule, a hold on both tools that doesn't depend on the session (above a threshold, or on a condition about its arguments). An approval of one is then checked again when it runs.
 - **An approval can end because the session got worse while it waited.** The rules are checked again when it runs.
 - **Answers that keep raising a kept score** can make an approval ask you to try again.
 - **An operator's run again counts what its own earlier run added** (`mcpack-approve`, or the approver API's `redispatch`). If a rule on the person's session covers a class the tool itself reaches, the run is refused (`rules_changed`): settle the dead letter. The agent's next call then meets the same rule. With the rule in `hold.when` it is held and runs once approved; with `denyIf` it is refused until the session ends.
 - **Labels count from the configuration that has them.**
-- **One machine.** Copies of a deployment on different machines don't share sessions.
+- **One machine.** Every copy of a deployment runs on one machine ([journal](journal.md#copies-on-one-machine-only)).

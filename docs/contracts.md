@@ -580,7 +580,7 @@ The hook runs once, before the first try to record the answer. Its context is th
 
 ### 3.6 Sessions **[PUBLIC, STABLE]**
 
-**One session per person** (`userKey`, §2), shared by every agent, client and copy that acts for them. It is in use when the rulebook labels tools with data classes or has a session condition, or when the engine has `evaluateResponse`. Otherwise nothing is read, written or built, and `ctx.session` is absent.
+**One session per person** (`userKey`, §2), shared by every agent, client and copy of one deployment that acts for them. It is in use when the rulebook labels tools with data classes or has a session condition, or when the engine has `evaluateResponse`. Otherwise nothing is read, written or built, and `ctx.session` is absent.
 
 <!-- contract -->
 ```ts
@@ -641,7 +641,7 @@ For a tool with `sideEffects: 'none'`, from the second sentence on: `This tool c
 
 **Runs on approval** are judged with the session as it is then, so an approval can end because the person's session got worse while it waited. An operator's run again (`redispatch`, §6) is judged the same way and counts what its own earlier run added, so a rule on a data class that the tool itself reaches can refuse it (`rules_changed`): settle the dead letter. The agent's next call meets the same rule: with the rule in `hold.when` it is held and runs once approved, with `denyIf` it is refused until the session ends.
 
-**Calls at the same moment.** A direct call is judged before its tool joins. So two direct calls of one person at the same moment can both run, even when each tool's rule refuses it once the other has run; so can a direct call beside a run on approval. What a rule must keep apart for certain needs an approval on both tools: a run on approval starts only while the session is as its checks read it.
+**Calls at the same moment.** A direct call is judged before its tool joins. So two direct calls of one person at the same moment can both run, even when each tool's rule refuses it once the other has run; so can a direct call beside a run on approval. What a rule must keep apart for certain needs a hold on both tools that doesn't depend on the session, beside the session rule: a run on approval starts only while the session is as its checks read it.
 
 **Groups of agents [DOCUMENTED].** Give each agent its own identity, so each has its own role, and give the agents of one job or owner one `userKey` through a person resolver, so that what one reads and another sends is one session. The cost: one agent's unchecked answer or high score counts for the whole group. Agents with different `userKey`s share nothing.
 
