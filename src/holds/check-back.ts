@@ -54,7 +54,7 @@ import { pseudonymsOf } from '../plans/plan-store.js';
 import type { PlanHint } from '../pipeline/refusals.js';
 import { heldResult } from './admit.js';
 import { matchesContentHash, neverSent } from './hold-store.js';
-import type { CallHoldRecord, HoldRefusal, HoldStore, ReadHold } from './hold-store.js';
+import type { CallHoldRecord, HoldStore, KnownHoldRefusal, ReadHold } from './hold-store.js';
 
 /**
  * The fixed hold texts of a check-back (ADR-003 §1 "Hold texts", §5.5).
@@ -79,7 +79,7 @@ export const HOLD_TEXTS = Object.freeze({
 });
 
 /** The plan hint a refused hold's reason maps to (ADR-003 §5.5). */
-const REFUSAL_HINTS: Readonly<Partial<Record<HoldRefusal, PlanHint>>> = Object.freeze({
+const REFUSAL_HINTS: Readonly<Partial<Record<KnownHoldRefusal, PlanHint>>> = Object.freeze({
   plan_expired: 'expired',
   policy_changed: 'expired',
   over_limits: 'over_limits',
@@ -215,9 +215,9 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
         // The run may have ended between the two reads.
         return (await resultOf(hold)) ?? holdStatusResult(record.status, id, decisionId, HOLD_TEXTS[neverSent(record) ? 'not_sent' : record.status]);
       case 'refused': {
-        if (record.refusal === 'rules_changed' || record.refusal === 'upstream_changed') return holdStatusResult('refused', id, decisionId, HOLD_TEXTS[record.refusal]);
+        if (record.refusal === 'rules_changed' || record.refusal === 'upstream_changed') return holdStatusResult('refused', id, decisionId, HOLD_TEXTS[record.refusal as 'rules_changed' | 'upstream_changed']);
         // A secret limit refused the run: no hint that would reveal it (D-18-41).
-        const hint = record.refusal === undefined || record.genericAnswer === true ? undefined : REFUSAL_HINTS[record.refusal];
+        const hint = record.refusal === undefined || record.genericAnswer === true ? undefined : REFUSAL_HINTS[record.refusal as KnownHoldRefusal];
         if (hint === undefined) return genericRefusal(decisionId);
         return holdStatusResult('refused', id, decisionId, PLAN_HINT_TEXTS[hint]);
       }
@@ -227,7 +227,7 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
         return holdStatusResult(record.status, id, decisionId, HOLD_TEXTS[record.status]);
       case 'expired':
       case 'closed':
-        return holdStatusResult(record.status, id, decisionId, HOLD_TEXTS[record.refusal === 'upstream_changed' ? record.refusal : 'expired']);
+        return holdStatusResult(record.status, id, decisionId, HOLD_TEXTS[record.refusal === 'upstream_changed' ? 'upstream_changed' : 'expired']);
       /* v8 ignore next 2 -- 'approved' is a plan hold's status, and plan holds never reach here */
       default:
         return genericRefusal(decisionId);

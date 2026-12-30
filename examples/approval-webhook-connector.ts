@@ -85,6 +85,8 @@ export interface ApprovalScreen {
   show(card: ApprovalCard, decide: (answer: 'approve' | 'deny') => Promise<void>): Promise<'approve' | 'deny' | undefined>;
   /** A hold's later events: decided elsewhere, completed, expired. */
   update(holdId: string, event: HoldEvent): void;
+  /** Something the person should know about a decision sent later. */
+  note(holdId: string, text: string): void;
 }
 
 /**
@@ -95,6 +97,7 @@ export function stubScreen(policy?: (card: ApprovalCard) => 'approve' | 'deny' |
   const cards: ApprovalCard[] = [];
   const updates: { readonly holdId: string; readonly type: HoldEvent['type']; readonly status: HoldEvent['status'] }[] = [];
   const pending = new Map<string, (answer: 'approve' | 'deny') => Promise<void>>();
+  const notes: { readonly holdId: string; readonly text: string }[] = [];
   const screen: ApprovalScreen = {
     async show(card, decide) {
       cards.push(card);
@@ -106,11 +109,15 @@ export function stubScreen(policy?: (card: ApprovalCard) => 'approve' | 'deny' |
       updates.push({ holdId, type: event.type, status: event.status });
       if (event.type !== 'hold.created') pending.delete(holdId);
     },
+    note(holdId, text) {
+      notes.push({ holdId, text });
+    },
   };
   return {
     screen,
     cards,
     updates,
+    notes,
     /** The person answers a waiting card. */
     async answer(holdId: string, answer: 'approve' | 'deny'): Promise<void> {
       const decide = pending.get(holdId);
@@ -128,7 +135,11 @@ export function screenConnector(screen: ApprovalScreen): ApprovalConnector {
   return {
     async present(view, ctx) {
       const answer = await screen.show(approvalCard(view), async (later) => {
-        await ctx.decide({ decision: later });
+        const sent = await ctx.decide({ decision: later });
+        // A later version may add reasons (both lists are open), so no reason is read as "the call did not run":
+        // the person is told to read the hold again before deciding anything.
+        const reason = sent.ok ? sent.refusal : sent.reason;
+        if (reason !== undefined) screen.note(view.holdId, `Check this hold before deciding again: the answer was "${reason}".`);
       });
       return answer === undefined ? undefined : { decision: answer };
     },

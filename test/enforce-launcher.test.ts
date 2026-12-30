@@ -14,10 +14,11 @@ import { CHECK_IDS, runEnforceCheck } from '../src/enforce/check.js';
 import type { EnforceCheckInput, EnforceCheckResult } from '../src/enforce/check.js';
 import { LAUNCHER_DETAIL, launcherCheck, systemLaunch, systemScriptIsFile } from '../src/enforce/checks/launcher.js';
 import type { LaunchFacts } from '../src/enforce/checks/launcher.js';
+import { UPSTREAM_DETAIL } from '../src/enforce/checks/upstream.js';
 import { readEnforceConfig } from '../src/enforce/config.js';
 import type { EnforceIo } from '../src/enforce/io.js';
 import { LAUNCH_SENSITIVE_EXEMPTIONS, LAUNCH_SENSITIVE_NAMES, LAUNCH_SENSITIVE_PREFIXES, launchSensitive } from '../src/enforce/names.js';
-import { NODE_OPTION_ALLOW_LIST, scanNodeOptions } from '../src/enforce/node-options.js';
+import { knowsDisableSigusr1, NODE_OPTION_ALLOW_LIST, scanNodeOptions } from '../src/enforce/node-options.js';
 import { enforceFailText } from '../src/enforce/report.js';
 import { LAUNCH_SENSITIVE_NAMES as SUDO_NAMES, LAUNCH_SENSITIVE_PREFIXES as SUDO_PREFIXES } from '../src/enforce/sudo/defaults.js';
 import type { EnforceConfig } from '../src/types.js';
@@ -121,6 +122,8 @@ const ALLOWED: ReadonlyArray<readonly string[]> = [
   ['--unhandled-rejections', 'warn-with-error-code'],
   ['--title=mcpack-gate'],
   ['--title', 'mcpack gate'],
+  // Node 22.13.0, MCPack's minimum, doesn't have it (GW-E3 below).
+  ...(knowsDisableSigusr1(process.versions.node) ? [['--disable-sigusr1']] : []),
 ];
 
 /** Options the list refuses, and how each is named in the detail: its name, never its value (the draft's Amendment 2, text 5). */
@@ -184,11 +187,13 @@ describe('EN: Node\'s option allow-list (§1.2 `command`)', () => {
       '--stack-size=<n>',
       '--unhandled-rejections=<mode>',
       '--title=<text>',
+      '--disable-sigusr1',
       '--',
     ]);
     expect(Object.isFrozen(NODE_OPTION_ALLOW_LIST)).toBe(true);
     // Every documented option is exercised by ALLOWED (or is `--`, below).
-    for (const option of NODE_OPTION_ALLOW_LIST.filter((one) => one !== '--')) {
+    const here = NODE_OPTION_ALLOW_LIST.filter((one) => one !== '--' && (one !== '--disable-sigusr1' || knowsDisableSigusr1(process.versions.node)));
+    for (const option of here) {
       const name = option.split('=')[0]!;
       expect(ALLOWED.some((args) => args[0]!.split('=')[0] === name), name).toBe(true);
     }
@@ -306,6 +311,32 @@ describe('EN: Node\'s option allow-list (§1.2 `command`)', () => {
     },
     SPAWN_TIMEOUT,
   );
+});
+
+describe('GW-E3: --disable-sigusr1 is allowed only where Node has it', () => {
+  const ARGS = ['/usr/bin/node', '--disable-sigusr1', SCRIPT];
+
+  it('by version, as Node\'s CLI reference lists it, and as this Node\'s own list says', () => {
+    for (const version of ['22.14.0', '22.23.3', '23.7.0', '23.11.1', '24.0.0', '26.1.0']) expect(knowsDisableSigusr1(version), version).toBe(true);
+    for (const version of ['20.18.0', '22.13.0', '22.13.1', '23.0.0', '23.6.1']) expect(knowsDisableSigusr1(version), version).toBe(false);
+    expect(knowsDisableSigusr1(process.versions.node)).toBe(process.allowedNodeEnvironmentFlags.has('--disable-sigusr1'));
+  });
+
+  it('on Node 22.13.0 it is refused, with a text that says why', () => {
+    const scan = scanNodeOptions(ARGS, 1, '22.13.0');
+    expect(scan).toEqual({ kind: 'refused', option: '--disable-sigusr1', why: "Node 22.13.0 doesn't have it (it is in Node 22.14.0, 23.7.0 and later)" });
+    expect(LAUNCHER_DETAIL.option('--disable-sigusr1', scan.kind === 'refused' ? scan.why : undefined)).toBe(
+      "Node option --disable-sigusr1 isn't on the allow-list: Node 22.13.0 doesn't have it (it is in Node 22.14.0, 23.7.0 and later)",
+    );
+    expect(UPSTREAM_DETAIL.option('files', '--disable-sigusr1', 'why')).toBe('upstream "files": Node option --disable-sigusr1 isn\'t on the allow-list: why');
+  });
+
+  it('where Node has it the gate\'s own command line passes; with a value it is never taken', () => {
+    expect(scanNodeOptions(ARGS, 1, '22.14.0')).toEqual({ kind: 'script', index: 2 });
+    const { input, io } = withOptions(['--disable-sigusr1']);
+    expect(launcherCheck(input, io).status).toBe(knowsDisableSigusr1(process.versions.node) ? 'pass' : 'fail');
+    expect(scanNodeOptions(['/n', '--disable-sigusr1=true', SCRIPT], 1, '24.0.0')).toMatchObject({ kind: 'refused', option: '--disable-sigusr1=…' });
+  });
 });
 
 // ─── The launch-sensitive names ─────────────────────────────────────────────────

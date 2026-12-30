@@ -163,14 +163,14 @@ describe('EN-9b: config.enforce is read once, in both modes, and every bound of 
     expect(reading({ ...enforceFixture(), upstreamCode: ['/ok', 'no'] })).toThrow(/upstreamCode\[1\] must be an absolute path/);
   });
 
-  it('paths: at most 64; upstreamCode: 1 to 16', () => {
+  it('paths: at most 64; upstreamCode: 1 to 64', () => {
     const list = (count: number) => Array.from({ length: count }, (_, index) => `/p${index}`);
     expect(reading({ ...enforceFixture(), paths: list(64) })).not.toThrow();
     expect(reading({ ...enforceFixture(), paths: list(65) })).toThrow(/paths must have 0 to 64 elements, but it has 65/);
-    expect(reading({ ...enforceFixture(), upstreamCode: list(16) })).not.toThrow();
-    expect(reading({ ...enforceFixture(), upstreamCode: list(17) })).toThrow(/upstreamCode must have 1 to 16 elements, but it has 17/);
-    expect(reading({ ...enforceFixture(), upstreamCode: [] })).toThrow(/upstreamCode must have 1 to 16 elements, but it has 0/);
-    expect(ENFORCE_LIMITS).toMatchObject({ commandElements: 64, stringBytes: 4_096, envNames: 64, envBytes: 65_536, paths: 64, upstreamCode: 16 });
+    expect(reading({ ...enforceFixture(), upstreamCode: list(64) })).not.toThrow();
+    expect(reading({ ...enforceFixture(), upstreamCode: list(65) })).toThrow(/upstreamCode must have 1 to 64 elements, but it has 65/);
+    expect(reading({ ...enforceFixture(), upstreamCode: [] })).toThrow(/upstreamCode must have 1 to 64 elements, but it has 0/);
+    expect(ENFORCE_LIMITS).toMatchObject({ commandElements: 64, stringBytes: 4_096, envNames: 64, envBytes: 65_536, paths: 64, upstreamCode: 64 });
   });
 
   it('no lone surrogate and no NUL, in any string it reads', () => {
@@ -218,7 +218,7 @@ describe('EN-13c-8: config.enforce.declaredPrograms (board decision of 2026-12-1
     expect(Object.isFrozen(read.declaredPrograms) && Object.isFrozen(read.declaredPrograms![0]) && Object.isFrozen(read.declaredPrograms![0]!.code)).toBe(true);
     expect(readEnforceConfig(declaring([]))!.declaredPrograms).toEqual([]);
     expect(Object.hasOwn(readEnforceConfig(enforceFixture())!, 'declaredPrograms')).toBe(false);
-    expect(ENFORCE_LIMITS).toMatchObject({ declaredPrograms: 16, declaredProgramCode: 16 });
+    expect(ENFORCE_LIMITS).toMatchObject({ declaredPrograms: 64, declaredProgramCode: 16 });
   });
 
   it('an entry has exactly upstream, program and code: an unknown key, a missing one or a value that isn\'t an object is refused', () => {
@@ -232,11 +232,11 @@ describe('EN-13c-8: config.enforce.declaredPrograms (board decision of 2026-12-1
     expect(reading({ ...enforceFixture(), declaredProgram: [] })).toThrow('it accepts "launcher", "paths", "upstreamCode", "declaredPrograms", "declaration".');
   });
 
-  it('at most 16 entries, each with 1 to 16 code paths', () => {
+  it('at most 64 entries, each with 1 to 16 code paths', () => {
     const entries = (count: number) => Array.from({ length: count }, (_, index) => ({ ...PERL, upstream: `u${index}` }));
     const paths = (count: number) => Array.from({ length: count }, (_, index) => `/opt/c${index}`);
-    expect(reading(declaring(entries(16)))).not.toThrow();
-    expect(reading(declaring(entries(17)))).toThrow(`MCPack: ${at} must have 0 to 16 elements, but it has 17.`);
+    expect(reading(declaring(entries(64)))).not.toThrow();
+    expect(reading(declaring(entries(65)))).toThrow(`MCPack: ${at} must have 0 to 64 elements, but it has 65.`);
     expect(reading(entry({ code: paths(16) }))).not.toThrow();
     expect(reading(entry({ code: paths(17) }))).toThrow(`MCPack: ${at}[0].code must have 1 to 16 elements, but it has 17.`);
     expect(reading(entry({ code: [] }))).toThrow(`MCPack: ${at}[0].code must have 1 to 16 elements, but it has 0.`);

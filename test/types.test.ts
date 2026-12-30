@@ -264,6 +264,15 @@ interface ExecutionRecord0 {
   readonly contradicted?: true;
 }
 
+describe('the refusal lists are open (21D, F7)', () => {
+  it('each takes a value a later version adds, so a switch over it needs a default', () => {
+    expectTypeOf<'newer'>().toExtend<root.HoldRefusal>();
+    expectTypeOf<'newer'>().toExtend<root.ApprovalRefusal>();
+    expectTypeOf<'newer'>().toExtend<root.DeadLetterRefusal>();
+    expectTypeOf<'newer'>().toExtend<root.ExecutionErrorClass>();
+  });
+});
+
 describe('the contract move keeps every public type (20-14b)', () => {
   it('each moved name is one type: from the package root, src/contracts.ts and its old module', () => {
     expectTypeOf<root.Outcome>().toEqualTypeOf<contracts.Outcome>();

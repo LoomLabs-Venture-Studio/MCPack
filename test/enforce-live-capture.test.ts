@@ -631,7 +631,7 @@ describe('docs/enforce-live-run.md, the runbook', () => {
     expect(json.launcher).toEqual({
       wrapper: '/usr/local/sbin/mcpack-gate-launcher',
       cwd: '/srv/mcpack-gate',
-      command: ['/opt/mcpack-node/bin/node', '/opt/mcpack-gate/gate.mjs'],
+      command: ['/opt/mcpack-node/bin/node', '--disable-sigusr1', '/opt/mcpack-gate/gate.mjs'],
       env: { PATH: '/opt/mcpack-node/bin:/usr/bin:/bin', HOME: '/srv/mcpack-gate' },
     });
     // The keys the gate and the script read are there.
