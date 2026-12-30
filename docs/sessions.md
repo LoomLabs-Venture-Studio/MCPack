@@ -52,13 +52,17 @@ Leave out `config.enforce`. MCPack then runs the same session code and blocks no
 
 ## Grouping your agents
 
-For two agents to share a session they must have the same `userKey`. Do this:
+Two agents share a session when they have the same `userKey`. How a caller gets one depends on how they connect.
+
+**Over stdio there is nothing to set up, and nothing to separate.** MCPack never asks a person resolver on stdio. Every stdio client is served as the one static principal in the configuration (`identity.static`, or what `defaultRole` gives), with its one role. Copies that share a journal must agree on it. So all stdio clients of a deployment are one person with one session: two desktop clients on one machine are grouped already. Giving each agent its own role, or different people their own sessions, needs HTTP with tokens.
+
+**Over HTTP the person comes from the token:** a claim, or a person resolver. Do this:
 
 1. **Give each agent its own identity,** so that each can have its own role.
 2. **Give the agents of one job or owner one `userKey`** with a person resolver.
 3. **Never give an agent an approver token or an approver role.** Approvals are for people.
 
-A person resolver turns a verified token into the person behind it. MCPack refuses a token the resolver doesn't know:
+A person resolver (HTTP only) turns a verified token into the person behind it. MCPack refuses a token the resolver doesn't know:
 
 ```ts
 import type { PersonResolver } from '@llvs/mcpack';
@@ -78,8 +82,7 @@ export const person: PersonResolver = (token) => {
 
 Put it in the issuer's `person: { resolver: person, version: 'owners-1' }`. [Agents with their own identity](agent-identity.md#2-agents-under-an-owner) shows the whole configuration.
 
-- **The issuer is part of the name.** `userKey` is the issuer plus the resolver's answer. Agents from two issuers are never one person.
-- **Over stdio** MCPack serves one configured person, so every stdio client of that deployment is one person, and one session.
+**The issuer is part of the name.** `userKey` is the issuer plus the resolver's answer. Agents from two issuers are never one person.
 
 **What grouping costs.** One agent's unchecked answer or high score counts for the whole group. So does a label: once one agent reads customer data, the others are held too. The group also shares rolling caps and limits, and one agent of the group can't approve another's hold.
 
