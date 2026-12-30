@@ -50,7 +50,9 @@
  * `clock` (the gate's time and `metrics().clock`) and `plan` (a plan record's
  * version, status and expiry); and for 22-15: `compact`'s `killAt` (`SIGKILL` just before the copy's n-th change to
  * the disk once the snapshot is drafted) and `checkpoints` (the kept file waits for the checkpoint store too, as the
- * duty's does, so a copy can start after it), and `destroy` (the handle's, answering how long it took). A copy's system clock is injected
+ * duty's does, so a copy can start after it), and `destroy` (the handle's, answering how long it took); `torn` with `killAt` dies in
+ * the middle of a write, not before it, as {@link CopyTweak.dieAt} does during a start; and `windows` (usage windows of `n` other
+ * people under the active content key, as calls of theirs would leave them). A copy's system clock is injected
  * ({@link StartOptions.wallOffsetMs}); the real one is never changed. Kill
  * points (`arm`): `before-effect`
  * (`SIGKILL` from inside the tool), `hang` (never answers), `late` (answers
@@ -182,10 +184,12 @@ export interface CopyTweak {
   /** 22-23, for a build that takes the journal over (`newer-build.ts`): how long it waits, and the step at which it kills itself. */
   readonly takeOver?: { readonly deadlineMs?: number; readonly dieAt?: TakeOverStep };
   /**
-   * 21A-fix1: the content key. `'c2'`: c2 active, c1 retired (a content-key switch over a c1 journal); default c1. Keys
-   * are in the fingerprint, so a c2 copy over a c1 copy's journal needs a higher generation.
+   * 21A-fix1: the content key. `'c2'`: c2 active, c1 retired (a content-key switch over a c1 journal); `'c3'`: c3 active, c2
+   * and c1 retired; default c1. Keys are in the fingerprint, so a c2 copy over a c1 copy's journal needs a higher generation.
    */
-  readonly contentKey?: 'c2';
+  readonly contentKey?: 'c2' | 'c3';
+  /** `SIGKILL` at the start's n-th change to the disk: before it, or in the middle of a write. */
+  readonly dieAt?: number;
   /** 21C: the principal keys, the active one first, then the retired ones; default `['p1']`. */
   readonly principalKeys?: readonly ('p1' | 'p2')[];
   /**
@@ -286,10 +290,12 @@ let passBatches = 0;
 let passHeld = false;
 // 22-15 ('compact' with killAt): the changes to the disk made since the snapshot was drafted, and the one to die before.
 let changes = [];
-let killAt = null;
-const changing = (fs) => Object.fromEntries(['write', 'fsync', 'link', 'rename', 'unlink'].map((name) => [name, (...args) => {
+let killAt = tweak.dieAt ?? null;
+let torn = tweak.dieAt !== undefined;
+const changing = (fs) => Object.fromEntries(['write', 'fsync', 'link', 'rename', 'unlink'].map((name) => [name, async (...args) => {
   changes.push(name);
   if (changes.length !== killAt) return fs[name](...args);
+  if (torn && name === 'write') await fs.write(args[0], args[1], args[2], args[3] >> 1, args[4]);
   process.kill(process.pid, 'SIGKILL');
   return new Promise(() => {});
 }]));
@@ -413,7 +419,8 @@ const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url
 // 21A-fix1: c2 with c1 retired, for a content-key switch.
 const [activePrincipal, ...retiredPrincipal] = (tweak.principalKeys ?? ['p1']).map((id) => keyOf(id).active);
 const principalKeys = { active: activePrincipal, ...(retiredPrincipal.length > 0 ? { retired: retiredPrincipal } : {}) };
-const contentKeys = tweak.contentKey === 'c2' ? { active: keyOf('c2').active, retired: [keyOf('c1').active] } : keyOf('c1');
+const contentKeys = tweak.contentKey === undefined ? keyOf('c1')
+  : { active: keyOf(tweak.contentKey).active, retired: (tweak.contentKey === 'c3' ? ['c2', 'c1'] : ['c1']).map((id) => keyOf(id).active) };
 const principal = (subject) => Object.freeze({ kind: 'verified', issuer: 'copies', subject, tenant: 'local', delegation: Object.freeze([]), scopes: Object.freeze([]), quotaKey: 'copies|' + subject, userKey: 'copies|' + subject });
 // Each flush's moments (ready to wait, lock taken, lock released) as epoch ms: comparable across copies (MC-5).
 const stamps = [];
@@ -644,6 +651,16 @@ const ops = {
     );
   },
   holdKey: async ({ holdId }) => holdKeyOf(content, holdId),
+  windows: async ({ n, from = 0 }) => {
+    const value = { v: 1, buckets: [[started.gate.now(), 1, 5]], windowSeconds: 86400 };
+    const name = (i) => 'usage/hmac-sha384:' + content.active.id + ':' + (from + i).toString(16).padStart(96, '0');
+    for (let i = 0; i < n; i += 4000) {
+      const put = Object.fromEntries(Array.from({ length: Math.min(4000, n - i) }, (_, j) => [name(i + j), value]));
+      const done = await store.commit({ put });
+      if (!done.ok) throw new Error('windows: ' + done.conflict);
+    }
+    return n;
+  },
   joinSession: async ({ person }) => {
     const { joinSession, readSession, sessionNames } = await load('session/store.js');
     const read = await readSession(store, sessionNames(started.keys.principal, person), started.gate);
@@ -747,12 +764,13 @@ const ops = {
   // 19-15 (T-M4): compact now, as the compaction duty would once a trigger is due (no checkpoint store wait).
   // 19-15 option B: with waitRecords, the draft is followed by a wait until other copies appended that many records
   // (the delta folded in under the lock); answers the heads at the draft and under the lock.
-  compact: async ({ waitRecords, killAt: at, checkpoints = false } = {}) => {
+  compact: async ({ waitRecords, killAt: at, torn: half = false, checkpoints = false } = {}) => {
     let draftHead = null;
     const afterDraft = async () => {
       draftHead = store.headSeq;
       changes = [];
       killAt = at ?? null;
+      torn = half;
       const end = Date.now() + 15000;
       while (store.headSeq < draftHead + (waitRecords ?? 0) && Date.now() < end) {
         await store.catchUp();
@@ -792,6 +810,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     send({ id, ok: false, error: String(error?.message ?? error) });
   }
 });
+killAt = null;
 send({ ready: true, writer: store.writerNumber, pid: process.pid });
 `;
 
@@ -932,7 +951,7 @@ function writeScripts(root: string): { readonly copy: string; readonly helper: s
 export function copyDeployment(root: string, options: CopyOptions = {}): CopyDeployment {
   if (!existsSync(join(DIST, 'serve.js'))) throw new Error('copy-runner: no dist/ build; run npm run build first.');
   const scripts = writeScripts(root);
-  const keys = Object.fromEntries(['r1', 's1', 'c1', 'c2', 'w1', 'p1', 'p2'].map((id) => [id, randomBytes(32).toString('base64url')]));
+  const keys = Object.fromEntries(['r1', 's1', 'c1', 'c2', 'c3', 'w1', 'p1', 'p2'].map((id) => [id, randomBytes(32).toString('base64url')]));
   const journalDir = join(root, 'journal');
   // 19-12: the approver's token file, private (mode 600).
   const tokenFile = options.approverToken === true ? join(root, 'approver.token') : undefined;
@@ -1004,6 +1023,21 @@ export function journalVerify(journalDir: string, checkpoints?: string): Promise
       resolve({ code: err === null ? 0 : Number(err.code), json: stdout.trim() === '' ? {} : (JSON.parse(stdout) as Record<string, unknown>), stderr });
     });
   });
+}
+
+/**
+ * The batches a journal has gained since it was `before`, by their headers; throws when it no longer begins with those
+ * bytes. While a copy lives, a test can't ask for the same file: the copy writes on its own (the drain's position, about
+ * a second after a call). It can ask who wrote what came after.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function writtenSince(path: string, before: Uint8Array): { readonly format: number; readonly writer: number }[] {
+  const raw = readFileSync(path);
+  if (!raw.subarray(0, before.length).equals(before)) throw new Error(`copy-runner: the journal's first ${before.length} bytes have changed`);
+  const out: { format: number; writer: number }[] = [];
+  for (let at = before.length; at < raw.length; at += 44 + raw.readUInt32LE(at + 24)) out.push({ format: raw.readUInt16LE(at + 4), writer: raw.readUInt32LE(at + 8) });
+  return out;
 }
 
 /**
@@ -1109,7 +1143,7 @@ export class CopyProcess {
     const proc = new CopyProcess(child);
     const lines = createInterface({ input: child.stdout });
     await new Promise<void>((resolve, reject) => {
-      const early = (): void => reject(new Error(`copy-runner: the child exited before it was ready:\n${proc.#stderr}`));
+      const early = (_code: number | null, by: NodeJS.Signals | null): void => reject(new Error(`copy-runner: the child exited before it was ready:\n${proc.#stderr}${by === null ? '' : `(${by})`}`));
       child.once('exit', early);
       lines.on('line', (line) => {
         let message: { ready?: true; writer?: number; pid?: number; id?: number; ok?: boolean; value?: unknown; error?: string };

@@ -63,6 +63,7 @@ import { canonicalise } from '../canonical.js';
 import { HASH_ALGS, type Digest, type HashAlg } from '../crypto/digest.js';
 import type { HashSetting } from '../state/store.js';
 import {
+  CARRIED_KEY,
   checkRecordShape,
   decodeRecord,
   HEX_LENGTH,
@@ -412,14 +413,8 @@ const RECORD_PROBLEM_TEXT: Readonly<Record<RecordProblem, string>> = {
 
 // ── The chain state ──────────────────────────────────────────────────────────
 
-/**
- * The state key of the `carried` list (ADR-004 decision 9, red team RT-16;
- * board Q5): `{ "v": 0, "items": { "<id>": HashSetting } }`, an ID being a
- * hold ID or a window's state key. **[INTERNAL]**
- *
- * @since v2.0 (Phase 19)
- */
-export const CARRIED_KEY = 'mcpack/carried';
+// The carried list's key: the format knows it, because its record alone may be long.
+export { CARRIED_KEY };
 
 /**
  * The state key of the last compaction's record (`CompactionRecord`,

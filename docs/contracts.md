@@ -1136,7 +1136,7 @@ Stage 7 runs the built-in rule engine and then the configured `riskEngine`. Eith
 - **A second lock.** A run on approval or a re-dispatch compares the hold's binding just before its policy hash, and is refused `upstream_changed` (rule `hold.upstream_changed`) when they differ. A dead letter keeps its binding: it can be settled at any time, and run again only on the upstream it was made for. A call under a plan with another binding is refused with the hint for an expired plan (rule `plan.upstream_changed`).
 - **A start that can't end an item is refused,** and so is one that reads a newer generation while it ends them. A hold, or a plan ended without a record, whose batch was already waiting for the write lock when the newer generation's record landed can still end; that only refuses an approval, never allows one.
 
-**Journal format 2.** Every batch a 21A copy writes is journal format 2; a build that doesn't know it refuses the file at start, naming the format, and its writes fail at the catch-up. 21A reads formats 1 and 2.
+**Journal format 3.** Every batch a copy writes is journal format 3 (format 2 until then; changed on 2026-12-29 with the board's approval); a build that doesn't know it refuses the file at start, naming the format, and its writes fail at the catch-up. MCPack reads formats 1, 2 and 3.
 
 ## 7. The approver API and listener
 

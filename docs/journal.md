@@ -155,9 +155,9 @@ A refused copy appends nothing to the journal.
 
 ### The format, and older copies
 
-Every batch a 2.0 build writes is journal format 2 (only the header's version number differs). 2.0 reads formats 1 and 2, so a journal an earlier build wrote carries on. **Code from before this change reads format 1 only:** it refuses a format-2 journal at startup, as damage, with the file untouched (never accept the truncation it offers: it would cut every new batch), and fails at its next write. **Stop every older copy before the first new copy starts.** A copy left running keeps serving what it read until that write.
+Every batch a 2.0 build writes is journal format 3. 2.0 reads formats 1, 2 and 3, so a journal an earlier development build wrote carries on. Format 2 changed only the header's version number; format 3 also lets the list of a key change be longer than any other record ([switching keys](#switching-keys-or-the-hash-method)). (Changed on 2026-12-29 with the board's approval.) **Older development builds refuse the journal from the first new batch on,** and write nothing: one that knows format 2 with the newer-version text below, and one that knows format 1 only as damage (never accept the truncation it offers: it would cut every new batch). **Stop every older copy before the first new copy starts.** A copy left running keeps serving what it read until its next read of the journal.
 
-There are no downgrade steps. Going back means restoring a backup made before the upgrade ([restore a backup](#option-1-restore-a-backup)), and everything recorded after the backup is gone. A batch of a format above 2 is a newer MCPack's work, never damage: startup, `mcpack journal verify` (exit 3), `accept-truncation`, `restore` and `clock-reset` (exit 1) refuse it with `MCPack: the journal was written by a newer version of MCPack (format <n>); this version reads formats 1 and 2. Upgrade this copy or stop it.` and write nothing. (`restore` refuses such a backup. Restoring an older backup over a newer version's journal is the way back.) Startup and those three commands look for it before they take a lock; `verify` takes none. A copy that is already running stops when it reads such a batch ([a newer version beside an older one](#a-newer-version-beside-an-older-one)).
+There are no downgrade steps. Going back means restoring a backup made before the upgrade ([restore a backup](#option-1-restore-a-backup)), and everything recorded after the backup is gone. A batch of a format above 3 is a newer MCPack's work, never damage: startup, `mcpack journal verify` (exit 3), `accept-truncation`, `restore` and `clock-reset` (exit 1) refuse it with `MCPack: the journal was written by a newer version of MCPack (format <n>); this version reads formats 1, 2 and 3. Upgrade this copy or stop it.` and write nothing. (`restore` refuses such a backup. Restoring an older backup over a newer version's journal is the way back.) Startup and those three commands look for it before they take a lock; `verify` takes none. A copy that is already running stops when it reads such a batch ([a newer version beside an older one](#a-newer-version-beside-an-older-one)).
 
 ### Where the journal can live in enforce mode
 
@@ -292,7 +292,7 @@ Whoever can write in the journal's directory can take the lock, and so make ever
 1. **The older copy stops at its next read of the journal.** A call that reads the journal brings that on at once; an idle copy reads it at least about every 5 seconds. It logs why, once:
 
    ```
-   MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: the journal was written by a newer version of MCPack (format 3); this version reads formats 1 and 2. Upgrade this copy or stop it.
+   MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: the journal was written by a newer version of MCPack (format 4); this version reads formats 1, 2 and 3. Upgrade this copy or stop it.
    ```
 
    It writes nothing after that and changes nothing in the file. It refuses gated calls, with the line every such stop gives while calls arrive: `MCPack: evidence can't be written (journal failed); gated calls are refused.` A call it had in flight can't record how it ended, as after a crash.
@@ -420,6 +420,8 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | A switch with copies running | `MCPack: a hash or key switch needs every other copy of this deployment stopped. Stop them (for a desktop client, quit it) and start again.` |
 | A weaker hash method | `MCPack: this copy's hash method is sha256, weaker than the journal's sha384: hash method switches are one-way (sha256, then sha384, then sha512). Start with sha384 or a stronger method.` |
 | A retired key made active again | `MCPack: this copy's active content key "c1" was retired by an earlier switch, and a retired key ID is never active again. The journal's active content key is "c2": start with it, or with a new key ID.` |
+| A list of running limits too long for one batch ([below](#switching-keys-or-the-hash-method)) | `MCPack: the content-key switch would carry 24,004 running limits and dead letters by name, more than one journal batch holds (4,316,340 bytes; the limit is 4,194,304, about 23,325 names of this length). The switch changed nothing. Keep the current key, and try again later: ended limits leave the list at a compaction, at the latest a day after they end while a copy is running. See docs/journal.md ("Switching keys or the hash method").` |
+| No room for another retired key ID ([below](#switching-keys-or-the-hash-method)) | `MCPack: the key switch would add to a list of retired key IDs that is full (17,434 bytes; the limit is 17,408). The switch changed nothing. Keep the current keys. See docs/journal.md ("Switching keys or the hash method").` |
 | Sessions still need an older principal key ([below](#peoples-sessions-and-the-principal-key)) | `MCPack: 3 sessions still need the principal key "p1", until 2026-12-10T12:01:00.000Z. Keep it in config.keys until then.` |
 | Sessions would need two older principal keys | `MCPack: the principal key can't change again yet: 3 sessions still use "p1", from before the last change, until 2026-12-10T12:01:00.000Z.` |
 | Session records that can't be read ([below](#peoples-sessions-and-the-principal-key)) | `MCPack: warning: session records in the journal that can't be read: 2. Calls of the people they belong to are refused until the sweep deletes the records, once it has seen them unchanged for 24 hours and a minute.` |
@@ -536,8 +538,9 @@ Changing the active content key, the principal key or the hash method is a **swi
 
 1. A copy whose keys differ from the journal's asks for the presence lock exclusively. While other copies run it retries for 10 s, reading the journal's setting again each time (another copy starting with the same new keys may switch first, and then this one starts normally), and then refuses to start.
 2. For a content-key or method change, it closes every live hold and plan made under the old key (one made for another tool server ends with a record: [below](#which-key-changes-cost-a-record)): a pending hold is closed and its stored request deleted, and the sweep removes the hold itself as it does an expired one; a hold whose call was running becomes a dead letter, as when the copy running it dies: an `uncertain` evidence record with the rule `hold.switch`, and a `hold.uncertain` event; a plan is closed (the agent declares a new one). If that record can't be made (the old content key isn't loaded, or the record couldn't be built), the hold is still a dead letter, without its record and event, and the start logs `MCPack: warning: the hash or key switch closed 1 running hold without an evidence record (…)` to stderr. This is written in batches of at most 128 items; a switch stopped partway is continued by the next start.
-3. Dead letters, and every running rolling cap, usage window and admission counter, are **carried**: they keep their old-key names, and the retired key reads them until their windows end, so a rotation never resets a limit (board decision Q5 (a)). Keep the old content key in the key file's `retired` list until the longest window has ended and every dead letter is settled.
-   The carried list is one journal record, so it has a size limit: with short key IDs it holds about 95 usage windows or 90 admission counters (fewer with longer key IDs). The switch measures the list before it closes anything, and if it doesn't fit the start stops with `the content-key switch would carry <n> items … The switch changed nothing`. Keep the current content key in that case: waiting doesn't help, since a person's counters are carried while any of their lists holds an entry, and a later release lifts the limit.
+3. Dead letters, and every running rolling cap, usage window and admission counter, are **carried**: they keep their old-key names, and the retired key reads them until their windows end, so a rotation never resets a limit (board decision Q5 (a)). Keep the old content key in the key file's `retired` list until the longest window has ended, every dead letter is settled, and at least a day has passed since the change. The day is for each person's count of plan requests above their caps (3 in 24 hours by default), which starts from zero if the key goes sooner.
+   The carried list is one journal record, which must fit one 4 MiB batch: with short key IDs it holds about 22,000 names (fewer with longer key IDs), dead letters and the names an earlier change left included. The switch measures the list before it closes anything, and if it doesn't fit the start stops with `the content-key switch would carry <n> running limits and dead letters by name … The switch changed nothing`. Start again with the current key in that case, and change it when the list is shorter. It doesn't shorten at once. The name of an ended usage window or rolling cap leaves at the next compaction, which a running copy does at least daily. A settled dead letter keeps its name until its hold is deleted, a day or more after you settled it (later if its plan runs longer), and then leaves at the next compaction. So a second change soon after a first may have to wait. A person's admission counters stay while any of their lists holds an entry, so waiting doesn't take those off.
+   The IDs of replaced keys are kept for good, in an ordinary record of at most 17,408 bytes: with 32-character IDs, room for about 470 changes of one key, or about 240 when the content and principal keys change together, and for more with shorter IDs. A change that no longer fits is refused in the same way, before anything is closed.
    After a switch a person's carried counters still count against the admission limits and the creation rate, and the bucket the new key's record keeps is the lowest of the two. A compaction drops a counter the carried list doesn't name.
 4. The switch's `checkpoint` record is appended to the checkpoint store, and the copy serves only once it is acknowledged.
 
@@ -577,6 +580,23 @@ MCPack: 2 holds and plans were ended without a record of their own, because a de
 ```
 
 So keep replaced keys in `retired`, and [change keys and the tool server in two steps](manifest.md#changing-keys-and-the-tool-server).
+
+### When a key has leaked
+
+`mcpack keys init` puts all five keys in one file. If the file leaked, replace all five.
+
+New keys protect what is written from then on. They don't protect older records: whoever has the old content key and can read the journal, `journal.kept`, the evidence files or a backup can still find short values, such as an invoice number, by trying them all.
+
+1. **Make the new keys.** In the key file, for each leaked purpose, move the active key to `retired` and add a new active key with a new ID. `mcpack keys init` with another path gives you five new keys, but always with the IDs `r1`, `s1`, `c1`, `w1` and `p1`: give each one an ID this deployment never used.
+2. **Raise `deployment.generation`** in the manifest, and put the manifest's new hash in the configuration. Without it the start is refused (`another configuration already runs as generation …`).
+3. **Stop every copy.** The next start closes waiting holds and open plans made under the old content key, so people ask again.
+4. **Start one copy and wait until it serves,** then start the others. If it refuses because the list of running limits is too long, nothing has changed. Go back to the old key file and the old manifest, start, and make the list shorter: settle [dead letters](approvals.md#dead-letters-and-the-override-role), or wait until usage windows and rolling caps have ended. Then keep a copy running until their names have left the list: up to a day for an ended window, and about two days for a settled dead letter ([why](#switching-keys-or-the-hash-method)). Then go on from step 1.
+5. **Treat every older record and backup as readable** by whoever has the key, and restrict who can open them.
+6. **Later, delete the old keys from `retired`:** when the longest window has ended, every dead letter is settled, and at least a day has passed since the change. That day covers the count of plan requests above the caps ([step 3 above](#switching-keys-or-the-hash-method)) and, for a principal key, [people's sessions](#peoples-sessions-and-the-principal-key). That is a configuration change too: raise the generation again.
+
+If the webhook key leaked, replace it in each receiver's `keyRing` as well, and leave the old one out: a receiver accepts a message signed with any key in its ring.
+
+**When you can't wait and the list stays too long,** the way out is a new history. It costs more than the wait: every running limit starts from zero, so people can use their allowance again, and the gate forgets its dead letters and waiting holds. Look at each dead letter first and find out by hand whether its call ran. Then stop every copy, move the whole journal directory away and keep it, and start with the new keys and a higher generation. If your evidence sink or checkpoint store is somewhere else, move its files away too, or give the deployment an empty one; otherwise the start is refused, because the store knows a later record than the new journal has.
 
 ## Recovering a damaged journal
 
@@ -700,7 +720,7 @@ A journal that an earlier 2.0 development build started on in this state, or rep
 
 ## Recovering from a clock jump
 
-A system clock that jumps **ahead** (a misconfigured time server sets it a day forward, say) looks like real time while it lasts: plans and holds expire early, which refuses more, never less. But records written then carry the future time, and the gate's time never goes back, so once the clock is fixed every copy holds the gate's time at the future time and stays in the clock alarm until the system clock gets there: up to the size of the jump.
+A system clock that jumps **ahead** (a misconfigured time server sets it a day forward, say) looks like real time while it lasts. Plans and holds expire early, which refuses more. Limits do the opposite: what a rolling cap or usage window had counted longer ago than its period, by the jumped time, is dropped, so people may use that allowance again (the first limit below). And records written then carry the future time, and the gate's time never goes back, so once the clock is fixed every copy holds the gate's time at the future time and stays in the clock alarm until the system clock gets there: up to the size of the jump.
 
 To recover in minutes instead (board decision Q8 (a)):
 
@@ -716,6 +736,11 @@ The time the gate resets to (the record's `wall`) is the system clock, but never
 
 `mcpack journal verify` accepts a batch time lower than the one before it only in the batch holding a reset record and in the batch right after it.
 
+**A limit of 2.0: a jump gives back allowances whose period ended in it.** While a copy runs during the jump, it drops what a rolling cap or usage window counted longer ago than its period, by the jumped time, and a reset doesn't bring that back. With a cap of 7 calls an hour, all used, a jump of two hours leaves the cap at zero used, also after the reset, so 7 more calls run. What is newer than one period by the jumped time still counts: after a jump of half an hour, those 7 calls still do. If that matters to you:
+
+- look at the evidence records from before and during the jump, to see what was used;
+- until one period has passed since the reset, lower the cap, or the tool's approval threshold, in the rulebook. That is a configuration change: a new manifest hash and a higher generation.
+
 **A limit of 2.0: plans and holds created during the jump keep their later expiry.** A plan declared while the clock was a day ahead was given an expiry a day ahead too, and a reset doesn't shorten it: after the reset it stays usable for up to the size of the jump longer than its requested lifetime. The same goes for a hold made then. So the copy that performs the reset lists every such plan and hold that is still open, by count and ID only:
 
 ```
@@ -726,7 +751,7 @@ At most 20 IDs of each kind are listed, then how many more. Review them: deny th
 
 A start that stops half way leaves the rest to the next one, and `clock-reset` can be run again before a start has finished. What was lowered already carries the old gate time and isn't taken for ended. When the second request has an earlier time than the first (the system clock was still wrong), those answers and sessions are lowered again, to the earlier time; otherwise they are left alone.
 
-Also left as they were: rolling caps, usage windows and per-person counters that started during the jump keep counting until the system clock passes them, so they refuse more, not less. `expiredAtReset` counts what the copy that wrote the record expired; when two copies start at once, the other may have expired some first.
+Also left as they were: rolling caps, usage windows and per-person counters that started during the jump keep counting until the system clock passes them, so those refuse more, not less. `expiredAtReset` counts what the copy that wrote the record expired; when two copies start at once, the other may have expired some first.
 
 On a slow disk the start waits until each expired plan and hold, each lowered answer and session, and then the reset itself, is on disk, since before that the gate still has the old time. For what takes longer than `durableWaitTimeoutMs` it waits up to a minute more, one minute for the whole reset. If the copy can't complete the reset (the journal refuses a record, fails, or doesn't confirm one in that time), it doesn't start, and the next start goes on where it stopped. The refusal reads: `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be recorded (the journal refused it: …), so the gate won't start. Check the journal with mcpack journal verify <dir>, then start again.`
 

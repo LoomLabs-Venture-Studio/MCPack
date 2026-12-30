@@ -46,7 +46,6 @@
  * @since v2.0 (Phase 19)
  */
 import { randomBytes } from 'node:crypto';
-import { canonicalise } from '../canonical.js';
 import type { Principal } from '../contracts.js';
 import { open, sealAd } from '../crypto/seal.js';
 import type { SealedBlob } from '../crypto/seal.js';
@@ -70,12 +69,12 @@ import type { UpstreamBinding } from '../manifest/fingerprint.js';
 import { principalDigest } from '../plans/plan-store.js';
 import { withRecords } from '../state/records.js';
 import type { HashSetting, StateStore, Versioned } from '../state/store.js';
-import { CARRIED_KEY, evidenceTagMismatch, sameSetting, zeroDigest } from './chain.js';
+import { CARRIED_KEY, evidenceTagMismatch, sameSetting } from './chain.js';
 import { stateFits } from './compaction.js';
 import type { FileStateStore } from './file-store.js';
 import { SWITCH_NEEDS_ALONE } from './file-store.js';
 import type { FileOps } from './fileops.js';
-import { MAX_FRAME_BYTES, MAX_SEQ, RECORD_VERSION } from './format.js';
+import { MAX_PAYLOAD_BYTES } from './format.js';
 import type { LockProvider } from './locks.js';
 import { inspectJournal } from './recover.js';
 
@@ -218,22 +217,15 @@ function windowLive(value: unknown, now: number): boolean {
 }
 
 /**
- * The bytes of the `mcpack/carried` record's frame for `items`, as the writer would encode it at the largest sequence
- * number (`encodeRecord`: the canonical JSON of the record with its chain fields, here a state record's `seq`, `prev` and
- * `hash` at their longest under `alg`).
+ * The text of a switch refused because its carried list doesn't fit one journal batch (21A-18; A-28, round 4; the longer
+ * list of 2026-12-29): how many names, and about how many of that length fit.
  */
-export function carriedFrameBytes(items: Readonly<Record<string, HashSetting>>, alg: HashSetting['alg']): number {
-  const digest = zeroDigest(alg);
-  const record = { v: RECORD_VERSION, kind: 'state', key: CARRIED_KEY, value: { v: 0, items }, seq: MAX_SEQ, prev: digest, hash: digest };
-  return Buffer.byteLength(canonicalise(record, { undefinedMembers: 'omit' }), 'utf8');
-}
-
-/** The text of a switch refused because its carried list doesn't fit one journal record (21A-18; A-28, round 4). */
 export function carriedTooLargeMessage(count: number, bytes: number): string {
+  const n = (value: number): string => value.toLocaleString('en-US');
   return (
-    `MCPack: the content-key switch would carry ${count} items made under the current key, more than one journal record holds ` +
-    `(${bytes.toLocaleString('en-US')} bytes; the limit is ${MAX_FRAME_BYTES.toLocaleString('en-US')}). The switch changed nothing. ` +
-    'Keep the current content key; a later release lifts this limit. See docs/journal.md ("Switching keys or the hash method").'
+    `MCPack: the content-key switch would carry ${n(count)} running limits and dead letters by name, more than one journal batch holds ` +
+    `(${n(bytes)} bytes; the limit is ${n(MAX_PAYLOAD_BYTES)}, about ${n(Math.floor((count * MAX_PAYLOAD_BYTES) / bytes))} names of this length). ` +
+    'The switch changed nothing. Keep the current key, and try again later: ended limits leave the list at a compaction, at the latest a day after they end while a copy is running. See docs/journal.md ("Switching keys or the hash method").'
   );
 }
 
@@ -454,6 +446,8 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
     for await (const entry of store.scan(prefix)) out.push(entry);
     return out;
   };
+  // What any change announces, measured before anything is written; a content-key or method change's list comes below.
+  store.switchBytes(null);
   const now = options.now();
   const items = options.batchItems ?? CLOSE_BATCH_ITEMS;
   // Only a method or content-key change closes and carries (a principal-key change alone doesn't).
@@ -469,11 +463,12 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
 
   if (closesItems) {
     const commitTo = options.records ?? store;
-    // The carried list this switch will write, measured before the first closing batch (21A-18): a list one record can't
-    // hold stops the start with nothing closed, where the encoder would throw at every start after the closing batches
-    // had closed the old key's holds and plans. The closing batches change two records the list names: a running call's
-    // hold, which becomes a dead letter (`uncertain`), so it is counted as one now, and the admission record an ended
-    // item's limits go back to, which can only drop off the list.
+    // The carried list this switch will write, measured before the first closing batch (21A-18): a list that the
+    // announcing batch, or a later compaction's first one, can't hold stops the start with nothing closed, where the
+    // writer would refuse it at every start after the closing batches had closed the old key's holds and plans. The
+    // closing batches change two records the list names: a running call's hold, which becomes a dead letter
+    // (`uncertain`), so it is counted as one now, and the admission record an ended item's limits go back to, which can
+    // only drop off the list.
     const holdEntries = await scan('hold/');
     const willCarry: Record<string, HashSetting> = { ...carried };
     for (const [key, entry] of holdEntries) {
@@ -489,8 +484,8 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
         }
       }
     }
-    const frameBytes = carriedFrameBytes(willCarry, from.alg);
-    if (frameBytes > MAX_FRAME_BYTES) throw new Error(carriedTooLargeMessage(Object.keys(willCarry).length, frameBytes));
+    const bytes = store.switchBytes(willCarry);
+    if (bytes > MAX_PAYLOAD_BYTES) throw new Error(carriedTooLargeMessage(Object.keys(willCarry).length, bytes));
     const closeRun = runCloser(from, now, commitTo, options);
     const closer = itemCloser(from, now, commitTo, options);
     const closings: ClosingChange[] = [];
