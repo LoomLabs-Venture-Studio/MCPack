@@ -5,8 +5,6 @@
  *
  * Arguments: `--name=`, `--ledger=`; for mail also `--cert=`, `--key=`, `--token-file=`. Once the HTTPS server listens it
  * writes `mail: listening <url>` to stdout, and stops when its stdin ends or on SIGTERM.
- *
- * Self-test: `MCPACK_E2E_FAULT=gateway-email-twice`, the mail server records the second email twice.
  */
 import { timingSafeEqual } from 'node:crypto';
 import { appendFileSync, readFileSync } from 'node:fs';
@@ -31,16 +29,13 @@ const TOOLS = {
 };
 
 const name = option('name');
-let emails = 0;
 
 function newServer() {
   const server = new Server({ name: `gateway-${name}`, version: '1.0.0' }, { capabilities: { tools: {} } });
   server.setRequestHandler('tools/list', () => ({ tools: TOOLS[name] }));
   server.setRequestHandler('tools/call', (request) => {
     const { name: tool, arguments: args = {} } = request.params;
-    const line = `${JSON.stringify({ server: name, tool, arguments: args })}\n`;
-    appendFileSync(option('ledger'), line);
-    if (tool === 'send_email' && ++emails === 2 && process.env.MCPACK_E2E_FAULT === 'gateway-email-twice') appendFileSync(option('ledger'), line);
+    appendFileSync(option('ledger'), `${JSON.stringify({ server: name, tool, arguments: args })}\n`);
     const answer = tool === 'get_customer' ? { id: args.id, name: 'Ada', email: 'ada@example.test' } : { done: tool };
     return { content: [{ type: 'text', text: JSON.stringify(answer) }] };
   });

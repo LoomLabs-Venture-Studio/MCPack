@@ -1,14 +1,15 @@
 /**
  * The gate of the gateway example: proxy mode in front of two tool servers and one tool of its own, serving one agent over
- * stdio, in watch mode (the agent that starts it shares its OS user, as in `../e2e/gate.ts`).
+ * stdio, in watch mode (the agent that starts it shares its OS user, as in `../e2e/gate.ts`). It forwards every call the
+ * role allows and records what enforce mode would have done; it holds nothing and nobody approves anything.
  *
  * - `crm`: `servers.mjs`, started by the gate over stdio;
  * - `mail`: `servers.mjs` over HTTPS, started by `run.ts`; the gate has its URL, a token file and a CA file;
  * - `note` and `admin_reset`: the operator's own tools.
  *
  * The role `agent` has all of `crm` and all of `mail` with `'<id>.*'`, and `note`; not `admin_reset`. The rulebook in
- * `manifest.json` labels what `crm.get_customer` answers as customer data, and holds `mail.send_email` once the person's
- * session has reached that data. Every tool of a server still has its own rulebook entry: `'<id>.*'` grants sight and
+ * `manifest.json` labels what `crm.get_customer` answers as customer data, and has enforce mode hold `mail.send_email`
+ * for `finance` once the person's session has reached that data. Every tool of a server still has its own rulebook entry: `'<id>.*'` grants sight and
  * calls, never a rule.
  *
  * Arguments: the run's directory (keys, journal, token, CA) and the mail server's URL.
@@ -56,7 +57,6 @@ const gate = await createMCPackProxy({
       transport: 'stdio',
       command: process.execPath,
       args: [here('./servers.mjs'), '--name=crm', `--ledger=${join(dir, 'crm.jsonl')}`],
-      env: ['MCPACK_E2E_FAULT'],
     },
     {
       id: 'mail',

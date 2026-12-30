@@ -42,7 +42,7 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 - **`'*'` in a role** means every tool of every tool server and every tool of your own.
 - **`'<id>.*'` in a role** means every tool that the tool server `<id>` listed at startup, and nothing else: MCPack replaces it with those names at startup. Proxy mode only. The configuration fingerprint holds the entry as written.
 - **A role that names a tool nobody has** gets one operator line in proxy mode, with the full name to write for a server's bare name. It refuses nothing.
-- **An example with three tool sources,** `examples/gateway` (`npm run example:gateway`), in watch mode.
+- **An example with three tool sources,** `examples/gateway` (`npm run example:gateway`), in watch mode: it records what enforce mode would have done, and holds nothing.
 - **Server IDs MCPack keeps.** `local`, `wrap`, `prototype`, `constructor` and every ID that starts with `mcpack` are refused: in the configuration, by `manifestToolPins` and by `mcpack manifest pins`. `local` and `wrap` still name MCPack's own pin sources (`--tools … --upstream local`, build and wrap mode).
 - **No `*` in names.** A role name, tool name or role entry with a `*` refuses the start, in every mode and in `manifestToolPins`. Only the value `'*'` (all tools) and, in a role's tools in proxy mode, `'<id>.*'` are accepted.
 - **A stdio server's tool list is read as strictly as an HTTP server's.** A repeated page cursor, one name listed twice (also on a later page), or more than 1,000 pages now refuses the start and `mcpack manifest pins`, instead of dropping the rest without a word.

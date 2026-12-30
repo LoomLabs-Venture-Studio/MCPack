@@ -3,17 +3,19 @@
  *
  *   npm ci && npm run build && npm run example:gateway
  *
- * A server started by the gate (`crm`), a server over HTTPS on this machine with a test certificate made for the run
- * (`mail`), and the operator's own tools. The agent's role has all of `crm` and all of `mail` (`'<id>.*'`) and one own
- * tool. It declares one plan over all three, sends an email, reads a customer record and sends another email. The
- * rulebook holds the email sent after the record was read.
+ * This run is in watch mode, because this process, the agent, shares an OS user with the gate. It forwards every call
+ * the agent's role allows, the email after the customer record included, and records what enforce mode would have done.
+ * Nothing is held and nobody approves anything. A real hold and approval need a gate that runs as another OS user
+ * (docs/enforce-mode.md); the `separate-user` CI job runs them.
  *
- * The gate is in watch mode, because this process, the agent, shares an OS user with it: it forwards the second email
- * and records that enforce mode would have held it for approval by `finance`. There is no approval step here: holding
- * and approving need a gate that runs as another OS user (docs/enforce-mode.md).
+ * The sources are a server the gate starts (`crm`), a server over HTTPS on this machine with a test certificate made for
+ * the run (`mail`), and the operator's own tools. The agent's role has all of `crm` and all of `mail` (`'<id>.*'`) and
+ * one own tool. It declares one plan over all three, sends an email, reads a customer record and sends the same email
+ * again. The evidence must say that enforce mode would have held the second one for approval by `finance`, under the
+ * rule that the read in the other server set off, and must have no such mark on the first.
  *
- * Every step prints one line, and the run exits 0 only if every check held. `MCPACK_E2E_FAULT=gateway-email-twice`
- * makes the mail server record the second email twice; the run must then fail. It needs `openssl`, and is POSIX only.
+ * Every step prints one line, and the run exits 0 only if every check held. `MCPACK_E2E_FAULT=gateway-read-late` has the
+ * agent read the customer record only after both emails; the run must then fail. It needs `openssl`, and is POSIX only.
  */
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -30,7 +32,8 @@ import { makeHttpsFiles } from '../e2e/certificates.js';
 
 const here = (name: string): string => fileURLToPath(new URL(name, import.meta.url));
 const WAIT_MS = 60_000;
-const FAULT = 'gateway-email-twice';
+const FAULT = 'gateway-read-late';
+const RULE = 'after_customer_data';
 
 const fault = process.env.MCPACK_E2E_FAULT ?? '';
 if (fault !== '' && fault !== FAULT) {
@@ -63,11 +66,10 @@ function mcpack(args: readonly string[]): Promise<{ code: number | null; output:
 
 /** Start the mail server over HTTPS; resolves with its URL once it listens. */
 async function startMail(runDir: string, files: ReturnType<typeof makeHttpsFiles>) {
-  const env = { ...getDefaultEnvironment(), MCPACK_E2E_FAULT: fault };
   const child = spawn(
     process.execPath,
     [here('./servers.mjs'), '--name=mail', `--ledger=${join(runDir, 'mail.jsonl')}`, `--cert=${files.cert}`, `--key=${files.key}`, `--token-file=${files.serverToken}`],
-    { env, stdio: ['pipe', 'pipe', 'inherit'] },
+    { env: getDefaultEnvironment(), stdio: ['pipe', 'pipe', 'inherit'] },
   );
   const exited = new Promise<void>((resolve) => child.once('close', () => resolve()));
   const stop = async (): Promise<void> => {
@@ -100,7 +102,8 @@ let gateEnded: Promise<void> = Promise.resolve();
 let passed = false;
 
 try {
-  console.log('MCPack gateway example: watch mode (this agent and the gate share a user, so the gate records and blocks nothing on risk)');
+  console.log("MCPack gateway example, watch mode: this agent and the gate share a user, so the gate forwards every call the role allows, the email after the customer record too, and only records what enforce mode would have done.");
+  console.log('Nothing is held or approved here. A real hold and approval need a gate that runs as another OS user (docs/enforce-mode.md; the separate-user CI job).');
   const keys = await mcpack(['keys', 'init', join(runDir, 'keys.json'), '--json']);
   check(keys.code === 0, 'setup     deployment keys written', keys.output);
   const { keyIds } = JSON.parse(keys.output) as { keyIds: { content: string; principal: string } };
@@ -111,7 +114,7 @@ try {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [...process.execArgv, here('./gate.ts'), runDir, mail.url],
-    env: { ...getDefaultEnvironment(), MCPACK_E2E_FAULT: fault },
+    env: getDefaultEnvironment(),
     stderr: 'pipe',
   });
   const stderr = transport.stderr!;
@@ -139,16 +142,19 @@ try {
     limits: { 'crm.get_customer': { max_calls: 1 }, 'mail.send_email': { max_calls: 2 }, note: { max_calls: 1 } },
     expires_in_seconds: 600,
   });
-  const handle = (JSON.parse(plan.text) as { plan_handle?: string }).plan_handle;
-  check(typeof handle === 'string', 'agent     declare_intent: one plan over crm, mail and note', plan.text);
+  const { status, plan_handle: handle } = JSON.parse(plan.text) as { status?: string; plan_handle?: string };
+  check(status === 'approved' && typeof handle === 'string', "agent     declare_intent: one plan over crm, mail and note, approved by the rulebook's caps (no person)", plan.text);
 
   const step = async (name: string, args: Record<string, unknown>, what: string): Promise<void> => {
     const result = await call(name, { ...args, plan_handle: handle });
     check(!result.isError, what, result.text);
   };
-  await step('mail.send_email', { to: 'team@example.test', subject: 'Starting' }, 'agent     mail.send_email before any customer data: ran');
-  await step('crm.get_customer', { id: 'cus_ada' }, 'agent     crm.get_customer: ran (its answer is customer data)');
-  await step('mail.send_email', { to: 'ada@example.test', subject: 'Your ticket' }, 'agent     mail.send_email after the customer data: forwarded (watch)');
+  const email = { to: 'ada@example.test', subject: 'Your ticket' };
+  const read = (): Promise<void> => step('crm.get_customer', { id: 'cus_ada' }, 'agent     crm.get_customer: ran (its answer is customer data)');
+  await step('mail.send_email', email, 'agent     mail.send_email: forwarded');
+  if (fault !== FAULT) await read();
+  await step('mail.send_email', email, 'agent     mail.send_email, the same email again: forwarded');
+  if (fault === FAULT) await read();
   await step('note', { text: 'answered Ada' }, 'agent     note: ran');
 
   await agent.close();
@@ -163,11 +169,8 @@ try {
   const crmGot = ledger('crm.jsonl').map((each) => each.tool);
   check(isDeepStrictEqual(crmGot, ['get_customer']), 'ledger    crm got get_customer once, under its own name', crmGot);
   const mailGot = ledger('mail.jsonl').map((each) => `${each.tool} ${String(each.arguments.to)}`);
-  check(
-    isDeepStrictEqual(mailGot, ['send_email team@example.test', 'send_email ada@example.test']),
-    'ledger    mail got both emails, once each',
-    mailGot,
-  );
+  const sent = `send_email ${email.to}`;
+  check(isDeepStrictEqual(mailGot, [sent, sent]), 'ledger    mail got the email both times: watch mode forwarded it', mailGot);
 
   const records = await readFileSinkRecords(join(runDir, 'journal', 'evidence'));
   const chain = verifyEvidenceChain(records, { setting: { alg: 'sha384', contentKeyId: keyIds.content, principalKeyId: keyIds.principal } });
@@ -176,10 +179,20 @@ try {
   const evidence = records as readonly CallerEvidenceRecord[];
   const calls = evidence.filter((record): record is CallerEvidenceRecord => 'principalKey' in record && record.phase === 'authorized');
   const [before, after] = calls.filter((record) => record.tool === 'mail.send_email');
-  check(before !== undefined && before.wouldBe === undefined, 'auditor   the first email: enforce mode would have allowed it', before);
   check(
-    after?.wouldBe?.outcome === 'hold' && after.rulesFired.includes('after_customer_data'),
-    'auditor   the second email: enforce mode would have held it for finance (after_customer_data)',
+    before !== undefined && before.wouldBe === undefined && !before.rulesFired.includes(RULE),
+    `auditor   the email before the read: no ${RULE}, and nothing enforce mode would have done differently`,
+    before,
+  );
+  // The record names the rule; who would approve is the rule's, in the manifest the gate is pinned to.
+  const manifest = JSON.parse(readFileSync(here('./manifest.json'), 'utf8')) as { rulebook: { tools: Record<string, { hold?: { approverRole?: string } }> } };
+  check(
+    after?.argHash === before.argHash &&
+      after?.wouldBe?.outcome === 'hold' &&
+      after.wouldBe.stage === 'rules' &&
+      after.rulesFired.includes(RULE) &&
+      manifest.rulebook.tools['mail.send_email']?.hold?.approverRole === 'finance',
+    `auditor   the same email after the read in crm: enforce mode would have held it for finance (${RULE})`,
     after,
   );
   check(evidence.every((record) => !('tool' in record) || !record.tool?.startsWith('mail.') || record.upstream === 'mail'), 'auditor   records about mail tools name the server mail');
