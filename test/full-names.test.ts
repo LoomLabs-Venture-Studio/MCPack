@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { connectClientBackend } from '../src/backend.js';
 import type { CallerEvidenceRecord } from '../src/contracts.js';
 import { hasInvisible } from '../src/display.js';
 import { buildIndex, tokenize } from '../src/index-builder.js';
@@ -408,4 +409,22 @@ it('the proxy backend has both lists: the full names to serve, the server\'s own
   const own = ['echo', 'env_report', 'die', 'issue_refund', 'note', 'files.read'];
   expect(built.listed.map(({ name }) => name)).toEqual(own);
   expect(built.toolDefinitions.map(({ name }) => name)).toEqual(own.map((name) => `files.${name}`));
+});
+
+it('the backend itself takes only full names, whatever calls it, and names the tool in full when a client lets an invalid result through', async () => {
+  const sent: string[] = [];
+  const client = {
+    connect: async () => undefined,
+    setNotificationHandler: () => undefined,
+    request: async () => ({ tools: [named('read')] }),
+    getServerVersion: () => undefined,
+    callTool: async ({ name }: { name: string }) => (sent.push(name), { content: 'not a list' }),
+    close: async () => undefined,
+  };
+  const { backend } = await connectClientBackend(client as never, {} as never, { upstream: ID, noTools: 'none', defaultServerInfo: { name: 'd', version: '0' } });
+  const ctx = { signal: new AbortController().signal } as never;
+  for (const name of ['read', 'other.read']) await expect(backend.call(name, {}, ctx)).rejects.toThrow(`MCPack: no tool "${name}" on this upstream.`);
+  expect(sent).toEqual([]);
+  expect(textOf(await backend.call('files.read', {}, ctx))).toBe('Tool "files.read" failed: the tool returned an invalid result');
+  expect(sent).toEqual(['read']);
 });
