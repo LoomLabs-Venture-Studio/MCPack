@@ -2,6 +2,7 @@ import { fieldPath, hasLoneSurrogate } from './canonical.js';
 import { PERSISTED_LIMITS } from './contracts.js';
 import type { GateMode } from './contracts.js';
 import type { RoleConfig, RoleEntryV2, ToolIndexEntry } from './types.js';
+import { serverIdOf } from './upstream-names.js';
 
 // ─── Public API ────────────────────────────────────────────────────────────────
 
@@ -19,6 +20,11 @@ export interface RoleSnapshotOptions {
   readonly mode: GateMode;
   /** Every caller sees every tool, with no roles. Only `true` turns it on. */
   readonly allowAll?: boolean;
+  /**
+   * Proxy mode: the IDs of the configured tool servers. A `tools` entry `'<id>.*'` is accepted only for one of them;
+   * build and wrap mode give none, so they accept no such entry. See {@link expandServerEntries}.
+   */
+  readonly servers?: readonly string[];
 }
 
 /**
@@ -198,7 +204,8 @@ function snapshotRoleConfigV2(
   // (RR-1, RR-2, RR-4 unknown parent), then cycles (RR-4).
   refusePrototypeToolNames(toolNames);
   refuseOverlap(copy, toolNames);
-  for (const name of names) refuseBadReferences(name, copy[name]!, copy);
+  const servers: ReadonlySet<string> = new Set(options.servers ?? []);
+  for (const name of names) refuseBadReferences(name, copy[name]!, copy, servers);
   refuseCycles(copy);
 
   warnNearCollisions(names, toolNames);
@@ -242,11 +249,31 @@ function refusePrototypeToolNames(toolNames: readonly string[]): void {
  */
 const hasStar = (name: unknown): boolean => typeof name === 'string' && name.includes('*');
 
-/** The refusal of a role entry that holds `*`, naming the role and the entry. */
-function starEntryError(role: string, field: 'tools' | 'inherits', entry: string): Error {
+/**
+ * The server ID of a `'<id>.*'` entry: the text before a final `.*`, if it has no other `*` and no dot. Else undefined.
+ * An ID has neither, so `a.b.*` and `*.x` are not the form.
+ */
+function starEntryId(entry: string): string | undefined {
+  if (!entry.endsWith('.*')) return undefined;
+  const id = entry.slice(0, -2);
+  return id === '' || id.includes('.') || id.includes('*') ? undefined : id;
+}
+
+/**
+ * The refusal of a role entry that holds `*`, naming the role and the entry. For a `'<id>.*'` entry in `tools` it says
+ * why this one is not accepted: there is no such server, or (without any) not proxy mode.
+ */
+function starEntryError(role: string, field: 'tools' | 'inherits', entry: string, servers: ReadonlySet<string>): Error {
+  const id = field === 'tools' ? starEntryId(entry) : undefined;
+  const why =
+    id === undefined
+      ? ''
+      : servers.size === 0
+        ? " '<id>.*' means every tool of one tool server, which only proxy mode has."
+        : ` '<id>.*' means every tool of one tool server, and ${JSON.stringify(id)} is not the ID of one in config.upstreams.`;
   return new Error(
     `MCPack: role ${JSON.stringify(role)} lists ${JSON.stringify(entry)} in ${field}, but a name can't contain "*". ` +
-      "Only '*' alone, as a whole role or as its tools, means all tools.",
+      `Only '*' alone, as a whole role or as its tools, means all tools.${why}`,
   );
 }
 
@@ -367,12 +394,17 @@ function prototypeNameError(name: string, usedAs: string, rename: 'role' | 'tool
  * What one entry names: inherits entries must be roles (RR-4) and tools
  * entries must not be (RR-1); neither may be an Object.prototype member (RR-2).
  */
-function refuseBadReferences(name: string, entry: RoleEntryV2, roles: Readonly<Record<string, RoleEntryV2>>): void {
+function refuseBadReferences(
+  name: string,
+  entry: RoleEntryV2,
+  roles: Readonly<Record<string, RoleEntryV2>>,
+  servers: ReadonlySet<string>,
+): void {
   for (const parent of entry.inherits ?? NO_NAMES) {
     if (isPrototypeMemberName(parent)) {
       throw prototypeNameError(parent, `an inherits entry of role ${JSON.stringify(name)}`, 'role');
     }
-    if (hasStar(parent)) throw starEntryError(name, 'inherits', parent);
+    if (hasStar(parent)) throw starEntryError(name, 'inherits', parent, servers);
     if (!Object.hasOwn(roles, parent)) {
       throw new Error(
         `MCPack: role ${JSON.stringify(name)} inherits ${JSON.stringify(parent)}, which is not a role. ` +
@@ -385,7 +417,7 @@ function refuseBadReferences(name: string, entry: RoleEntryV2, roles: Readonly<R
     if (isPrototypeMemberName(tool)) {
       throw prototypeNameError(tool, `a tools entry of role ${JSON.stringify(name)}`, 'tool');
     }
-    if (hasStar(tool)) throw starEntryError(name, 'tools', tool);
+    if (hasStar(tool) && !servers.has(starEntryId(tool) ?? '')) throw starEntryError(name, 'tools', tool, servers);
     if (Object.hasOwn(roles, tool)) {
       throw new Error(
         `MCPack: role ${JSON.stringify(name)} lists ${JSON.stringify(tool)} in tools, but ${JSON.stringify(tool)} is a role. ` +
@@ -436,6 +468,34 @@ function refuseCycles(roles: Readonly<Record<string, RoleEntryV2>>): void {
       enter(parent);
     }
   }
+}
+
+/**
+ * Replaces each `'<id>.*'` entry in the `tools` of the snapshot's roles with the full names of that server's tools
+ * among `toolNames`, those it listed at startup. So no later check knows a star, and the entry grants exactly what
+ * that list of names would. `roles` is what {@link snapshotRoleConfig} returned, which has checked the entries; it is
+ * returned as it is when it has none. The snapshot itself is not changed: the configuration fingerprint reads it, as
+ * the operator wrote it.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function expandServerEntries(roles: RoleConfig | undefined, toolNames: readonly string[]): RoleConfig | undefined {
+  if (roles === undefined) return undefined;
+  const written = roles as Readonly<Record<string, RoleEntryV2>>;
+  let expanded: Record<string, RoleEntryV2> | undefined;
+  for (const name of Object.keys(written)) {
+    const { inherits, tools } = written[name]!;
+    if (tools === '*' || !tools.some(hasStar)) continue;
+    const full = new Set<string>();
+    for (const tool of tools) {
+      const id = starEntryId(tool);
+      if (id === undefined) full.add(tool);
+      else for (const each of toolNames) if (serverIdOf(each) === id) full.add(each);
+    }
+    expanded ??= Object.assign(Object.create(null) as Record<string, RoleEntryV2>, written);
+    expanded[name] = Object.freeze({ inherits: inherits ?? NO_NAMES, tools: Object.freeze([...full]) });
+  }
+  return expanded === undefined ? roles : Object.freeze(expanded);
 }
 
 // ─── Internal ──────────────────────────────────────────────────────────────────
