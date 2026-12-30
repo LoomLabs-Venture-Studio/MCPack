@@ -55,6 +55,8 @@ interface Plan {
 export interface Hold {
   readonly by: Who;
   readonly id: string;
+  /** The decision that held it, which its `held` record names. */
+  readonly decision: string;
   readonly tool: string;
   /** As the agent sent them, `plan_handle` included. */
   readonly sent: Args;
@@ -85,10 +87,11 @@ export interface Told {
   readonly plan_handle?: string;
   readonly hold_id?: string;
   readonly expires_at?: string;
+  readonly decision?: string;
 }
 export interface Outcome {
-  /** `held`: the hold's ID, or for a new hold the ones it must not be. The whole text; or what the call came to, which `gate.ts` compares with the tool's own list, or with the reply's members. */
-  readonly says: RegExp | { readonly ran: Args } | { readonly held: string | readonly string[]; readonly until: number } | { readonly plan: 'approved' | 'held'; readonly echo: Args; readonly until: number };
+  /** `held`: the hold's ID, or for a new hold the ones it must not be; `decision`, when only one is right. The whole text; or what the call came to, which `gate.ts` compares with the tool's own list, or with the reply's members. */
+  readonly says: RegExp | { readonly ran: Args } | { readonly held: string | readonly string[]; readonly until: number; readonly decision?: string } | { readonly plan: 'approved' | 'held'; readonly echo: Args; readonly until: number };
   /** The one record it leaves. `rules`: it names at least one of these and no other; `all`: each of them. */
   readonly record: { readonly phase: string; readonly rules?: readonly string[]; readonly all?: boolean; readonly measure?: number | undefined } | undefined;
   readonly after: (told: Told) => State;
@@ -355,13 +358,13 @@ export function expectedCall(s: State, setup: Setup, who: Who, tool: string, sen
     const until = Math.min(s.now + 86_400_000, plan?.expiresAt ?? Infinity);
     // Of one plan, with the arguments as the tool would get them; elsewhere a handle counts for nothing (§2).
     const key = plain([plan?.handle, read!.args]);
-    // The same call while its hold waits gets the same hold (§5.1): nothing new is held.
+    // The same call while its hold waits gets the same hold (§5.1) and that hold's decision: nothing new is held or recorded.
     const twin = s.holds.find((hold) => hold.by.owner === who.owner && hold.tool === tool && hold.status === 'pending' && s.now < hold.expiresAt && hold.key === key);
     const full: Outcome[] = waiting(s, who) >= book.admission!.pendingHolds ? [{ says: GENERIC, record: { phase: 'denied', rules: ['hold.pending_hold_limit'] }, after: stays }] : [];
     // Sent together with the one that was held, it may meet the full count before it sees that hold.
-    if (twin !== undefined) return [...[record, undefined].map((left) => ({ says: { held: twin.id, until }, record: left, after: stays })), ...(twin.at === s.now ? full : [])];
+    if (twin !== undefined) return [{ says: { held: twin.id, until, decision: twin.decision }, record: undefined, after: stays }, ...(twin.at === s.now ? full : [])];
     if (full.length > 0) return full;
-    const hold = (told: Told): State => ({ ...s, holds: [...s.holds, { by: who, id: told.hold_id!, tool, sent, args: read!.args, key, fired: verdict.hold, at: s.now, planEnds: plan?.expiresAt ?? 0, expiresAt: Date.parse(told.expires_at!), status: 'pending' }] });
+    const hold = (told: Told): State => ({ ...s, holds: [...s.holds, { by: who, id: told.hold_id!, decision: told.decision!, tool, sent, args: read!.args, key, fired: verdict.hold, at: s.now, planEnds: plan?.expiresAt ?? 0, expiresAt: Date.parse(told.expires_at!), status: 'pending' }] });
     return [{ says: { held: s.holds.map(({ id }) => id), until }, record, after: hold }];
   });
 }
