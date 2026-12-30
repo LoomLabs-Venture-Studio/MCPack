@@ -5,8 +5,8 @@
   "rulebook": {
     "version": 1,
     "tools": {
-      "lookup_invoice": { "needsPlan": false, "sideEffects": "none" },
-      "issue_refund": {
+      "counting.lookup_invoice": { "needsPlan": false, "sideEffects": "none" },
+      "counting.issue_refund": {
         "needsPlan": true,
         "effect": "refund",
         "measure": { "arg": "/amount", "unit": "cents" },
@@ -18,7 +18,7 @@
     "planApproverRole": "finance",
     "planCaps": {
       "*": {
-        "tools": { "issue_refund": { "calls": 5, "measure": 50000 } },
+        "tools": { "counting.issue_refund": { "calls": 5, "measure": 50000 } },
         "maxExpiresInSeconds": 3600
       }
     }

@@ -141,7 +141,9 @@ async function gate(url: string, extra: Record<string, unknown> = {}, upstream: 
   const client = new Client({ name: 'switched-on', version: '1' });
   await client.connect(pair.client);
   cleanups.push(async () => (await client.close(), await served.close()));
-  const call = async (name: string, args: object = {}, options: object = {}) => (await client.callTool({ name, arguments: { ...args } }, options)) as CallToolResult;
+  /** By the server's own name for the tool: the agent has its ID in front. */
+  const call = async (name: string, args: object = {}, options: object = {}) =>
+    (await client.callTool({ name: `remote.${name}`, arguments: { ...args } }, options)) as CallToolResult;
   return { proxy, client, call };
 }
 
@@ -241,7 +243,7 @@ describe('HU-K1: the credential, the session ID, a header value and the query st
   it('in NODE_DEBUG output, through createMCPackProxy', async () => {
     const upstream = await server({ result: replies(text('done')), unauthorized: status(401) });
     const child = fileURLToPath(new URL('./support/proxy-debug-child.ts', import.meta.url));
-    const input = JSON.stringify({ upstream: entry(upstream.url), tools: ['result', 'unauthorized'] });
+    const input = JSON.stringify({ upstream: entry(upstream.url), tools: ['remote.result', 'remote.unauthorized'] });
     const { stdout, stderr } = await run(process.execPath, ['--import', 'tsx', child, input], {
       env: { ...process.env, NODE_DEBUG: 'http,https,tls,net,stream' },
       maxBuffer: 64 * 1024 * 1024,

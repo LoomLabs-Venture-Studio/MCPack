@@ -69,8 +69,8 @@ async function deliveredToAgent(mode: 'together' | 'spaced', direct: boolean): P
     await served.close();
   });
   await (direct
-    ? agent.callTool({ name: 'burst', arguments: {} }, { onprogress })
-    : agent.callTool({ name: 'call_tool', arguments: { name: 'burst', arguments: {} } }, { onprogress }));
+    ? agent.callTool({ name: 'burst.burst', arguments: {} }, { onprogress })
+    : agent.callTool({ name: 'call_tool', arguments: { name: 'burst.burst', arguments: {} } }, { onprogress }));
   return seen;
 }
 

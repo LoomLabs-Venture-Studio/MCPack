@@ -17,7 +17,6 @@
  *   - `error-on-initialize`: answers `initialize` with an error;
  *   - `no-tools`: lists no tools;
  *   - `reserved-argument`: one more tool, whose schema declares `plan_handle`;
- *   - `reserved-name`: one more tool, named `call_tool`;
  *   - `star-name`: one more tool, named `mail.*`;
  *   - `dotted-name`: one more tool, named `files.read`;
  *   - `repeat-cursor`: two pages with different tools, the second naming the
@@ -44,6 +43,7 @@
  *   - `exit-on-list`: exits (6) when `tools/list` arrives;
  *   - `silent-list`: never answers `tools/list`;
  *   - `silent`: answers nothing, not even `initialize` (it ends with its stdin).
+ * - `--tool=<JSON string>`: one more tool of that name, which answers `called`.
  * - `--fail-first=<tool>`: the first call of that tool answers with a tool
  *   error (`isError: true`); later calls succeed.
  * - `--hang=<tool>`: calls of that tool never answer (20-FIX-2).
@@ -73,6 +73,7 @@ for (const arg of process.argv.slice(2)) {
   if (match !== null) options[match[1]] = match[2];
 }
 const mode = options.mode ?? 'normal';
+const extra = options.tool === undefined ? undefined : JSON.parse(options.tool);
 const log = (entry) => {
   if (options.log !== undefined) appendFileSync(options.log, `${JSON.stringify(entry)}\n`);
 };
@@ -100,14 +101,13 @@ const TOOLS = [
 function listedTools() {
   if (mode === 'no-tools') return [];
   if (mode === 'reserved-argument') return [...TOOLS, { name: 'pay', inputSchema: object({ plan_handle: { type: 'string' } }) }];
-  if (mode === 'reserved-name') return [...TOOLS, { name: 'call_tool', inputSchema: object({}) }];
   if (mode === 'env-tools') return Object.keys(process.env).sort().map((name) => ({ name: `env_${name}`, inputSchema: object({}) }));
   if (mode === 'star-name') return [...TOOLS, { name: 'mail.*', inputSchema: object({}) }];
   if (mode === 'dotted-name') return [...TOOLS, { name: 'files.read', inputSchema: object({}) }];
   if (mode === 'duplicate-name') return [...TOOLS, { ...TOOLS[0], description: 'Echo again' }];
   if (mode === 'lone-surrogate') return [...TOOLS, { name: 'odd', inputSchema: object({ ['\ud800']: { type: 'string' } }) }];
   if (mode === 'malformed-list') return [{ name: 7, inputSchema: object({}) }];
-  return TOOLS;
+  return extra === undefined ? TOOLS : [...TOOLS, { name: extra, inputSchema: object({}) }];
 }
 
 /** One page of tools/list for the cursor asked for. */
@@ -172,6 +172,7 @@ function call(id, params) {
     return reply(id, text(`refunded ${args.invoice_id} ${args.amount}`));
   }
   if (name === 'note') return reply(id, text('noted'));
+  if (name === extra) return reply(id, text('called'));
   return fail(id, -32602, `Unknown tool: ${name}`);
 }
 

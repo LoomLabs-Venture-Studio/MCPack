@@ -50,7 +50,9 @@ import { textOf } from './support/counting-upstream.js';
 import { key, lockTable, person, ring } from './support/journal-gate.js';
 
 const FIXTURE = fileURLToPath(new URL('./support/proxy-upstream.mjs', import.meta.url));
-const TOOL = 'issue_refund';
+/** The tool as the gate names it, and as its server does. */
+const TOOL = 'payments.issue_refund';
+const OWN_NAME = 'issue_refund';
 const ALICE = person('person-a');
 const BOB = person('person-b');
 /** Calls that fail together (HU-O9). */
@@ -165,7 +167,7 @@ async function startCopy(at = home(), options: CopyOptions = {}) {
   let invoked = 0;
   const upstream =
     answer === undefined
-      ? await createProxyBackend((readUpstreams([{ id: 'payments', transport: 'stdio', command: process.execPath, args: [FIXTURE, `--log=${log}`, `--hang=${TOOL}`] }]) as ProxyUpstream))
+      ? await createProxyBackend((readUpstreams([{ id: 'payments', transport: 'stdio', command: process.execPath, args: [FIXTURE, `--log=${log}`, `--hang=${OWN_NAME}`] }]) as ProxyUpstream))
       : { backend: { call: () => ((invoked += 1), answer()) }, toolDefinitions: [{ name: TOOL, description: 'Refund an invoice', inputSchema: SCHEMA }] as unknown as readonly ToolDefinition[] };
   cleanups.push(() => ('transport' in upstream ? upstream.backend.close?.() : undefined));
   const roles = snapshotRoleConfig({ agent: { tools: [TOOL] }, finance: { tools: [] }, ops: { tools: [] } }, [TOOL], { mode: 'enforce', allowAll: false });

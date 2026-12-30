@@ -714,7 +714,9 @@ One warning, not a refusal, since marks may still stand from before: `MCPack: wa
 
 ### 4.1 Reserved tools and arguments
 
-`tools/list` returns the standard surface: `search_tools`, `declare_intent` and `call_tool`. `call_tool` goes through the same call path as a direct call. No upstream or configured tool may take one of these names: startup refuses it.
+`tools/list` returns the standard surface: `search_tools`, `declare_intent` and `call_tool`. `call_tool` goes through the same call path as a direct call. No configured or wrapped tool may take one of these names: startup refuses it.
+
+**Names in proxy mode.** A tool server's tool is named `<id>.<name>`: the server's ID in `config.upstreams`, a dot, and the name as the server lists it, also when there is only one server. An ID has no dot, so the first dot always ends it: a tool that the server `files` calls `files.read` is `files.files.read`. This full name is the tool's name wherever this document names a tool: what the agent finds and calls, roles, the rulebook, plans, holds and their statements, evidence `tool`, sessions, what the risk engine gets, analytics, operator lines and the text of a failed call. Two places have the server's own name instead: a manifest pin's `name`, beside its `upstream` (§15.2), and the call the server receives. A call by the name without the ID gets `Unknown tool: <name>`, like any unknown name. So whatever a server calls a tool, it can't take a name that another server's rule or role has, nor one of the three above.
 
 <!-- contract -->
 ```ts
@@ -2728,6 +2730,8 @@ mcpack manifest pins --upstream <id> --url <https-url> [--bearer <file>] [--secr
 - **Output.**
   - Plain: a JSON array sorted by name, one entry per line, ready to paste into `tools`.
   - `--json`: `{ "upstream": "<id>", "tools": [...] }`.
+- **A pin's `name`** is the name as the server lists it. The rulebook, the roles and everything else use the tool's full name, which follows from the pin alone: `name` itself under `local` and `wrap`, else `<upstream>.<name>` (§4.1). `mcpack manifest check` compares the rulebook with the pins by full name.
+- **Names a tool server's tools may have.** The command, `manifestToolPins` and the gate's startup share one check. Refused: an empty name; more than 128 bytes in UTF-8 with the ID and the dot in front; a `*`; an invisible, control or BiDi character, or a space other than U+0020; a lone surrogate; a name of an `Object.prototype` member. The refusal gives the tool's place in the list, never its name. The three names of §4.1 are refused only under `local` and `wrap`.
 - **Exit codes:**
 
   | Code | Meaning |
@@ -2742,9 +2746,10 @@ mcpack manifest pins --upstream <id> --url <https-url> [--bearer <file>] [--secr
 <!-- contract: elsewhere -->
 ```ts
 /**
- * One tool pin (docs/contracts.md §15.2): the tool's name, where it comes from (`'local'` in
+ * One tool pin (docs/contracts.md §15.2): the tool's name as its server lists it, where it comes from (`'local'` in
  * build mode, `'wrap'` in wrap mode, the upstream's ID in proxy mode), and
- * `sha384` digests of its input schema and description.
+ * `sha384` digests of its input schema and description. The rulebook and the roles name a server's tool
+ * `<upstream>.<name>` (`fullToolName`).
  *
  * @since v2.0 (Phase 19)
  */
@@ -2768,7 +2773,8 @@ export interface ManifestToolEntry {
  * member is read once. The schema is the JSON Schema the server declares, not
  * a zod definition.
  *
- * Each entry is {@link manifestToolEntry}'s, with the schema before MCPack
+ * Each entry has the name as the server lists it, never with its ID in front,
+ * and is {@link manifestToolEntry}'s, with the schema before MCPack
  * adds `plan_handle`; the result is sorted by name in UTF-16 code-unit order
  * (as canonical JSON sorts keys) and frozen. Every entry is one a deployment
  * can start with: `loadManifest` accepts it, and startup doesn't refuse its
@@ -2780,11 +2786,13 @@ export interface ManifestToolEntry {
  *   `constructor` and every ID that starts with `mcpack` are kept);
  * - `tools` isn't an array, or one of them isn't an object or can't be read;
  * - a name that isn't a non-empty string of at most 128 bytes in UTF-8
- *   (`toolNameBytes`) without a lone surrogate;
+ *   (`toolNameBytes`; a server's with its ID and a dot in front) without a
+ *   lone surrogate;
  * - a name that is an `Object.prototype` member name (a rulebook can't name
- *   it) or one of the standard surface's (`search_tools`, `declare_intent`,
- *   `call_tool`);
- * - a name with a `*`;
+ *   it) or, under `local` and `wrap`, one of the standard surface's
+ *   (`search_tools`, `declare_intent`, `call_tool`);
+ * - a name with a `*` or, under a server's ID, an invisible, control or BiDi
+ *   character;
  * - a name listed twice;
  * - a description that isn't a string, when given;
  * - a schema that isn't an object, when given (startup refuses one);

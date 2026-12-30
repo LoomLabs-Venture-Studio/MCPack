@@ -398,7 +398,7 @@ const ROLE_OF: Record<string, string> = { 'person-a': 'agent', 'person-b': 'fina
 /** Every tool the deployment lists has an entry; `issue_refund`, when listed, is held from 100 USD cents. */
 function rulebookFor(names: readonly string[]): Rulebook {
   const refund = { needsPlan: false, effect: 'refund', measure: { arg: '/amount', unit: 'USD cents' }, hold: { approvalThreshold: 100, approverRole: 'finance' } };
-  const tools = Object.fromEntries(names.map((name) => [name, name === 'issue_refund' ? refund : { needsPlan: false }]));
+  const tools = Object.fromEntries(names.map((name) => [name, name.endsWith('issue_refund') ? refund : { needsPlan: false }]));
   return { version: 1, tools, planApproverRole: 'lead', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3600 } } } as Rulebook;
 }
 
@@ -442,6 +442,8 @@ interface Deployment {
   readonly surface: MCPackServer;
   /** The gate, in enforce mode (approvals, MCPack's own operation IDs). */
   readonly gate?: Gate;
+  /** The name the gate gives the server's tool `name`. */
+  readonly full: (name: string) => string;
   /** Build and wrap mode: every call the tool's handler got. */
   readonly calls: string[];
 }
@@ -453,6 +455,7 @@ interface Deployment {
  */
 async function deploy(kind: Kind, mode: GateMode): Promise<Deployment> {
   const calls: string[] = [];
+  const full = (name: string): string => (kind === 'proxy' ? `meta-result.${name}` : name);
   if (mode === 'watch') {
     const surface =
       kind === 'build'
@@ -461,9 +464,9 @@ async function deploy(kind: Kind, mode: GateMode): Promise<Deployment> {
           ? await mcpack(wrappedServer(calls), { allowAll: true })
           : await createMCPackProxy({ allowAll: true, upstreams: [proxyUpstream()] });
     cleanups.push(() => surface.handle.destroy());
-    return { surface, calls };
+    return { surface, full, calls };
   }
-  let backend: ClientBackend & { readonly upstream?: { readonly id: string } };
+  let backend: Omit<ClientBackend, 'listed'> & { readonly upstream?: { readonly id: string } };
   if (kind === 'build') backend = { ...createBuildBackend(buildTools(calls)), serverInfo: { name: 'meta-result', version: '1.0.0' } };
   else if (kind === 'wrap') backend = await createWrapBackend(wrappedServer(calls));
   else backend = await createProxyBackend((readUpstreams([proxyUpstream()]) as ProxyUpstream));
@@ -473,7 +476,7 @@ async function deploy(kind: Kind, mode: GateMode): Promise<Deployment> {
   const assembled = await startAssembled(
     assembleEnforcing(
       {
-        roles: { agent: { tools: names }, finance: { tools: ['note'] }, lead: { tools: ['note'] } },
+        roles: { agent: { tools: names }, finance: { tools: [full('note')] }, lead: { tools: [full('note')] } },
         defaultRole: 'agent',
         roleMapping: (principal) => ROLE_OF[principal.subject],
         rulebook: rulebookFor(names),
@@ -490,7 +493,7 @@ async function deploy(kind: Kind, mode: GateMode): Promise<Deployment> {
   );
   const surface = servingSurface(assembled);
   cleanups.push(() => surface.handle.destroy());
-  return { surface, gate: assembled.gate, calls };
+  return { surface, gate: assembled.gate, full, calls };
 }
 
 /** An SDK 2.x client over one stdio connection to the deployment. */
@@ -516,7 +519,7 @@ describe('MT-7: a result\'s _meta is filtered on every path, in build, wrap and 
     for (const era of ['sdk2-legacy', 'sdk2-modern'] as const) {
       const client = await connectStdio(era, (io) => d.surface.serveStdio(io));
       cleanups.push(() => client.close());
-      for (const result of [await client.call('note'), await client.call('call_tool', { name: 'note', arguments: {} })]) {
+      for (const result of [await client.call(d.full('note')), await client.call('call_tool', { name: d.full('note'), arguments: {} })]) {
         expectFiltered(result as CallToolResult, 'note');
         // The 2026 era's SDK stamps the serving hop's own serverInfo only where the result has none: the upstream's was
         // removed, so the client sees the gate's, never the upstream's (A-15).
@@ -531,21 +534,21 @@ describe('MT-7: a result\'s _meta is filtered on every path, in build, wrap and 
   it.each(KINDS)('%s, enforce: a held call\'s run is filtered before it is stored, so its check-back reaches the client filtered', async (kind) => {
     const d = await deploy(kind, 'enforce');
     const client = await connect(d.surface);
-    const held = JSON.parse(textOf((await client.callTool({ name: 'issue_refund', arguments: { invoice_id: 'inv-1', amount: 500 } })) as CallToolResult)) as Record<string, string>;
+    const held = JSON.parse(textOf((await client.callTool({ name: d.full('issue_refund'), arguments: { invoice_id: 'inv-1', amount: 500 } })) as CallToolResult)) as Record<string, string>;
     expect(held.status).toBe('held');
     const view = await d.gate!.approvals.get(APPROVER, held.hold_id!);
     expect(await d.gate!.approvals.decide(APPROVER, held.hold_id!, { decision: 'approve', statementDigest: view!.statementDigest })).toMatchObject({ ok: true });
     await d.gate!.runsIdle();
     if (kind !== 'proxy') expect(d.calls).toEqual(['issue_refund']);
     for (let i = 0; i < 2; i += 1) {
-      expectFiltered((await client.callTool({ name: 'issue_refund', arguments: { hold_id: held.hold_id } })) as CallToolResult, 'issue_refund');
+      expectFiltered((await client.callTool({ name: d.full('issue_refund'), arguments: { hold_id: held.hold_id } })) as CallToolResult, 'issue_refund');
     }
   }, SPAWN_TIMEOUT);
 
   it.each(KINDS)('%s, enforce: an operation MCPack named keeps the filtered result, and its reconcile returns it without a second run', async (kind) => {
     const d = await deploy(kind, 'enforce');
     for (let i = 0; i < 2; i += 1) {
-      expectFiltered(await d.gate!.callTool(CALLER, 'note', {}, signal(), { operationId: 'op-kept' }), 'note');
+      expectFiltered(await d.gate!.callTool(CALLER, d.full('note'), {}, signal(), { operationId: 'op-kept' }), 'note');
     }
     if (kind !== 'proxy') expect(d.calls).toEqual(['note']);
   }, SPAWN_TIMEOUT);

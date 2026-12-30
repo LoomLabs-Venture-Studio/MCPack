@@ -158,8 +158,9 @@ async function strictToolList(
 }
 
 /**
- * What the tools of two sessions are compared by (§3.6): their pins, as a manifest has them. A list that startup takes and
- * no manifest can pin (a name over 128 bytes, say) is compared by what the pins would cover.
+ * What the tools of two sessions are compared by (§3.6): their pins, as a manifest has them, under the names the server
+ * gives. A list that startup takes and no manifest can pin (a lone surrogate in a schema, say) is compared by what the
+ * pins would cover.
  */
 function comparable(tools: readonly ToolDefinition[], id: string): unknown {
   try {
@@ -329,6 +330,7 @@ export async function createHttpBackend(
     const inner = new ClientClass({ ...opts.identity }, { supportedProtocolVersions: [...HTTP_PROTOCOL_VERSIONS] });
     const run = (): Promise<ClientBackend> =>
       connectClientBackend(inner, transport, {
+        upstream: id,
         ...(subject === undefined ? {} : { subject }),
         noTools: `MCPack: no tools found on upstream ${q(id)}.`,
         defaultServerInfo: opts.identity,
@@ -371,7 +373,7 @@ export async function createHttpBackend(
           (error) => error as Error,
           async (client) => {
             const listed = await strictToolList(client, id, (_id, _page, error) => error);
-            if (!isDeepStrictEqual(comparable(listed, id), comparable(built.toolDefinitions, id))) throw new UpstreamNotSentError('tools_changed');
+            if (!isDeepStrictEqual(comparable(listed, id), comparable(built.listed, id))) throw new UpstreamNotSentError('tools_changed');
             return listed;
           },
         );

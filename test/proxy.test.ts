@@ -218,11 +218,11 @@ async function connect(surface: MCPackServer): Promise<Session> {
 }
 
 const ROLES = {
-  agent: { tools: ['echo', 'env_report', 'die', 'issue_refund'] },
-  other: { tools: ['note'] },
-  finance: { tools: ['note'] },
-  ops: { tools: ['note'] },
-  lead: { tools: ['note'] },
+  agent: { tools: ['payments.echo', 'payments.env_report', 'payments.die', 'payments.issue_refund'] },
+  other: { tools: ['payments.note'] },
+  finance: { tools: ['payments.note'] },
+  ops: { tools: ['payments.note'] },
+  lead: { tools: ['payments.note'] },
 };
 
 /** A deployment with the fixture's tools, the agent role on stdio. */
@@ -242,15 +242,15 @@ describe('PX-1: one stdio upstream works end to end', () => {
     expect(session.client.getServerVersion()).toMatchObject({ name: 'proxy-upstream', version: '1.2.3' });
     expect((await session.client.listTools()).tools.map((tool) => tool.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
     const found = (await session.json('search_tools', { query: 'echo request' })) as { tools: { name: string }[] };
-    expect(found.tools.map((tool) => tool.name)).toContain('echo');
+    expect(found.tools.map((tool) => tool.name)).toContain('payments.echo');
     const everything = (await session.json('search_tools', { query: 'note write' })) as { tools: { name: string }[] };
-    expect(everything.tools.map((tool) => tool.name)).not.toContain('note');
+    expect(everything.tools.map((tool) => tool.name)).not.toContain('payments.note');
 
-    expect(JSON.parse(textOf(await session.call('echo', { text: 'hello' })))).toEqual({ arguments: { text: 'hello' }, meta: null });
-    expect(textOf(await session.call('call_tool', { name: 'echo', arguments: { text: 'again' } }))).toContain('"again"');
+    expect(JSON.parse(textOf(await session.call('payments.echo', { text: 'hello' })))).toEqual({ arguments: { text: 'hello' }, meta: null });
+    expect(textOf(await session.call('call_tool', { name: 'payments.echo', arguments: { text: 'again' } }))).toContain('"again"');
 
-    for (const result of [await session.call('note', { text: 'x' }), await session.call('call_tool', { name: 'note', arguments: {} })]) {
-      expect(result).toEqual({ content: [{ type: 'text', text: 'Unknown tool: note' }], isError: true });
+    for (const result of [await session.call('payments.note', { text: 'x' }), await session.call('call_tool', { name: 'payments.note', arguments: {} })]) {
+      expect(result).toEqual({ content: [{ type: 'text', text: 'Unknown tool: payments.note' }], isError: true });
     }
     // The upstream saw the two allowed calls and never the refused ones.
     expect(callsTo(up.log, 'echo').map((call) => call.arguments)).toEqual([{ text: 'hello' }, { text: 'again' }]);
@@ -267,7 +267,7 @@ describe('PX-1: one stdio upstream works end to end', () => {
     });
     const session = await connect(surface);
     expect(session.client.getServerVersion()).toMatchObject({ name: 'sdk-upstream', version: '2.0.0' });
-    expect(textOf(await session.call('greet', { who: 'proxy' }))).toBe('hello proxy');
+    expect(textOf(await session.call('sdk.greet', { who: 'proxy' }))).toBe('hello proxy');
     const pid = pidOf(log);
     surface.handle.destroy();
     await expectGone(pid);
@@ -319,7 +319,7 @@ describe('PX-2: exactly one upstream', () => {
 // ─── PX-3 ──────────────────────────────────────────────────────────────────────
 
 const ENV_REPORT = async (session: Session): Promise<{ keys: string[]; env: Record<string, string> }> =>
-  (await session.json('env_report')) as { keys: string[]; env: Record<string, string> };
+  (await session.json('payments.env_report')) as { keys: string[]; env: Record<string, string> };
 
 describe('PX-3: the upstream gets PATH plus only the listed names (D-18-30)', () => {
   it('PX-3: the child\'s environment is exactly PATH plus the listed names that are set; HOME, USER, SHELL, TERM and LOGNAME stay out; a listed name that is unset is skipped', async () => {
@@ -516,7 +516,7 @@ const ROLE_OF: Record<string, string> = { 'person-b': 'finance', 'person-d': 'op
 const RULEBOOK: Rulebook = {
   version: 1,
   tools: {
-    issue_refund: {
+    'payments.issue_refund': {
       needsPlan: false,
       effect: 'refund',
       measure: { arg: '/amount', unit: 'USD cents' },
@@ -525,10 +525,10 @@ const RULEBOOK: Rulebook = {
       sideEffects: 'once',
       deadLetter: { role: 'ops' },
     },
-    echo: { needsPlan: false },
-    env_report: { needsPlan: false },
-    die: { needsPlan: false },
-    note: { needsPlan: false },
+    'payments.echo': { needsPlan: false },
+    'payments.env_report': { needsPlan: false },
+    'payments.die': { needsPlan: false },
+    'payments.note': { needsPlan: false },
   },
   planApproverRole: 'lead',
   planCaps: { '*': { tools: {}, maxExpiresInSeconds: 86_400 } },
@@ -613,8 +613,8 @@ describe('RA-11 (proxy): canonical arguments, and of the caller\'s _meta only wh
   it('RA-11 (proxy): the upstream receives exactly the canonical arguments, directly and through call_tool, and of the caller\'s _meta only the valid traceparent: no forged key of MCPack\'s, no extension the tool doesn\'t allow, no baggage', async () => {
     const up = upstream();
     const d = await enforced(up);
-    expect(textOf(await d.session.call('issue_refund', { amount: 500, invoice_id: '  INV-7 ' }, FORGED))).toBe('refunded inv-7 500');
-    expect(textOf(await d.session.call('call_tool', { name: 'issue_refund', arguments: { invoice_id: 'Inv-8', amount: 600 } }, FORGED))).toBe(
+    expect(textOf(await d.session.call('payments.issue_refund', { amount: 500, invoice_id: '  INV-7 ' }, FORGED))).toBe('refunded inv-7 500');
+    expect(textOf(await d.session.call('call_tool', { name: 'payments.issue_refund', arguments: { invoice_id: 'Inv-8', amount: 600 } }, FORGED))).toBe(
       'refunded inv-8 600',
     );
     const seen = callsTo(up.log, 'issue_refund');
@@ -627,7 +627,7 @@ describe('RA-11 (proxy): canonical arguments, and of the caller\'s _meta only wh
   it('RA-11 (proxy): on a run on approval the upstream\'s _meta holds only MCPack\'s idempotency key (mcpack-idk2-…) and execution ID, never the caller\'s forged ones', async () => {
     const up = upstream();
     const d = await enforced(up);
-    const held = await d.session.json('issue_refund', { invoice_id: ' INV-9', amount: 20_000 }, FORGED);
+    const held = await d.session.json('payments.issue_refund', { invoice_id: ' INV-9', amount: 20_000 }, FORGED);
     expect(held.status).toBe('held');
     expect(callsTo(up.log, 'issue_refund')).toEqual([]);
     await d.approve(held.hold_id as string);
@@ -641,7 +641,7 @@ describe('RA-11 (proxy): canonical arguments, and of the caller\'s _meta only wh
     expect(JSON.stringify(events(up.log))).not.toMatch(/forged|caller-trace|caller-baggage/);
     expect(JSON.stringify(events(up.log))).not.toContain(TRACEPARENT);
     // The check-back returns the upstream's answer.
-    expect(textOf(await d.session.call('issue_refund', { hold_id: held.hold_id }))).toContain('refunded inv-9 20000');
+    expect(textOf(await d.session.call('payments.issue_refund', { hold_id: held.hold_id }))).toContain('refunded inv-9 20000');
   }, SPAWN_TIMEOUT);
 });
 
@@ -649,7 +649,7 @@ describe('RD-11 (_meta), proxy form', () => {
   it('RD-11 (_meta): the first run and a re-dispatch send the hold\'s one idempotency key and each execution\'s own ID in _meta, never in the arguments, and none of the caller\'s keys', async () => {
     const up = upstream({ failFirst: 'issue_refund' });
     const d = await enforced(up);
-    const held = await d.session.json('issue_refund', { invoice_id: 'inv-42', amount: 20_000 }, FORGED);
+    const held = await d.session.json('payments.issue_refund', { invoice_id: 'inv-42', amount: 20_000 }, FORGED);
     const holdId = held.hold_id as string;
     await d.approve(holdId);
 
@@ -681,9 +681,9 @@ describe('20-RV-5 (#3): a result the upstream sends that the client SDK finds in
   it("gets MCPack's fixed invalid-result error, directly and through call_tool, never the client's validator output", async () => {
     const up = upstream({ invalid: 'echo' });
     const session = await connect(await proxy(config(up)));
-    const direct = await session.call('echo', { text: 'a' });
-    const via = await session.call('call_tool', { name: 'echo', arguments: { text: 'b' } });
-    expect([direct, via]).toEqual([fixed('echo'), fixed('echo')]);
+    const direct = await session.call('payments.echo', { text: 'a' });
+    const via = await session.call('call_tool', { name: 'payments.echo', arguments: { text: 'b' } });
+    expect([direct, via]).toEqual([fixed('payments.echo'), fixed('payments.echo')]);
     expect(JSON.stringify([direct, via])).not.toContain('CANARY_RV5_PROXY');
     expect(callsTo(up.log, 'echo')).toHaveLength(2);
   }, SPAWN_TIMEOUT);
@@ -692,14 +692,14 @@ describe('20-RV-5 (#3): a result the upstream sends that the client SDK finds in
     const up = upstream({ invalid: 'issue_refund' });
     const proxied = await createProxyBackend((readUpstreams([up.config]) as ProxyUpstream));
     cleanups.push(() => proxied.backend.close?.());
-    const ctx = Object.freeze({ toolName: 'issue_refund', principal: testPrincipal(), role: 'agent', signal: new AbortController().signal });
-    const answered = await proxied.backend.call('issue_refund', { invoice_id: 'inv-1', amount: 1 }, ctx);
-    expect(answered).toEqual(fixed('issue_refund'));
+    const ctx = Object.freeze({ toolName: 'payments.issue_refund', principal: testPrincipal(), role: 'agent', signal: new AbortController().signal });
+    const answered = await proxied.backend.call('payments.issue_refund', { invoice_id: 'inv-1', amount: 1 }, ctx);
+    expect(answered).toEqual(fixed('payments.issue_refund'));
     expect(isNoAnswer(answered)).toBe(false);
 
     const d = await enforced(up);
-    expect(await d.session.call('issue_refund', { invoice_id: 'inv-2', amount: 100 })).toEqual(fixed('issue_refund'));
-    const phases = (await d.evidence()).filter((record) => record.tool === 'issue_refund').map((record) => record.phase);
+    expect(await d.session.call('payments.issue_refund', { invoice_id: 'inv-2', amount: 100 })).toEqual(fixed('payments.issue_refund'));
+    const phases = (await d.evidence()).filter((record) => record.tool === 'payments.issue_refund').map((record) => record.phase);
     expect(phases.sort()).toEqual(['authorized', 'completed']);
   }, SPAWN_TIMEOUT);
 });
@@ -710,10 +710,10 @@ describe('the upstream ID is recorded in evidence', () => {
   it('every evidence record about one of the upstream\'s tools names the upstream, approval and run records included', async () => {
     const up = upstream();
     const d = await enforced(up);
-    await d.session.call('issue_refund', { invoice_id: 'inv-1', amount: 100 });
-    const held = await d.session.json('issue_refund', { invoice_id: 'inv-2', amount: 20_000 });
+    await d.session.call('payments.issue_refund', { invoice_id: 'inv-1', amount: 100 });
+    const held = await d.session.json('payments.issue_refund', { invoice_id: 'inv-2', amount: 20_000 });
     await d.approve(held.hold_id as string);
-    const records = (await d.evidence()).filter((record) => record.tool === 'issue_refund');
+    const records = (await d.evidence()).filter((record) => record.tool === 'payments.issue_refund');
     expect(records.map((record) => record.phase)).toEqual(expect.arrayContaining(['authorized', 'approval', 'completed']));
     expect(records.every((record) => record.upstream === 'payments')).toBe(true);
     expect(records.every((record) => Object.isFrozen(record))).toBe(true);
@@ -809,8 +809,8 @@ describe('startup failures stop the upstream and echo nothing it was started wit
 
   it.each([
     ['no tools', 'no-tools', { allowAll: true }, 'MCPack: no tools found on upstream "payments".'],
-    ['a tool declaring a reserved argument', 'reserved-argument', { allowAll: true }, 'MCPack: tool "pay" declares reserved argument "plan_handle"; rename it.'],
-    ['a tool with a reserved name', 'reserved-name', { allowAll: true }, 'call_tool'],
+    ['a tool declaring a reserved argument', 'reserved-argument', { allowAll: true }, 'MCPack: tool "payments.pay" declares reserved argument "plan_handle"; rename it.'],
+    ['a tool name no tool may have', 'star-name', { allowAll: true }, 'MCPack: upstream "payments": tools[5].name has a "*", which no tool name may hold; rename the tool.'],
     ['a defaultRole that is not a role', 'normal', { roles: ROLES, defaultRole: 'auditor' }, '"auditor"'],
     [
       'enforce mode with a rulebook and no journal (D-18-07; 19-07)',
@@ -861,7 +861,7 @@ describe('the upstream\'s lifecycle', () => {
     const up = upstream();
     const surface = await proxy(config(up));
     const session = await connect(surface);
-    expect(textOf(await session.call('echo', { text: 'x' }))).toContain('"x"');
+    expect(textOf(await session.call('payments.echo', { text: 'x' }))).toContain('"x"');
     const pid = pidOf(up.log);
     expect(alive(pid)).toBe(true);
     surface.handle.destroy();
@@ -876,13 +876,13 @@ describe('the upstream\'s lifecycle', () => {
     const surface = await proxy(config(up));
     const session = await connect(surface);
     const pid = pidOf(up.log);
-    const died = await session.call('die');
+    const died = await session.call('payments.die');
     expect(died.isError).toBe(true);
-    expect(textOf(died)).toMatch(/^Tool "die" failed: /);
+    expect(textOf(died)).toMatch(/^Tool "payments\.die" failed: /);
     await expectGone(pid);
-    const later = await session.call('echo', { text: 'after' });
+    const later = await session.call('payments.echo', { text: 'after' });
     expect(later.isError).toBe(true);
-    expect(textOf(later)).toMatch(/^Tool "echo" failed: /);
+    expect(textOf(later)).toMatch(/^Tool "payments\.echo" failed: /);
     expect(((await session.json('search_tools', { query: 'echo' })) as { tools: unknown[] }).tools.length).toBeGreaterThan(0);
     expect(events(up.log).filter((event) => event.event === 'start')).toHaveLength(1);
   }, SPAWN_TIMEOUT);
@@ -1612,7 +1612,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
           hooks: {},
           rulebook: {
             version: 1,
-            tools: Object.fromEntries(UPSTREAM_TOOLS.map((tool) => [tool.name, { needsPlan: false }])),
+            tools: Object.fromEntries(UPSTREAM_TOOLS.map((tool) => [`payments.${tool.name}`, { needsPlan: false }])),
             planApproverRole: 'lead',
             planCaps: {},
           },

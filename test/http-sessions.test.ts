@@ -56,7 +56,7 @@ afterEach(() => {
 
 const sid = (n: number): string => `MARKER-session-id-${n}`;
 const tool = (name: string, extra: object = {}) => ({ name, inputSchema: { type: 'object' }, ...extra });
-const TOOLS = ['ok', 'held', 'echo'].map((name) => tool(name));
+const TOOLS = ['ok', 'held', 'echo', 'asks'].map((name) => tool(name));
 const status =
   (code: number): Fault =>
   ({ response }) =>
@@ -122,7 +122,8 @@ let seconds = 0;
 const textOf = (result: CallToolResult): string => (result.content[0] as { text: string }).text;
 
 /**
- * The backend alone. `call` gives what the gate would see of the result. On its clock a second passes each time it is read,
+ * The backend alone. `call` takes the server's own name for a tool, calls it by its full one, and gives what the gate
+ * would see of the result. On its clock a second passes each time it is read,
  * so no attempt to open a session waits; the tests of that wait give a clock of their own.
  */
 async function backend(url: string, options: Partial<Pick<Parameters<typeof createHttpBackend>[2], 'now' | 'importClient' | 'enforce' | 'log'>> = {}) {
@@ -132,8 +133,9 @@ async function backend(url: string, options: Partial<Pick<Parameters<typeof crea
   cleanups.push(() => built.backend.close!());
   const call = (name: string, args: object = {}, signal: AbortSignal = new AbortController().signal) => {
     const n = ++calls;
-    const ctx = { toolName: name, principal: null, role: 'agent', signal } as unknown as Parameters<ToolBackend['call']>[2];
-    const done = built.backend.call(name, { n, ...args }, ctx).then((result) => {
+    const full = `remote.${name}`;
+    const ctx = { toolName: full, principal: null, role: 'agent', signal } as unknown as Parameters<ToolBackend['call']>[2];
+    const done = built.backend.call(full, { n, ...args }, ctx).then((result) => {
       expect(inspect(result, { depth: 9 })).not.toMatch(/MARKER-(credential|server)/);
       const reason = isNotSent(result);
       if (reason !== undefined) return `not sent: ${reason}`;
@@ -476,11 +478,11 @@ describe('HU-S2: the tools of a new session', () => {
   });
 
   it('another order, title or annotation is no change, nor is a list that no manifest can pin and that stays the same', async () => {
-    const long = tool('constructor', { description: 'd' });
+    const unpinnable = tool('odd', { description: 'd', inputSchema: { type: 'object', title: '\ud800' } });
     const server = await sessions();
-    server.lists[1] = listOf([...TOOLS, long]);
-    server.lists[2] = listOf([{ ...long, title: 'New' }, ...[...TOOLS].reverse().map((each) => ({ ...each, annotations: { readOnlyHint: true } }))]);
-    server.lists[3] = listOf([...TOOLS, { ...long, description: 'other' }]);
+    server.lists[1] = listOf([...TOOLS, unpinnable]);
+    server.lists[2] = listOf([{ ...unpinnable, title: 'New' }, ...[...TOOLS].reverse().map((each) => ({ ...each, annotations: { readOnlyHint: true } }))]);
+    server.lists[3] = listOf([...TOOLS, { ...unpinnable, description: 'other' }]);
     const gate = await backend(server.upstream.url);
     await end(server, gate);
     expect(await gate.call('ok')).toBe('done');
@@ -681,7 +683,7 @@ describe('HU-S3: destroy()', () => {
   });
 
   it('a start that is refused ends its session, whether the list or the assembly is at fault', async () => {
-    for (const [list, words] of [[status(500), 'tools/list page 1 failed (HTTP 500)'], [listOf([tool('search_tools')]), 'search_tools']] as const) {
+    for (const [list, words] of [[status(500), 'tools/list page 1 failed (HTTP 500)'], [listOf([tool('t', { inputSchema: { type: 'object', properties: { hold_id: {} } } })]), 'hold_id']] as const) {
       const server = await sessions();
       server.lists[1] = list;
       await expect(startProxy({ allowAll: true, upstreams: [entry(server.upstream.url)] } as unknown as MCPackProxyConfig, { enforceIo: HEALTHY_IO })).rejects.toThrow(words);
@@ -940,7 +942,7 @@ it('through the whole gate: the texts, the bound of destroy(), and no credential
   const client = new Client({ name: 'test', version: '1' });
   await client.connect(pair.client);
   cleanups.push(async () => (await client.close(), await served.close()));
-  const call = async (name: string): Promise<CallToolResult> => (await client.callTool({ name, arguments: { n: ++calls } })) as CallToolResult;
+  const call = async (name: string): Promise<CallToolResult> => (await client.callTool({ name: `remote.${name}`, arguments: { n: ++calls } })) as CallToolResult;
 
   const running = call('held').catch(() => undefined);
   await until(() => server.waiting.length === 1);
@@ -954,11 +956,11 @@ it('through the whole gate: the texts, the bound of destroy(), and no credential
   server.lists[4] = listOf([]);
   results.push(await call('ok'));
   expect(results.map(textOf)).toEqual([
-    'Tool "ok" failed: the tool server answered HTTP 404 instead of a result; the call may have run.',
-    'Tool "ok" failed: the tool server did not open a new session; nothing was sent.',
+    'Tool "remote.ok" failed: the tool server answered HTTP 404 instead of a result; the call may have run.',
+    'Tool "remote.ok" failed: the tool server did not open a new session; nothing was sent.',
     'done',
-    'Tool "ok" failed: the tool server answered HTTP 400 instead of a result; the call may have run.',
-    "Tool \"ok\" failed: the tool server's tools have changed, and its operator must review them; nothing was sent.",
+    'Tool "remote.ok" failed: the tool server answered HTTP 400 instead of a result; the call may have run.',
+    "Tool \"remote.ok\" failed: the tool server's tools have changed, and its operator must review them; nothing was sent.",
   ]);
   const from = performance.now();
   await surface.handle.destroy({ timeoutMs: 200 });

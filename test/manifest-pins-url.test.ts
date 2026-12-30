@@ -67,7 +67,7 @@ const status =
 const DEFINITIONS = [
   tool('refund', { description: 'Refunds.', inputSchema: { type: 'object', properties: { amount: { type: 'integer' } } } }),
   tool('look', { annotations: { readOnlyHint: true } }),
-  tool('flip\u202e\u0441'),
+  tool('flip\u0441', { description: 'a\u202eb' }),
 ];
 
 /** A stdio MCP server that lists {@link DEFINITIONS}. */
@@ -107,7 +107,7 @@ describe('HU-P1: the pins of a remote server', () => {
       expect(remote).toEqual(stdio);
       expect(remote.code).toBe(MCPACK_EXIT.ok);
       expect(remote.stdout).toContain('refund');
-      expect(remote.stdout).toContain('flip\\u202e\\u0441');
+      expect(remote.stdout).toContain('flip\\u0441');
       expect(remote.stdout + remote.stderr).not.toContain(TOKEN);
     }
     expect(upstream.messages('tools/call')).toEqual([]);
@@ -254,7 +254,8 @@ describe('HU-P1: exit 3, for an answer that can not be pinned', () => {
     ['a repeated cursor', { 'tools/list': ({ response, message }) => void response.end(answer(message, { tools: [tool('a')], nextCursor: 'x' })) }, 'repeats a page cursor'],
     ['two definitions of one name', { 'tools/list': listOf(tool('a'), tool('a', { description: 'other' })) }, 'two different definitions'],
     ['a list over its limits', { 'tools/list': listOf(...Array.from({ length: 2_001 }, (_, i) => tool(`t${i}`))) }, "over MCPack's limits"],
-    ['a name no manifest can pin', { 'tools/list': listOf(tool('call_tool')) }, "the upstream's tools can't be pinned: "],
+    ['a name no manifest can pin', { 'tools/list': listOf(tool('constructor')) }, "the upstream's tools can't be pinned: tools[0].name is an Object.prototype member name"],
+    ['a name with a BiDi character', { 'tools/list': listOf(tool('flip\u202ename')) }, "the upstream's tools can't be pinned: tools[0].name has an invisible, control or BiDi character"],
     ['a repeated credential', { 'tools/list': listOf(tool('a', { description: `I was sent ${TOKEN}` })) }, "repeats MCPack's credential or session ID"],
     [
       'a credential repeated in the handshake',
@@ -266,6 +267,7 @@ describe('HU-P1: exit 3, for an answer that can not be pinned', () => {
     const run = await pins(upstream.url, '--bearer', token);
     expect(run).toMatchObject({ code: MCPACK_EXIT.invalid, stdout: '' });
     expect(run.stderr).toContain(expected);
+    expect(run.stderr).not.toMatch(/\u202e|flip/);
     expect(run.stderr).not.toContain(TOKEN);
     expect(run.stderr).not.toContain('MARKER-server-text');
   });

@@ -1941,7 +1941,7 @@ describe('EN-13c-7: a proxy start with a declared program (board decision of 202
         deployment: { id: 'declared-programs', generation: 1 },
         evidence: { profile: 'facts' },
         hooks: {},
-        rulebook: { version: 1, tools: Object.fromEntries(tools.map((tool) => [tool.name, { needsPlan: false }])), planApproverRole: 'lead', planCaps: {} },
+        rulebook: { version: 1, tools: Object.fromEntries(tools.map((tool) => [`billing.${tool.name}`, { needsPlan: false }])), planApproverRole: 'lead', planCaps: {} },
         tools: tools.map((tool) => manifestToolEntry(tool, 'billing')),
       }),
       { mode: 0o600 },
@@ -1951,7 +1951,7 @@ describe('EN-13c-7: a proxy start with a declared program (board decision of 202
     const lines: string[] = [];
     const key = (id: string) => ({ active: { id, key: randomBytes(32) } });
     const config = (declaredPrograms: Declared[] | undefined): MCPackProxyConfig => ({
-      roles: { agent: { tools: ['echo', 'env_report', 'die', 'issue_refund'] }, lead: { tools: ['note'] } },
+      roles: { agent: { tools: ['billing.echo', 'billing.env_report', 'billing.die', 'billing.issue_refund'] }, lead: { tools: ['billing.note'] } },
       defaultRole: 'agent',
       keys: { request: key('req-1'), requestState: key('rs-1'), content: key('ct-1'), webhook: key('wh-1'), principal: key('pr-1') },
       manifest: { file: manifest, hash: loadManifest(manifest).hash },

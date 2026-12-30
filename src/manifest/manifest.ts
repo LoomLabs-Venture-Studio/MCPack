@@ -20,15 +20,15 @@
 import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { canonicalise, fieldPath, findLoneSurrogate, hasLoneSurrogate } from '../canonical.js';
-import { PERSISTED_LIMITS, RESERVED_TOOLS } from '../contracts.js';
+import { canonicalise, fieldPath, findLoneSurrogate } from '../canonical.js';
 import type { Digest } from '../crypto/digest.js';
 import { escapeForDisplay, jsonForDisplay } from '../display.js';
 import { octal, showPath } from '../enforce/walk.js';
 import { KEPT_UPSTREAM_IDS_TEXT, isKeptUpstreamId } from '../http-upstream.js';
+import { fullToolName, isServerId, toolNameProblem } from '../upstream-names.js';
 import { readCheckedFile } from '../keys/file-provider.js';
 import type { FileFinding } from '../keys/file-provider.js';
-import { describeValue, isPrototypeMemberName } from '../roles.js';
+import { describeValue } from '../roles.js';
 import { DEFAULT_MAX_DEPTH, scanRawJson } from '../transport/raw-scan.js';
 import type { ManifestConfig, ToolDefinition } from '../types.js';
 
@@ -106,8 +106,6 @@ const TOOL_KEYS = ['name', 'upstream', 'inputSchema', 'description'] as const;
 const DEPLOYMENT_ID = /^[A-Za-z0-9._-]{1,64}$/;
 /** A tool's upstream: `local`, `wrap`, or a proxy upstream ID (the same rule as `config.upstreams[0].id`). */
 const UPSTREAM = /^[a-z][a-z0-9_-]{0,63}$/;
-/** The standard surface's names, which startup refuses as tool names (`assertNoReservedToolNames`). */
-const RESERVED_TOOL_NAMES: ReadonlySet<string> = new Set<string>(RESERVED_TOOLS);
 /** A hook version: 1 to 64 printable ASCII characters. */
 const HOOK_VERSION = /^[\x20-\x7e]{1,64}$/;
 /** A pinned digest: SHA-384 in lowercase hex. */
@@ -118,9 +116,10 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor',
 // ─── Types ──────────────────────────────────────────────────────────────────────
 
 /**
- * One tool pin (docs/contracts.md §15.2): the tool's name, where it comes from (`'local'` in
+ * One tool pin (docs/contracts.md §15.2): the tool's name as its server lists it, where it comes from (`'local'` in
  * build mode, `'wrap'` in wrap mode, the upstream's ID in proxy mode), and
- * `sha384` digests of its input schema and description.
+ * `sha384` digests of its input schema and description. The rulebook and the roles name a server's tool
+ * `<upstream>.<name>` (`fullToolName`).
  *
  * @since v2.0 (Phase 19)
  */
@@ -650,7 +649,8 @@ function pinRefusal(message: string): Error {
  * member is read once. The schema is the JSON Schema the server declares, not
  * a zod definition.
  *
- * Each entry is {@link manifestToolEntry}'s, with the schema before MCPack
+ * Each entry has the name as the server lists it, never with its ID in front,
+ * and is {@link manifestToolEntry}'s, with the schema before MCPack
  * adds `plan_handle`; the result is sorted by name in UTF-16 code-unit order
  * (as canonical JSON sorts keys) and frozen. Every entry is one a deployment
  * can start with: `loadManifest` accepts it, and startup doesn't refuse its
@@ -662,11 +662,13 @@ function pinRefusal(message: string): Error {
  *   `constructor` and every ID that starts with `mcpack` are kept);
  * - `tools` isn't an array, or one of them isn't an object or can't be read;
  * - a name that isn't a non-empty string of at most 128 bytes in UTF-8
- *   (`toolNameBytes`) without a lone surrogate;
+ *   (`toolNameBytes`; a server's with its ID and a dot in front) without a
+ *   lone surrogate;
  * - a name that is an `Object.prototype` member name (a rulebook can't name
- *   it) or one of the standard surface's (`search_tools`, `declare_intent`,
- *   `call_tool`);
- * - a name with a `*`;
+ *   it) or, under `local` and `wrap`, one of the standard surface's
+ *   (`search_tools`, `declare_intent`, `call_tool`);
+ * - a name with a `*` or, under a server's ID, an invisible, control or BiDi
+ *   character;
  * - a name listed twice;
  * - a description that isn't a string, when given;
  * - a schema that isn't an object, when given (startup refuses one);
@@ -689,7 +691,7 @@ export function manifestToolPins(
     );
   }
   // `local` and `wrap` are build and wrap mode's own pin sources; every other kept ID is no upstream's.
-  if (upstream !== 'local' && upstream !== 'wrap' && isKeptUpstreamId(upstream)) {
+  if (isServerId(upstream) && isKeptUpstreamId(upstream)) {
     throw pinRefusal(`upstream can't be ${q(upstream)}: ${KEPT_UPSTREAM_IDS_TEXT}`);
   }
   if (!Array.isArray(tools)) throw pinRefusal(`tools must be an array of tools as tools/list lists them, but it is ${kindOf(tools)}`);
@@ -710,19 +712,8 @@ export function manifestToolPins(
     }
     if (!isObject(tool)) throw pinRefusal(`${at} must be a tool object { name, description?, inputSchema? }, but it is ${kindOf(tool)}`);
     if (typeof name !== 'string' || name === '') throw pinRefusal(`${at}.name must be a non-empty string, but it is ${kindOf(name)}`);
-    if (hasLoneSurrogate(name)) {
-      throw pinRefusal(`${at}.name has a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses`);
-    }
-    if (Buffer.byteLength(name, 'utf8') > PERSISTED_LIMITS.toolNameBytes) {
-      throw pinRefusal(`${at}.name is longer than ${PERSISTED_LIMITS.toolNameBytes} bytes in UTF-8, the most a tool name may be`);
-    }
-    if (isPrototypeMemberName(name)) {
-      throw pinRefusal(`${at}.name is an Object.prototype member name, which a rulebook can't name; rename the tool`);
-    }
-    if (RESERVED_TOOL_NAMES.has(name)) {
-      throw pinRefusal(`${at}.name is reserved by MCPack's standard tool surface (${RESERVED_TOOLS.join(', ')}); rename the tool`);
-    }
-    if (name.includes('*')) throw pinRefusal(`${at}.name has a "*", which no tool name may hold; rename the tool`);
+    const problem = toolNameProblem(upstream, name);
+    if (problem !== undefined) throw pinRefusal(`${at}.name ${problem}`);
     const earlier = first.get(name);
     if (earlier !== undefined) throw pinRefusal(`${at}.name is also the name of tools[${earlier}]; each tool is listed once`);
     first.set(name, index);
@@ -774,7 +765,8 @@ function shownName(name: string): string {
  * Compare the manifest's `tools` with the tools actually served (§5.4 step
  * 4): `config.tools` in build mode (upstream `'local'`), the wrapped server's
  * startup list in wrap mode (`'wrap'`), the upstream's in proxy mode (its
- * ID). A served tool missing from the manifest, a pinned tool not served, and
+ * ID), each with the name its server gave it, as a pin has it; the words name
+ * a tool as the rulebook does. A served tool missing from the manifest, a pinned tool not served, and
  * a changed input schema or description each refuse startup; the message
  * lists every drifted entry, each with the entry to paste (or remove) after
  * review. A name is the server's own text (a remote server's, in proxy mode):
@@ -791,7 +783,7 @@ export function checkToolSurface(manifest: Manifest, tools: readonly ToolDefinit
     const id = `${upstream}\u0000${tool.name}`;
     served.add(id);
     const pin = pins.get(id);
-    const named = `tool ${shownName(tool.name)} from upstream ${q(upstream)}`;
+    const named = `tool ${shownName(fullToolName(upstream, tool.name))} from upstream ${q(upstream)}`;
     if (pin === undefined) {
       drift.push(`${named} isn't in the manifest. After review, add this manifest entry: ${jsonForDisplay(entry)}`);
       continue;
@@ -810,7 +802,7 @@ export function checkToolSurface(manifest: Manifest, tools: readonly ToolDefinit
   for (const pin of manifest.tools) {
     if (served.has(`${pin.upstream}\u0000${pin.name}`)) continue;
     drift.push(
-      `the manifest pins tool ${shownName(pin.name)} from upstream ${q(pin.upstream)}, which this deployment doesn't serve. ` +
+      `the manifest pins tool ${shownName(fullToolName(pin.upstream, pin.name))} from upstream ${q(pin.upstream)}, which this deployment doesn't serve. ` +
         `After review, remove this manifest entry: ${jsonForDisplay(pin)}`,
     );
   }
