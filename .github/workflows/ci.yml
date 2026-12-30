@@ -151,6 +151,11 @@ jobs:
   # T-M9's lock-wait and handoff lines) and the one-busy-one-idle cell. The
   # self-test (a slow fsync past the board limits, or slow MCPack code past
   # the ci ones, must fail) is LD-4 in the core job's test suite. The judged run on the board's machine is 19-18's.
+  #
+  # The same durable step also reports the checked cell G0′h (21C contracts §10): G0′d's workload with the tool
+  # labelled and a response hook that returns at once, so each answer waits for a second flush. Reported here in
+  # repetitions 0, 3, 6, 9 and 12, never judged; judged under `--limits board` (G0′d's limit plus 2 × fsync_p99),
+  # in every repetition. A run whose answers weren't checked, or came before their session part was on disk, fails.
   latency:
     name: latency (gated, board method, Node 22)
     runs-on: ubuntu-24.04
