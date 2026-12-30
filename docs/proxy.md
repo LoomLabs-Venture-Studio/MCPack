@@ -129,14 +129,14 @@ MCPack: upstream "tracker" exited; its 12 tools are answered as not sent until a
 
 ## When the tool server or its credential changes
 
-Waiting approvals and open plans are bound to the upstream they were made for. At the first start with another **command, argument, `cwd`, listed variable (its name or its value, and `PATH`) or secret value**, MCPack ends them before it serves anything, and says how many:
+Waiting approvals and open plans are bound to the upstream they were made for. At the first start with another **`id`, command, argument, `cwd`, listed variable (its name or its value, and `PATH`) or secret value**, MCPack ends them before it serves anything, and says how many:
 
 ```
-MCPack: ended 2 call holds, 1 plan: the tool server's address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.
+MCPack: ended 2 call holds, 1 plan: a tool server's ID, address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.
 ```
 
 - **What ends nothing:** an unchanged restart, a secret file at another path with the same content, a trailing line break added to one or removed.
-- **Another `id`** ends nothing at the start, but it renames every tool of the upstream. What waits has the old names, so none of it can run or be used any more: decide what is waiting first, and settle dead letters: under another `id` nobody sees them.
+- **Another `id`** ends what waits, also with the same command and secret. It renames every tool of the upstream too, so the rulebook and the roles need the new names. Decide what is waiting first, and settle dead letters: under another `id` nobody sees them.
 - **Reordering the names in `env` counts as a change,** though the upstream gets the same variables: keep the order.
 - **A new key for the same account ends them too,** and so does an upgrade that changes the command line: MCPack can't tell either from another account. Decide what is waiting first.
 - **The change is noticed at startup only.** MCPack reads the files and variables once, and a start with other values needs a higher `deployment.generation`.
@@ -256,7 +256,7 @@ One file for each secret header, holding **only the credential**: its type (`Bea
 
 ### When the server or the credential changes
 
-Waiting approvals and open plans are bound to the URL, the plain headers, and each secret header's name, scheme and value. A start with any of them changed ends them before anything is served ([below](#when-the-tool-server-or-its-credential-changes)); a new key for the same account does too, so settle what is waiting first. The path of a credential file, the CA file and `idleTimeoutMs` end nothing. With a journal, every such change also needs a higher `deployment.generation`. To change a credential: write the new file, raise `deployment.generation`, update `config.manifest.hash`, restart. If the service accepts two credentials at once no call fails; if the old one is revoked first, running copies get HTTP 401. A gate without a journal or keys has none of these checks: two such copies can run with different credentials, and nothing notices.
+Waiting approvals and open plans are bound to the `id`, the URL, the plain headers, and each secret header's name, scheme and value. A start with any of them changed ends them before anything is served ([below](#when-the-tool-server-or-its-credential-changes)); a new key for the same account does too, so settle what is waiting first. The path of a credential file, the CA file and `idleTimeoutMs` end nothing. With a journal, every such change also needs a higher `deployment.generation`. To change a credential: write the new file, raise `deployment.generation`, update `config.manifest.hash`, restart. If the service accepts two credentials at once no call fails; if the old one is revoked first, running copies get HTTP 401. A gate without a journal or keys has none of these checks: two such copies can run with different credentials, and nothing notices.
 
 ### Sessions
 

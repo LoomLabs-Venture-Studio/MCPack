@@ -31,7 +31,7 @@ More than one rule can hold one call (the rulebook's thresholds and conditions, 
 
 ## When the tool server changes
 
-An approval is for one tool server and one account. In proxy mode, when MCPack starts with another command, argument, variable or secret for its upstream, every hold still waiting and every open plan ends before anything is served ([what counts, and what MCPack can't see](proxy.md#when-the-tool-server-or-its-credential-changes)):
+An approval is for one tool server and one account. In proxy mode, when MCPack starts with another `id`, command, argument, variable or secret for its upstream, every hold still waiting and every open plan ends before anything is served ([what counts, and what MCPack can't see](proxy.md#when-the-tool-server-or-its-credential-changes)):
 
 - **The approver** sees the hold leave the waiting ones with a `hold.expired` event. Its view has the status `expired` and `refusal: 'upstream_changed'`, and a late decision is answered `already_decided`.
 - **The agent** gets, at its check-back: `This call did not run. The tool server it was held for, or MCPack's access to it, has changed. Call the tool again to ask for a new approval.` A plan that ended is refused as one that isn't valid, and the agent declares again.

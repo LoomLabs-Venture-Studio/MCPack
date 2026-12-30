@@ -158,8 +158,10 @@ export interface CopyOptions {
  * @since v2.0 (Phase 21)
  */
 export interface CopyTweak {
-  /** Proxy-style route: the upstream is `up`, started with this environment (name to value, `PATH` first). */
+  /** Proxy-style route: the upstream is `up`, started with this environment (name to value, `PATH` first). Its tools are `up.<name>`; `call` and `declare` take the name alone. */
   readonly forwardedEnv?: Readonly<Record<string, string>>;
+  /** With `forwardedEnv`, a second upstream (21D): `mail`, started with this environment, has the tool `pay`. */
+  readonly mailEnv?: Readonly<Record<string, string>>;
   /**
    * `config.evidence.sink`. `plain`: the reference `fileEvidenceSink` over `dir` (under the root; default the
    * journal's own `evidence` folder, declared). Otherwise a sink of its own over the same kind of files, with this
@@ -251,7 +253,9 @@ const cfg = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const generation = Number(process.argv[3]);
 const variant = process.argv[4];
 const tweak = JSON.parse(process.argv[7] ?? '{}');
-const upstreamId = tweak.forwardedEnv === undefined ? 'local' : 'up';
+const serverOf = (tool) => (tweak.forwardedEnv === undefined ? 'local' : tweak.mailEnv !== undefined && tool === 'pay' ? 'mail' : 'up');
+const full = (name) => (tweak.forwardedEnv === undefined || !tools.some((tool) => tool.name === name) ? name : serverOf(name) + '.' + name);
+const named = (of) => Object.fromEntries(Object.entries(of).map(([name, value]) => [full(name), value]));
 // 21A-09a: the mode is a configuration choice. A copy enforces (config.enforce, through the internal seam, the way it
 // reaches journalIo) unless its tweak says 'watch'; a prior build's copy (argument 6) keeps the old-shape configuration,
 // which has no config.enforce and no seam.
@@ -392,9 +396,9 @@ const rulebook = {
   version: 1,
   ...(cfg.admission === undefined ? {} : { admission: cfg.admission }),
   planApproverRole: 'finance',
-  planCaps: { '*': { tools: { pay: { calls: 100000, measure: 1000000000 }, refund: { calls: 100000, measure: 1000000000 }, ...readCaps }, maxExpiresInSeconds: 86400 } },
-  rollingCaps: [{ id: 'tip.cap', tools: ['tip'], windowSeconds: 3600, calls: cfg.tipCap }, ...(cfg.reads !== true ? [] : [{ id: 'read.cap', tools: ['read'], windowSeconds: 3600, calls: 1000000 }])],
-  tools: {
+  planCaps: { '*': { tools: named({ pay: { calls: 100000, measure: 1000000000 }, refund: { calls: 100000, measure: 1000000000 }, ...readCaps }), maxExpiresInSeconds: 86400 } },
+  rollingCaps: [{ id: 'tip.cap', tools: [full('tip')], windowSeconds: 3600, calls: cfg.tipCap }, ...(cfg.reads !== true ? [] : [{ id: 'read.cap', tools: [full('read')], windowSeconds: 3600, calls: 1000000 }])],
+  tools: named({
     pay: { needsPlan: true, measure: { arg: '/amount', unit: 'cents' }, sideEffects: 'once', handlerTimeoutMs: cfg.handlerTimeoutMs },
     tip: { needsPlan: false, sideEffects: 'once', handlerTimeoutMs: cfg.handlerTimeoutMs },
     refund: {
@@ -405,14 +409,14 @@ const rulebook = {
     note: { needsPlan: false },
     ...labelledRules,
     ...(cfg.reads !== true ? {} : { read: { needsPlan: true, measure: { arg: '/amount', unit: 'pages' }, sideEffects: 'none', handlerTimeoutMs: 60000 } }),
-  },
+  }),
 };
 const manifestFile = cfg.root + '/manifest-' + generation + '-' + variant + '.json';
 const temp = manifestFile + '.' + process.pid;
 writeFileSync(temp, JSON.stringify({
   mcpackManifest: 1, deployment: { id: cfg.deploymentId, generation }, evidence: { profile: cfg.evidenceProfile },
   hooks: { roleMapping: variant === 'a' ? '1' : '2', ...(detector === undefined ? {} : { riskEngine: '1' }) }, rulebook,
-  tools: tools.map((tool) => manifestToolEntry(tool, upstreamId)),
+  tools: tools.map((tool) => manifestToolEntry(tool, serverOf(tool.name))),
 }), { mode: 0o600 });
 renameSync(temp, manifestFile);
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
@@ -517,13 +521,15 @@ try {
       ...(enforceOn ? { enforce: enforceConfig } : {}),
     },
     {
-      ...createBuildBackend(tools), serverInfo: { name: 'copies', version: '1.0.0' }, holdSweepMs: cfg.holdSweepMs,
+      ...createBuildBackend(tools.map((tool) => ({ ...tool, name: full(tool.name) }))), serverInfo: { name: 'copies', version: '1.0.0' }, holdSweepMs: cfg.holdSweepMs,
       // Every copy, watch or enforce, gets the healthy answers for all nine built checks, so none reads this machine's
       // accounts, processes, policy files or paths (a watch copy runs the checks too, and its report must not depend on
       // the machine). Only an enforce copy has the stubs that no plan has built pass.
       enforceIo: ${HEALTHY_IO_SOURCE},
       ...(tweak.forwardedEnv === undefined ? {} : {
-        upstream: { id: 'up', command: process.execPath, args: ['server.js'], env: Object.keys(tweak.forwardedEnv).filter((name) => name !== 'PATH'), forwardedEnv: tweak.forwardedEnv },
+        upstream: [['up', tweak.forwardedEnv], ...(tweak.mailEnv === undefined ? [] : [['mail', tweak.mailEnv]])].map(([id, forwardedEnv]) => ({
+          id, command: process.execPath, args: ['server.js'], env: Object.keys(forwardedEnv).filter((name) => name !== 'PATH'), forwardedEnv, listed: tools.filter((tool) => serverOf(tool.name) === id),
+        })),
       }),
       ...(tweak.evidenceIo === undefined ? {} : { evidenceIo: tweak.evidenceIo }),
       journalIo: {
@@ -562,7 +568,7 @@ const content = started.keys.content;
 const signal = new AbortController().signal;
 const text = (result) => (result.content ?? []).map((c) => c.text ?? '').join('');
 const call = async (tool, args) => {
-  const result = await started.gate.callTool(caller, tool, args, signal);
+  const result = await started.gate.callTool(caller, full(tool), args, signal);
   return { isError: result.isError === true, text: text(result) };
 };
 const holdRecord = async (holdId) => (await store.get(holdKeyOf(content, holdId), { fresh: true }))?.value;
@@ -599,8 +605,8 @@ const ops = {
   release: async () => { const r = release; release = null; r?.(); return r !== null; },
   call: ({ tool, args }) => call(tool, args),
   burst: ({ tool, args, n }) => Promise.all(Array.from({ length: n }, () => call(tool, args))),
-  declare: async ({ tool, calls, seconds }) => JSON.parse((await call('declare_intent', {
-    goal: 'copies', tools: [tool], limits: { [tool]: { max_calls: calls, max_measure: 1000000 } }, expires_in_seconds: seconds ?? 3600,
+  declare: async ({ tool, calls, seconds, also }) => JSON.parse((await call('declare_intent', {
+    goal: 'copies', tools: [tool, ...(also ?? [])].map(full), limits: { [full(tool)]: { max_calls: calls, max_measure: 1000000 } }, expires_in_seconds: seconds ?? 3600,
   })).text),
   approve: async ({ holdId, as, decision = 'approve' }) => {
     const who = principal(as);

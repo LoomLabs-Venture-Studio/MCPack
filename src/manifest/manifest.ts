@@ -769,10 +769,16 @@ function shownName(name: string): string {
   return q(name).split('\\').map(escapeForDisplay).join('\\');
 }
 
+/** What one source serves, under the names it gave its tools. */
+export interface PinnedTools {
+  readonly upstream: string;
+  readonly tools: readonly ToolDefinition[];
+}
+
 /**
  * Compare the manifest's `tools` with the tools actually served (§5.4 step
  * 4): `config.tools` in build mode (upstream `'local'`), the wrapped server's
- * startup list in wrap mode (`'wrap'`), the upstream's in proxy mode (its
+ * startup list in wrap mode (`'wrap'`), each upstream's in proxy mode (its
  * ID), each with the name its server gave it, as a pin has it; the words name
  * a tool as the rulebook does. A served tool missing from the manifest, a pinned tool not served, and
  * a changed input schema or description each refuse startup; the message
@@ -782,11 +788,11 @@ function shownName(name: string): string {
  *
  * @since v2.0 (Phase 19)
  */
-export function checkToolSurface(manifest: Manifest, tools: readonly ToolDefinition[], upstream: string): void {
+export function checkToolSurface(manifest: Manifest, sources: readonly PinnedTools[]): void {
   const pins = new Map(manifest.tools.map((pin) => [`${pin.upstream}\u0000${pin.name}`, pin]));
   const served = new Set<string>();
   const drift: string[] = [];
-  for (const tool of tools) {
+  for (const { upstream, tool } of sources.flatMap(({ upstream, tools }) => tools.map((tool) => ({ upstream, tool })))) {
     const entry = manifestToolEntry(tool, upstream);
     const id = `${upstream}\u0000${tool.name}`;
     served.add(id);

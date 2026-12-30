@@ -17,7 +17,7 @@ import { configKeyProvider } from '../src/keys/config-provider.js';
 import { keyCheckValue, loadDeploymentKeys } from '../src/keys/provider.js';
 import type { DeploymentKeys, DeploymentKeysConfig, KeyPurpose, LoadedKeyRing } from '../src/keys/provider.js';
 import { FINGERPRINT_KEY_PURPOSES, SECRET_FILE_LABEL, configFingerprint, fingerprintInput } from '../src/manifest/fingerprint.js';
-import type { EvidenceFingerprint, FingerprintSource, SecretFileInput } from '../src/manifest/fingerprint.js';
+import type { EvidenceFingerprint, FingerprintOptions, FingerprintSource, SecretFileInput, ServerValues } from '../src/manifest/fingerprint.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, startAssembled } from '../src/serve.js';
@@ -289,7 +289,7 @@ describe('configuration fingerprint (FP-1)', () => {
     const base = await started(BASE);
     const plain = configFingerprint(base, base.keys);
     expect(configFingerprint(base, base.keys, { hashAlg: 'sha512' })).not.toBe(plain);
-    expect(configFingerprint(base, base.keys, { evidence: null, hashAlg: 'sha384', secretFiles: [] })).toBe(plain);
+    expect(configFingerprint(base, base.keys, { evidence: null, hashAlg: 'sha384', servers: new Map() })).toBe(plain);
   });
 
   it('order that decides nothing changes nothing: issuers, claims and retired keys', async () => {
@@ -581,19 +581,21 @@ describe('fingerprint: 2 (21A-03)', () => {
     }
   });
 
+  const of = (values: ServerValues): FingerprintOptions => ({ servers: new Map([[route.id, values]]) });
+
   it('the forwarded environment\'s values are in the route, keyed: another value, another fingerprint; no value in the input', async () => {
     const env = (value: string) => ({ PATH: '/usr/bin', PAYMENTS_TOKEN: value });
     const a = await started({ ...BASE, manifest: pinned() }, { upstream: route });
     const first = credential('first');
     const second = credential('second');
-    const withFirst = configFingerprint(a, a.keys, { forwardedEnv: env(first) });
-    expect(configFingerprint(a, a.keys, { forwardedEnv: env(first) })).toBe(withFirst);
-    expect(configFingerprint(a, a.keys, { forwardedEnv: env(second) })).not.toBe(withFirst);
+    const withFirst = configFingerprint(a, a.keys, of({ forwardedEnv: env(first) }));
+    expect(configFingerprint(a, a.keys, of({ forwardedEnv: env(first) }))).toBe(withFirst);
+    expect(configFingerprint(a, a.keys, of({ forwardedEnv: env(second) }))).not.toBe(withFirst);
     // The same name with no value forwarded (the variable unset) is another environment too.
-    expect(configFingerprint(a, a.keys, { forwardedEnv: { PATH: '/usr/bin' } })).not.toBe(withFirst);
-    expect(configFingerprint(a, a.keys, { forwardedEnv: { PATH: '/usr/local/bin', PAYMENTS_TOKEN: first } })).not.toBe(withFirst);
+    expect(configFingerprint(a, a.keys, of({ forwardedEnv: { PATH: '/usr/bin' } }))).not.toBe(withFirst);
+    expect(configFingerprint(a, a.keys, of({ forwardedEnv: { PATH: '/usr/local/bin', PAYMENTS_TOKEN: first } }))).not.toBe(withFirst);
 
-    const input = fingerprintInput(a, a.keys, { forwardedEnv: env(first) });
+    const input = fingerprintInput(a, a.keys, of({ forwardedEnv: env(first) }));
     const text = canonicalise(input);
     expect(input.routes).toBe(
       keyedDigest(
@@ -618,17 +620,17 @@ describe('fingerprint: 2 (21A-03)', () => {
       { name: 'token', path: '/run/secrets/token', bytes: bytesOf('one'), ...over },
       { name: 'cert', path: '/run/secrets/cert', bytes: bytesOf('two') },
     ];
-    const plain = configFingerprint(a, a.keys, { secretFiles: files() });
-    expect(configFingerprint(a, a.keys, { secretFiles: [...files()].reverse() })).toBe(plain);
-    expect(configFingerprint(a, a.keys, { secretFiles: files({ name: 'token2' }) })).not.toBe(plain);
-    expect(configFingerprint(a, a.keys, { secretFiles: files({ path: '/run/secrets/other' }) })).not.toBe(plain);
-    expect(configFingerprint(a, a.keys, { secretFiles: files({ bytes: bytesOf('rotated') }) })).not.toBe(plain);
-    expect(configFingerprint(a, a.keys, { secretFiles: [] })).not.toBe(plain);
+    const plain = configFingerprint(a, a.keys, of({ secretFiles: files() }));
+    expect(configFingerprint(a, a.keys, of({ secretFiles: [...files()].reverse() }))).toBe(plain);
+    expect(configFingerprint(a, a.keys, of({ secretFiles: files({ name: 'token2' }) }))).not.toBe(plain);
+    expect(configFingerprint(a, a.keys, of({ secretFiles: files({ path: '/run/secrets/other' }) }))).not.toBe(plain);
+    expect(configFingerprint(a, a.keys, of({ secretFiles: files({ bytes: bytesOf('rotated') }) }))).not.toBe(plain);
+    expect(configFingerprint(a, a.keys, of({ secretFiles: [] }))).not.toBe(plain);
 
     const digest = keyedDigest(a.keys!.content, SECRET_FILE_LABEL, bytesOf('one'));
     expect(digest).toMatch(/^hmac-sha384:content-1:[0-9a-f]{96}$/);
     expect(SECRET_FILE_LABEL).toBe('mcpack-secret-file-v1');
-    const text = canonicalise(fingerprintInput(a, a.keys, { secretFiles: files() }));
+    const text = canonicalise(fingerprintInput(a, a.keys, of({ secretFiles: files() })));
     for (const label of ['one', 'two']) {
       expect(text).not.toContain(credential(label));
       expect(text).not.toContain(sha384Hex(credential(label)));
@@ -636,6 +638,6 @@ describe('fingerprint: 2 (21A-03)', () => {
     }
     // Without a route (build or wrap mode) there is nothing to give files to: the options change nothing.
     const built = await started(BASE);
-    expect(configFingerprint(built, built.keys, { secretFiles: files(), forwardedEnv: { PATH: '/bin' } })).toBe(configFingerprint(built, built.keys));
+    expect(configFingerprint(built, built.keys, of({ secretFiles: files(), forwardedEnv: { PATH: '/bin' } }))).toBe(configFingerprint(built, built.keys));
   });
 });

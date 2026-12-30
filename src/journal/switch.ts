@@ -62,11 +62,12 @@ import {
 } from '../holds/hold-store.js';
 import type { CallHoldRecord, HoldStore } from '../holds/hold-store.js';
 import { endReason, itemEnd, kindOf, limitParts, NONE_ENDED } from '../holds/legacy.js';
-import type { EndedCounts, ItemEnd, LimitReturn, StoredItem } from '../holds/legacy.js';
+import type { EndedCounts, ItemEnd, LimitReturn, PlansById, StoredItem } from '../holds/legacy.js';
 import { retiredRing } from '../keys/provider.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import type { UpstreamBinding } from '../manifest/fingerprint.js';
 import { principalDigest } from '../plans/plan-store.js';
+import type { PlanRecord } from '../plans/plan-store.js';
 import { withRecords } from '../state/records.js';
 import type { HashSetting, StateStore, Versioned } from '../state/store.js';
 import { CARRIED_KEY, evidenceTagMismatch, sameSetting } from './chain.js';
@@ -195,7 +196,7 @@ export interface StartupSwitchOptions {
   readonly records?: StateStore;
   /** A tool's dead-letter retention in ms (the rulebook's, `deadLetterRetentionMs`); default 7 days. */
   readonly deadLetterMs?: (tool: string) => number;
-  /** This copy's upstream (21B draft §5.5); default none: only a `v: 1` item ends with a record. */
+  /** This copy's upstreams (21B draft §5.5); default none: only a `v: 1` item ends with a record. */
   readonly binding?: UpstreamBinding | undefined;
 }
 
@@ -349,7 +350,7 @@ interface ItemCloser {
  *   that key nothing says whether the server changed, so the item closes as before. One whose record can't be made ends as in
  *   the pass; any other failure refuses the start.
  */
-function itemCloser(from: HashSetting, now: number, store: StateStore, options: StartupSwitchOptions): ItemCloser {
+function itemCloser(from: HashSetting, now: number, store: StateStore, options: StartupSwitchOptions, plans: PlansById): ItemCloser {
   const old = oldHolds(from, now, store, options);
   let legacyUnrecorded = 0;
   let changed = NONE_ENDED;
@@ -373,7 +374,7 @@ function itemCloser(from: HashSetting, now: number, store: StateStore, options: 
   return {
     async close(key, version, value) {
       const record = value as unknown as StoredItem;
-      const reason = endReason(record, now, options.binding);
+      const reason = endReason(record, now, options.binding, plans);
       if (reason === undefined || (reason === 'upstream_changed' && old === undefined)) return undefined;
       const build = (): Promise<ItemEnd> => itemEnd({ store, holds: old?.holds, principalKeyId: from.principalKeyId }, key, version, record, reason, now);
       if (reason === 'legacy') {
@@ -487,7 +488,8 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
     const bytes = store.switchBytes(willCarry);
     if (bytes > MAX_PAYLOAD_BYTES) throw new Error(carriedTooLargeMessage(Object.keys(willCarry).length, bytes));
     const closeRun = runCloser(from, now, commitTo, options);
-    const closer = itemCloser(from, now, commitTo, options);
+    const planEntries = await scan('plan/');
+    const closer = itemCloser(from, now, commitTo, options, new Map(planEntries.flatMap(([, { value }]) => (isObject(value) ? [[(value as unknown as PlanRecord).id, value as unknown as PlanRecord]] : []))));
     const closings: ClosingChange[] = [];
     for (const [key, entry] of holdEntries) {
       const hold = entry.value;
@@ -513,7 +515,7 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
         }
       }
     }
-    for (const [key, entry] of await scan('plan/')) {
+    for (const [key, entry] of planEntries) {
       const plan = entry.value;
       if (!isObject(plan) || plan['status'] === 'closed') continue;
       closings.push((await closer.close(key, entry.version, plan)) ?? closingChange(key, entry.version, { [key]: { ...plan, status: 'closed' } }));

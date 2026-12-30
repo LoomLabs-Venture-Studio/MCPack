@@ -22,6 +22,15 @@ export function fullToolName(upstream: string, name: string): string {
 }
 
 /**
+ * The ID of the tool server that the full name `name` belongs to, or undefined for the operator's own tool, whose name has
+ * no dot. For proxy mode only: a tool's name in build or wrap mode may have dots.
+ */
+export function serverIdOf(name: string): string | undefined {
+  const dot = name.indexOf('.');
+  return dot === -1 ? undefined : name.slice(0, dot);
+}
+
+/**
  * Why no tool of `upstream` may be called `name`, or undefined. For a tool server this is the one check that startup
  * and `manifestToolPins` share, and what the manifest reader holds each pin to. Fixed words, but for the ID: never the
  * name, which is the server's own text. `most` is the longest full name, in bytes.

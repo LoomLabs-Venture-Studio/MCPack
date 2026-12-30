@@ -561,9 +561,9 @@ function drifts(entries: ReturnType<typeof pins>, upstream: string) {
 describe('manifest: the drift refusal shows a tool name with its invisible characters escaped', () => {
   const hostile = 'pay\u202Eyap\u0007\u200B"\n\u{E0041}x';
   const raw = /[\u0000-\u0009\u000B-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u{E0000}-\u{E007F}]/u;
-  const refusal = (manifest: Manifest, tools: Parameters<typeof checkToolSurface>[1]): string => {
+  const refusal = (manifest: Manifest, tools: readonly ToolDefinition[]): string => {
     try {
-      checkToolSurface(manifest, tools, 'remote');
+      checkToolSurface(manifest, [{ upstream: 'remote', tools }]);
     } catch (error: unknown) {
       return (error as Error).message;
     }
@@ -573,7 +573,7 @@ describe('manifest: the drift refusal shows a tool name with its invisible chara
   const pinned = manifestToolEntry(tool, 'remote');
   const manifestOf = (tools: unknown[]): Manifest => ({ tools }) as unknown as Manifest;
 
-  it.each<[string, Manifest, Parameters<typeof checkToolSurface>[1]]>([
+  it.each<[string, Manifest, readonly ToolDefinition[]]>([
     ['a tool the manifest lacks', manifestOf([]), [tool]],
     ['a changed tool', manifestOf([{ ...pinned, description: sha384('older') }]), [tool]],
     ['a pin nothing serves', manifestOf([pinned]), []],
@@ -696,7 +696,7 @@ describe('manifest: the tool surface (SL-3)', () => {
     const [first, second] = pins('local') as [ReturnType<typeof pins>[number], ReturnType<typeof pins>[number]];
     const old = sha384('old');
     const manifest = loadManifest(write(doc({ tools: [{ ...first, inputSchema: old, description: old }] }))).manifest;
-    const message = refusal(() => checkToolSurface(manifest, TOOLS, 'local'));
+    const message = refusal(() => checkToolSurface(manifest, [{ upstream: 'local', tools: TOOLS }]));
     expect(message).toBe(
       'MCPack: tool surface drift in 2 entries:\n' +
         `  tool "list_invoices" from upstream "local" has an input schema digest ${first.inputSchema} but the manifest pins ${old}, ` +
@@ -708,7 +708,7 @@ describe('manifest: the tool surface (SL-3)', () => {
   it('SL-3: a tool pinned under another upstream is both missing and extra', () => {
     const [first, second] = pins('local') as [ReturnType<typeof pins>[number], ReturnType<typeof pins>[number]];
     const manifest = loadManifest(write(doc({ tools: [first, { ...second, upstream: 'wrap' }] }))).manifest;
-    const message = refusal(() => checkToolSurface(manifest, TOOLS, 'local'));
+    const message = refusal(() => checkToolSurface(manifest, [{ upstream: 'local', tools: TOOLS }]));
     expect(message).toContain('tool surface drift in 2 entries');
     expect(message).toContain(`add this manifest entry: ${JSON.stringify(second)}`);
     expect(message).toContain(`remove this manifest entry: ${JSON.stringify({ ...second, upstream: 'wrap' })}`);
@@ -730,7 +730,7 @@ describe('manifest: the tool surface (SL-3)', () => {
     const searched = await assembled.engine.searchTools({ tools: ['refund_payment'] }, { role: 'agent', owner: 'o' });
     expect(JSON.stringify(searched)).toContain('plan_handle');
     expect(assembled.manifest!.manifest.tools[1]!.inputSchema).toBe(sha384(canonicalise(TOOLS[1]!.inputSchema)));
-    expect(assembled.toolSource).toEqual({ upstream: 'local' });
+    expect(assembled.toolSources).toEqual([{ upstream: 'local' }]);
   });
 
   // Wrap mode: a low-level SDK server listing the same tools as build mode.
@@ -1075,7 +1075,7 @@ describe('manifest: what the assembly exposes', () => {
     cleanups.push(() => assembled.handle.destroy());
     expect(assembled.manifest?.file).toBe(manifest.file);
     expect(Object.keys(assembled.roles!)).toEqual(['agent', 'finance-lead']);
-    expect(assembled.toolSource).toEqual({ upstream: 'local' });
+    expect(assembled.toolSources).toEqual([{ upstream: 'local' }]);
     // Without keys, startup loads nothing and hands back the same assembly.
     expect(await startAssembled(assembled)).toBe(assembled);
   });
@@ -1092,16 +1092,16 @@ describe('manifest: what the assembly exposes', () => {
       },
     );
     cleanups.push(() => assembled.handle.destroy());
-    expect(assembled.toolSource).toEqual({
+    expect(assembled.toolSources).toEqual([{
       upstream: 'payments',
       route: { command: '/usr/bin/node', args: ['server.js'], env: ['TOKEN'], cwd: '/srv' },
-    });
+    }]);
     const bare = assembleEnforcing(
       { allowAll: true },
       { backend, toolDefinitions: UPSTREAM_TOOLS_FOR_SOURCE, serverInfo: { name: 'up', version: '1' }, upstream: { id: 'payments', command: 'node' } },
     );
     cleanups.push(() => bare.handle.destroy());
-    expect(bare.toolSource).toEqual({ upstream: 'payments', route: { command: 'node', args: [], env: [] } });
+    expect(bare.toolSources).toEqual([{ upstream: 'payments', route: { command: 'node', args: [], env: [] } }]);
   });
 });
 

@@ -54,8 +54,8 @@ export interface RulebookContext {
    * rulebook is `manifest.rulebook` (19-06).
    */
   readonly path?: string;
-  /** Proxy mode: the ID of the server the tools come from, for a refusal that says which name to write. */
-  readonly upstream?: string | undefined;
+  /** Proxy mode: the IDs of the servers the tools come from, for a refusal that says which name to write. */
+  readonly upstreams?: readonly string[];
   /** Whether the risk engine has `evaluateResponse`; without it an `unscreened` condition draws a warning. */
   readonly responseHook?: boolean;
 }
@@ -923,7 +923,7 @@ export function normaliseRulebook(raw: unknown, context: RulebookContext): Norma
     warn: context.warn ?? ((message) => console.warn(message)),
     path,
     responseHook: context.responseHook === true,
-    nameHint: (name) => (context.upstream === undefined ? '' : fullNameHint(name, [context.upstream], defs)),
+    nameHint: (name) => fullNameHint(name, context.upstreams ?? [], defs),
   };
   const top = readObject(raw, path, ['version', 'tools', 'planCaps', 'planApproverRole', 'rollingCaps', 'admission']);
   // Canonical JSON refuses a lone surrogate, so the policy hash would: name the field, never the string (D-20-16).
