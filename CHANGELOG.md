@@ -9,12 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is calling, maps that caller to a role, and checks every call against the role; with a rulebook it also decides each call against the plan the agent declared, and holds the calls a person must approve. Discovery through `search_tools` stays the way in. This entry records the breaking changes and known limits of the first three 2.0 phases: the SDK 2.x port and identity foundation (Phase 17), the gate pipeline with declared plans, holds and approvals (Phase 18), and the sealed rulebook, the durable journal shared by every copy of a deployment, and evidence (Phase 19). Nothing here is published yet: `@llvs/mcpack` on npm is still 1.1.x. Coming from 1.1, start with the [migration guide](./docs/migration-v2.md). Upgrading is not a drop-in change: 2.0 needs Node.js 22.13 and the SDK 2.x packages, serves through new functions, and denies by default.
 
-### Several tool servers (Phase 21D, in progress)
-
-- **Server IDs MCPack keeps.** `local`, `wrap`, `prototype`, `constructor` and every ID that starts with `mcpack` are refused: in the configuration, by `manifestToolPins` and by `mcpack manifest pins`. `local` and `wrap` still name MCPack's own pin sources (`--tools … --upstream local`, build and wrap mode).
-- **No `*` in names.** A role name, tool name or role entry with a `*` refuses the start, in every mode and in `manifestToolPins`. Only the value `'*'` stays: all tools.
-- **A stdio server's tool list is read as strictly as an HTTP server's.** A repeated page cursor, one name listed twice (also on a later page), or more than 1,000 pages now refuses the start and `mcpack manifest pins`, instead of dropping the rest without a word.
-
 ### Response hook and sessions (Phase 21C, in progress)
 
 - **A page for operators,** [sessions across a person's agents](./docs/sessions.md): a rulebook to start from, how to group agents, what a detector costs and the limits. An operator's run again that a session rule refuses is now described as it behaves (with the rule in `denyIf`, the agent's next call is refused too).
@@ -34,6 +28,12 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 - **The rule-ID prefix `session` is reserved (breaking).** A rulebook rule ID under `session` (or `session` itself) is now a startup error, and an engine that fires one is malformed (`engine.error`). `RESERVED_RULE_PREFIXES` holds it.
 - **Types for the response hook and sessions.** New exports: `ProjectedPart`, `ResultProjection`, `ResponseContext`, `ResponseOutput`, `UnscreenedReason`, `UnscreenedMark`, `SessionView`, `RESPONSE_TIMEOUT_MS` and `SESSION_IDLE_MS`; `CallContext` gains an optional `session`, set when sessions are in use. MCPack reads each member of `config.riskEngine` once at startup (one that throws when read stops startup with `MCPack: config.riskEngine.<member> could not be read.`) ([contracts §3.5 and §3.6](./docs/contracts.md#35-the-response-hook-public-stable)).
 - **`RiskEngine.evaluateResponse` has a new signature (breaking for types).** It takes a `ResponseContext` (`response`, a bounded copy) in place of a raw `result`, and returns a `ResponseOutput`. Code whose context type names `result` no longer type-checks. It was marked provisional, and MCPack didn't call it before. An `evaluateResponse` that isn't a function is now refused at startup; it used to be ignored.
+
+### Several tool servers (Phase 21D, in progress)
+
+- **Server IDs MCPack keeps.** `local`, `wrap`, `prototype`, `constructor` and every ID that starts with `mcpack` are refused: in the configuration, by `manifestToolPins` and by `mcpack manifest pins`. `local` and `wrap` still name MCPack's own pin sources (`--tools … --upstream local`, build and wrap mode).
+- **No `*` in names.** A role name, tool name or role entry with a `*` refuses the start, in every mode and in `manifestToolPins`. Only the value `'*'` stays: all tools.
+- **A stdio server's tool list is read as strictly as an HTTP server's.** A repeated page cursor, one name listed twice (also on a later page), or more than 1,000 pages now refuses the start and `mcpack manifest pins`, instead of dropping the rest without a word.
 
 ### Security policy and package details (Phase 22)
 
