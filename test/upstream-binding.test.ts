@@ -463,9 +463,9 @@ describe('the binding itself', () => {
     expect([none.of(['up.wire']), ...[null, undefined, made].map((stored) => none.compare(item(stored)))]).toEqual([null, 'same', 'same', 'changed']);
   });
 
-  it('AC7: the stdio fingerprint has a pinned value (the one from main at b50028e, less identity.allowStaticOverHttp)', () => {
+  it('AC7: the stdio fingerprint has a pinned value (the one from main at b50028e, less identity.allowStaticOverHttp, the route in a list)', () => {
     const from = { config: {}, roles: undefined, identity: { issuers: new Map(), resources: {}, authorizationServers: [] }, toolSources: [{ upstream: 'up', route }] } as unknown as FingerprintSource;
-    expect(configFingerprint(from, rings(C1), options())).toBe('sha384:591c48d24dd9ab4db48df158ddd3a616839c1e5f53ec130341225911f50dc61e05a33afa913f3121e84e0ad178910b82');
+    expect(configFingerprint(from, rings(C1), options())).toBe('sha384:398efa54bb30f6287a041182e7e107fc5aaddf592ec2f47a80e03ac2407a9c8cc2e7a79f69f30151abb0a3458104d499');
   });
 });
 

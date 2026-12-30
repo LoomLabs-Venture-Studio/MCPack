@@ -22,7 +22,8 @@
  * - closes by ending the child's stdin, then `SIGTERM` after
  *   {@link UPSTREAM_CLOSE_GRACE_MS}, then `SIGKILL` after
  *   {@link UPSTREAM_TERM_GRACE_MS}, and resolves only once the child has
- *   exited, so its PID is gone when `close()` resolves;
+ *   exited, so its PID is gone when `close()` resolves, also when it is
+ *   called while the child starts;
  * - reports the child's own exit through `onclose`, once, after the rest of
  *   its output has been read (bounded by the close grace, in case another
  *   process still holds its stdout);
@@ -153,7 +154,7 @@ export class UpstreamStdioTransport implements Transport {
   private readonly termGraceMs: number;
   private child: ChildProcess | undefined;
   private started = false;
-  /** The child is running: spawned and not yet exited. */
+  /** The child is running: its process exists and hasn't exited. */
   private running = false;
   private exited: Promise<void> = Promise.resolve();
   private closing: Promise<void> | undefined;
@@ -214,35 +215,36 @@ export class UpstreamStdioTransport implements Transport {
       throw new UpstreamStartError(errorCode(error));
     }
     this.child = child;
+    // Node has the process ID as soon as the process exists, and says `spawn` a turn later. The child is owned from here
+    // on: a `close()` that comes before `spawn` stops it like any other.
+    const spawned = child.pid !== undefined;
+    if (spawned) {
+      this.running = true;
+      this.exited = new Promise<void>((done) => {
+        child.once('exit', () => {
+          this.running = false;
+          this.tellGone(true);
+          done();
+        });
+      });
+      void this.exited.then(() => this.afterExit());
+      // An error of a child that runs (a failed kill) is reported, never thrown.
+      child.on('error', this.onChildError);
+    }
+    // Writing to a child that has gone is an EPIPE here: reported, never an uncaught error.
+    child.stdin?.on('error', (error: Error) => {
+      this.tellGone(false);
+      this.onChildError(error);
+    });
+    child.stdout?.on('data', this.onData);
+    child.stdout?.on('error', this.onChildError);
+    child.once('close', () => this.finish());
     await new Promise<void>((resolve, reject) => {
-      const onSpawnError = (error: Error): void => {
+      if (spawned) return void child.once('spawn', () => resolve());
+      child.once('error', (error: Error) => {
         this.finish();
         reject(new UpstreamStartError(errorCode(error)));
-      };
-      child.once('error', onSpawnError);
-      child.once('spawn', () => {
-        child.off('error', onSpawnError);
-        // From now on an error (a failed kill) is reported, never thrown.
-        child.on('error', this.onChildError);
-        this.running = true;
-        this.exited = new Promise<void>((done) => {
-          child.once('exit', () => {
-            this.running = false;
-            this.tellGone(true);
-            done();
-          });
-        });
-        void this.exited.then(() => this.afterExit());
-        resolve();
       });
-      // Writing to a child that has gone is an EPIPE here: reported, never an uncaught error.
-      child.stdin?.on('error', (error: Error) => {
-        this.tellGone(false);
-        this.onChildError(error);
-      });
-      child.stdout?.on('data', this.onData);
-      child.stdout?.on('error', this.onChildError);
-      child.once('close', () => this.finish());
     });
   }
 
