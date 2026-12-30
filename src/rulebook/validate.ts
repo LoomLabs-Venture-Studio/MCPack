@@ -997,6 +997,14 @@ export function policyHash(rulebook: NormalisedRulebook | null): Digest {
 }
 
 /**
+ * Whether a hold or plan was made under another rulebook than the one `inForce`. The one comparison: a run on approval and
+ * a plan's use refuse such an item, and a start counts those that wait (`src/holds/legacy.ts`).
+ *
+ * @since v2.0 (Phase 21)
+ */
+export const underAnotherRulebook = (item: { readonly policyHash: Digest }, inForce: Digest): boolean => item.policyHash !== inForce;
+
+/**
  * The plan-cap entry for a tool and role (D-18-33): the role's table if it
  * lists the tool, else `'*'`'s, else undefined (always plan-held).
  *
