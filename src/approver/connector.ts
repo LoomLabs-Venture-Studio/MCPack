@@ -19,9 +19,12 @@
  *   body is capped (default 1 MiB) while it is read;
  * - every accepted delivery is answered 204, duplicates included; a delivery
  *   that fails the check is answered 401 and nothing in it is used;
- * - when processing an accepted delivery fails (the API unreachable, the
- *   connector throwing), its event IDs are deleted from `seen` before the
- *   500 answer, so the sender's retry carries them again.
+ * - every event of a delivery is handled, also after one failed (the API
+ *   unreachable, the connector throwing, a decision to be retried): one hold
+ *   doesn't keep the others waiting;
+ * - if any failed, the IDs of the events that failed (and only those) are
+ *   deleted from `seen` before the 500 answer, so the sender's retry processes
+ *   them again and none of the others.
  *
  * **What is processed.** A `hold.created` event: the view is fetched (a hold
  * that is unknown to this approver, or no longer pending, is skipped) and
@@ -237,28 +240,46 @@ export function runApprovalConnector(options: RunApprovalConnectorOptions): Appr
     }
   };
 
-  /** List every pending hold this approver may decide and present those not yet presented (after `missed`). */
-  const resync = async (): Promise<void> => {
+  /**
+   * List every pending hold this approver may decide and present those not yet presented (after `missed`), except
+   * those that already failed in this delivery. Every listed hold is tried; false when one failed.
+   */
+  const resync = async (failedHolds: ReadonlySet<string>): Promise<boolean> => {
+    let ok = true;
     let cursor: string | undefined;
     do {
       const page = await client.listHolds({ status: 'pending', limit: 100, ...(cursor === undefined ? {} : { cursor }) });
-      for (const view of page.holds) await present(view, undefined);
+      for (const view of page.holds) {
+        if (failedHolds.has(view.holdId)) continue;
+        await present(view, undefined).catch(() => (ok = false));
+      }
       cursor = page.next;
     } while (cursor !== undefined);
+    return ok;
   };
 
-  const process = async (events: readonly HoldEvent[], missed: number): Promise<void> => {
+  /** Handle every event, then resynchronise if `missed`. One failure doesn't stop the rest. */
+  const process = async (events: readonly HoldEvent[], missed: number): Promise<{ ok: boolean; failed: readonly string[] }> => {
+    const failed: string[] = [];
+    const failedHolds = new Set<string>();
     for (const event of events) {
-      if (event.type === 'hold.created') {
-        if (presented.has(event.holdId)) continue;
-        // Fetched with the connector's own token: what it can't see, it can't present (TM-65).
-        const view = await client.getHold(event.holdId);
-        if (view !== undefined) await present(view, event);
-      } else {
-        await connector.onEvent?.(event);
+      try {
+        if (event.type === 'hold.created') {
+          if (presented.has(event.holdId)) continue;
+          // Fetched with the connector's own token: what it can't see, it can't present (TM-65).
+          const view = await client.getHold(event.holdId);
+          if (view !== undefined) await present(view, event);
+        } else {
+          await connector.onEvent?.(event);
+        }
+      } catch {
+        failed.push(event.eventId);
+        if (event.type === 'hold.created') failedHolds.add(event.holdId);
       }
     }
-    if (missed > 0) await resync();
+    // A list that fails leaves ok false: the sender's retry carries `missed` again.
+    const resynced = missed > 0 ? await resync(failedHolds).catch(() => false) : true;
+    return { ok: failed.length === 0 && resynced, failed };
   };
 
   const receive = async (delivery: { readonly headers: HoldWebhookHeaders; readonly body: Uint8Array | string }): Promise<number> => {
@@ -267,12 +288,10 @@ export function runApprovalConnector(options: RunApprovalConnectorOptions): Appr
     const work = process(verdict.events, verdict.missed);
     inFlight.add(work);
     try {
-      await work;
-      return 204;
-    } catch {
-      // Processing failed: the retry must carry these events again (18-14).
-      for (const event of verdict.events) seen.delete(event.eventId);
-      return 500;
+      const { ok, failed } = await work;
+      // The retry must process what failed again (18-14), and nothing else.
+      for (const eventId of failed) seen.delete(eventId);
+      return ok ? 204 : 500;
     } finally {
       inFlight.delete(work);
     }

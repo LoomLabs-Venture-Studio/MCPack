@@ -718,6 +718,86 @@ describe('the connector\'s receiver: one seen map, raw bytes, 2xx for accepted d
     ]);
   });
 
+  it('one hold that fails doesn\'t stop the others, and the retry processes only what failed; a delivery without failures is unchanged', async () => {
+    const ids = ['hold_1', 'hold_2', 'hold_3'];
+    const views = new Map(ids.map((id) => [id, viewOf(id)] as const));
+    const answers: unknown[] = [{ ok: false, reason: 'newer_reason' }, { ok: false, reason: 'engine_unavailable' }];
+    const { client, decided } = fakeClient(views, { decideAnswer: () => answers.shift() ?? { ok: true, status: 'executing' } });
+    const shown: string[] = [];
+    const noted: string[] = [];
+    let screenDown = true;
+    const r = run(
+      {
+        present: async (view) => (shown.push(view.holdId), { decision: 'approve' }),
+        onEvent: (e) => {
+          noted.push(e.eventId);
+          if (e.holdId === 'hold_y' && screenDown) throw new Error('screen down');
+        },
+      },
+      client,
+    );
+    const events = [
+      ...ids.map((id, i) => eventOf(id, i + 1)),
+      eventOf('hold_x', 4, 'hold.decided'),
+      eventOf('hold_y', 5, 'hold.expired'),
+    ];
+    expect(await r.receive(sign(events))).toBe(500);
+    expect(shown).toEqual(ids);
+    expect(noted).toEqual(['evt_hold_x_4', 'evt_hold_y_5']);
+    screenDown = false;
+    clock += 1_000;
+    expect(await r.receive(sign(events))).toBe(204);
+    // Only the two holds that failed (hold_1 and hold_2) and the one event that did are processed again.
+    expect(shown).toEqual([...ids, 'hold_1', 'hold_2']);
+    expect(noted).toEqual(['evt_hold_x_4', 'evt_hold_y_5', 'evt_hold_y_5']);
+    expect(decided.map((d) => d.holdId)).toEqual(['hold_1', 'hold_2', 'hold_3', 'hold_1', 'hold_2']);
+    // No failures: each event once, 204.
+    expect(await r.receive(sign([eventOf('hold_z', 6, 'hold.decided')]))).toBe(204);
+    expect(noted.filter((id) => id === 'evt_hold_z_6')).toHaveLength(1);
+  });
+
+  it('missed still resynchronises when an event failed, one hold that fails there doesn\'t stop the others, and a failed list is retried', async () => {
+    const views = new Map(['hold_1', 'hold_2', 'hold_3', 'hold_4'].map((id) => [id, viewOf(id)] as const));
+    const { client } = fakeClient(views);
+    const list = client.listHolds;
+    let listDown = false;
+    client.listHolds = async (filter) => {
+      if (listDown) throw new Error('unreachable');
+      return list(filter);
+    };
+    const bad = new Set(['hold_1', 'hold_2']);
+    const shown: string[] = [];
+    const r = run(
+      {
+        present: async (view) => {
+          shown.push(view.holdId);
+          if (bad.has(view.holdId)) throw new Error('screen down');
+          return undefined;
+        },
+      },
+      client,
+    );
+    const events = [eventOf('hold_1', 1)];
+    expect(await r.receive(sign(events, 3))).toBe(500);
+    // hold_1 failed as an event and is not tried twice; hold_2 failed in the list, and the rest were still presented.
+    expect(shown).toEqual(['hold_1', 'hold_2', 'hold_3', 'hold_4']);
+    bad.clear();
+    listDown = true;
+    clock += 1_000;
+    expect(await r.receive(sign(events, 3))).toBe(500);
+    expect(shown.slice(4)).toEqual(['hold_1']);
+    listDown = false;
+    clock += 1_000;
+    expect(await r.receive(sign(events, 3))).toBe(204);
+    expect(shown.slice(5)).toEqual(['hold_2']);
+  });
+
+  it('a failure in the list alone answers 500', async () => {
+    const { client } = fakeClient(new Map([['hold_1', viewOf('hold_1')]]));
+    const r = run({ present: async () => Promise.reject(new Error('screen down')) }, client);
+    expect(await r.receive(sign([], 1))).toBe(500);
+  });
+
   it('a retryable refusal (the gate can\'t answer yet) fails the delivery so it is retried; a final refusal does not; a bad decision fails it', async () => {
     const views = new Map([['hold_1', viewOf('hold_1')], ['hold_2', viewOf('hold_2')], ['hold_3', viewOf('hold_3')]]);
     const answers: unknown[] = [{ ok: false, reason: 'caller_check_unavailable' }, { ok: true, status: 'executing' }, { ok: false, reason: 'already_decided' }];
