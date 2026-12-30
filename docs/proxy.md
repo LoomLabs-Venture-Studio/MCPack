@@ -132,7 +132,8 @@ Otherwise, an approval or a plan belongs to the tool servers of the tools it nam
 |---|---|
 | change one server's password, address or command | What names that server ends, at the next start. That includes a plan over several servers, with the calls that wait under it. The rest stays. |
 | add a server, or a tool of your own | Nothing ends, but **with a rulebook nothing that waits can be used while the rulebook is different** (above). |
-| remove or rename a server, or remove a tool of your own | What names it ends. With a rulebook, that has changed too, so the rest can't be used either. |
+| remove or rename a server | What names that server ends. With a rulebook, it has changed too, so the rest can't be used either. |
+| remove a tool of your own | What names that tool ends at the next start. With a rulebook, the rest can't be used while the rulebook is different. |
 | go back to the same rulebook | What still waits can be used again, until it expires. A call that somebody tried to approve in the meantime can't: that approval was refused for good. |
 | change your own code or its account | **Nothing ends:** MCPack can't see which account your code uses. Deny what waits for that tool yourself. |
 
@@ -236,7 +237,7 @@ MCPack: upstream "tracker" exited; its 12 tools are answered as not sent until a
 Waiting approvals and open plans are bound to the upstream they were made for. At the first start with another **`id`, command, argument, `cwd`, listed variable (its name or its value, and `PATH`) or secret value**, MCPack ends them before it serves anything, and says how many:
 
 ```
-MCPack: ended 2 call holds, 1 plan: a tool server's ID, address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.
+MCPack: ended 2 call holds, 1 plan: a tool server's ID, address or credential changed, or a tool of your own is gone (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.
 ```
 
 - **What ends nothing:** an unchanged restart, a secret file at another path with the same content, a trailing line break added to one or removed.

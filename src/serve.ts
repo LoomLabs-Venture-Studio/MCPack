@@ -2370,13 +2370,13 @@ export function legacyPassLine(report: LegacyReport): string {
 }
 
 /**
- * The operator line when a start ended holds or plans made for another tool server or credential (21B draft §5.5, §7.6)
+ * The operator line when a start ended holds or plans made for another tool server or credential, or for an own tool that is gone (21B draft §5.5, §7.6)
  * **[DOCUMENTED]**: counts only, never what changed.
  *
  * @since v2.0 (Phase 21)
  */
 export function upstreamChangedLine(ended: EndedCounts): string {
-  return `MCPack: ended ${endedCounts(ended)}: a tool server's ID, address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.`;
+  return `MCPack: ended ${endedCounts(ended)}: a tool server's ID, address or credential changed, or a tool of your own is gone (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.`;
 }
 
 /**
