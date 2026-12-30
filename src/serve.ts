@@ -53,7 +53,7 @@ import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider, LoadedKeyRing }
 import type { Digest } from './crypto/digest.js';
 import { normaliseRulebook, policyHash, rulebookUsesSessions } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
-import { serverIdOf } from './upstream-names.js';
+import { fullNameHint, serverIdOf } from './upstream-names.js';
 import { configFingerprint, upstreamBinding } from './manifest/fingerprint.js';
 import type { EvidenceFingerprint, FingerprintOptions, SecretFileInput, ServerValues, UpstreamBinding } from './manifest/fingerprint.js';
 import {
@@ -868,7 +868,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   const callerStatus = readCallerStatus(config.callerStatus);
   // §5.4 step 5: every code hook has a version in the manifest.
   if (sealed !== undefined) checkHookVersions(sealed.manifest, codeHooks(config, identity, callerStatus, riskEngine));
-  const proofVerifiers = readProofVerifiers(config.proofVerifiers, names, rulebook);
+  const proofVerifiers = readProofVerifiers(config.proofVerifiers, names, servers.map((server) => server.id), rulebook);
   const developer = readDeveloperApprover(config.developerApprover, roles, identity);
   const holdEvents = readHoldEvents(config.holdEvents, roles, config.keys !== undefined);
   const holdPrompt = readHoldPrompt(config.holdPrompt);
@@ -1331,10 +1331,12 @@ function readCallerStatus(value: unknown): CallerStatusCheck | undefined {
  * `config.proofVerifiers`: an object with one function per tool, each tool in
  * the tool list with a rulebook `deadLetter` (a proof verifier only settles
  * that tool's dead letters). Copied into a frozen null-prototype object.
+ * `upstreams`, proxy mode's server IDs, are for the hint on a name without one.
  */
 function readProofVerifiers(
   value: unknown,
   names: readonly string[],
+  upstreams: readonly string[],
   rulebook: NormalisedRulebook | undefined,
 ): Readonly<Record<string, ProofVerifier>> | undefined {
   if (value === undefined) return undefined;
@@ -1342,10 +1344,11 @@ function readProofVerifiers(
     throw new Error(`MCPack: config.proofVerifiers must be an object with a ProofVerifier per tool, but it is ${describeValue(value)}.`);
   }
   const verifiers = Object.create(null) as Record<string, ProofVerifier>;
+  const served = new Set(names);
   for (const tool of Object.keys(value)) {
     const verifier = (value as Record<string, unknown>)[tool];
-    if (!names.includes(tool)) {
-      throw new Error(`MCPack: config.proofVerifiers names ${JSON.stringify(tool)}, which is not a tool.`);
+    if (!served.has(tool)) {
+      throw new Error(`MCPack: config.proofVerifiers names ${JSON.stringify(tool)}, which is not a tool${fullNameHint(tool, upstreams, served)}.`);
     }
     if (rulebook === undefined || !Object.hasOwn(rulebook.tools, tool) || rulebook.tools[tool]!.deadLetter === undefined) {
       throw new Error(
@@ -2380,17 +2383,42 @@ export function endedUnrecordedLine(count: number): string {
   return `MCPack: ${count} holds and plans were ended without a record of their own, because a deployment key has changed since they were made.`;
 }
 
+/**
+ * The operator line when holds or plans that wait or are open were made under another rulebook (21D) **[DOCUMENTED]**:
+ * counts only. Nothing of theirs was changed: with that rulebook back they can be used again, until they expire or their limits are used up.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function blockedByRulebookLine(blocked: EndedCounts): string {
+  const { holds, planHolds, plans } = blocked;
+  const kinds = countsByKind(blocked);
+  const listed = kinds.length === 1 ? kinds[0] : `${kinds.slice(0, -1).join(', ')} and ${kinds.at(-1)}`;
+  return `MCPack: ${listed} ${holds + planHolds + plans === 1 ? 'was' : 'were'} made under another rulebook and can't be used while this one is in force.`;
+}
+
+/**
+ * The operator line when no role may settle some dead letters (21D) **[DOCUMENTED]**: how many, never of which tool.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function unsettleableLine(count: number): string {
+  return count === 1
+    ? "MCPack: 1 dead letter can't be settled: no rule in force names a role for it (its tool isn't served any more, or its rule has no deadLetter). Put the tool and its deadLetter rule back and start again, or wait until its retention ends."
+    : `MCPack: ${count} dead letters can't be settled: no rule in force names a role for them (their tools aren't served any more, or their rules have no deadLetter). Put the tools and their deadLetter rules back and start again, or wait until their retention ends.`;
+}
+
 /** {@link upstreamChangedLine} and {@link endedUnrecordedLine}, each only when it applies. */
 function sayChanged(say: (line: string) => void, changed: EndedCounts | undefined, unrecorded = 0): void {
   if (changed !== undefined) say(upstreamChangedLine(changed));
   if (unrecorded > 0) say(endedUnrecordedLine(unrecorded));
 }
 
-/** What a pass ended, for an operator line: a kind with none is left out, and one of a kind is singular. */
-function endedCounts(ended: EndedCounts): string {
+/** A pass's counts for an operator line: a kind with none is left out, and one of a kind is singular. */
+function countsByKind({ holds, planHolds, plans }: EndedCounts): readonly string[] {
   const count = (n: number, one: string): string => (n === 0 ? '' : `${n} ${one}${n === 1 ? '' : 's'}`);
-  return [count(ended.holds, 'call hold'), count(ended.planHolds, 'plan hold'), count(ended.plans, 'plan')].filter(Boolean).join(', ');
+  return [count(holds, 'call hold'), count(planHolds, 'plan hold'), count(plans, 'plan')].filter(Boolean);
 }
+const endedCounts = (ended: EndedCounts): string => countsByKind(ended).join(', ');
 
 /** The pass (Gate.legacyPass) with its operator lines; a refusal fails startup (the copy never serves a hold it couldn't end). */
 async function endLegacy(assembled: Assembled, slot: JournalSlot): Promise<void> {
@@ -2407,6 +2435,8 @@ async function endLegacy(assembled: Assembled, slot: JournalSlot): Promise<void>
   const say = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line));
   if (report.holds + report.planHolds + report.plans > 0) say(legacyPassLine(report));
   sayChanged(say, report.changed, report.unrecorded);
+  if (report.blocked !== undefined) say(blockedByRulebookLine(report.blocked));
+  if (report.unsettleable !== undefined) say(unsettleableLine(report.unsettleable));
 }
 
 // ─── A clock reset (19-14) ──────────────────────────────────────────────────────
