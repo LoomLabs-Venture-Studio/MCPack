@@ -4,7 +4,7 @@
  * plain Node, as the gate starts it. The self-check (`rc21a-self-check.ts`) is the end-to-end run.
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -24,7 +24,9 @@ import {
   rootPaths,
   upstreamLine,
   wireEvent,
+  resetCommand as resetRc21a,
 } from './harness/rc21a-server.js';
+import { resetCommand as resetRc21c } from './harness/rc21c-server.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'mcpack-rc21a-test-'));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -126,6 +128,23 @@ describe('the deployment and the arguments', () => {
     for (const bad of [[], ['--gate', 'both'], ['--gate'], ['--control', '--check'], ['--upstream'], ['--fake-gate', 'nope'], ['--dir', ''], ['--unknown']]) {
       expect(() => readArguments(bad), bad.join(' ')).toThrow();
     }
+  });
+});
+
+describe('--reset on a symbolic link', () => {
+  it.each([
+    ['rc21a', resetRc21a, 'RC21A-DEPLOYMENT'],
+    ['rc21c', resetRc21c, 'RC21C-DEPLOYMENT'],
+  ])('%s refuses it and removes nothing; the directory itself is removed', (name, reset, marker) => {
+    const target = join(dir, `${name}-reset`);
+    const link = `${target}-link`;
+    mkdirSync(target);
+    writeFileSync(join(target, marker), 'test\n');
+    symlinkSync(target, link);
+    expect(reset(link)).toBe(1);
+    expect([existsSync(link), existsSync(join(target, marker))]).toEqual([true, true]);
+    expect(reset(target)).toBe(0);
+    expect(existsSync(target)).toBe(false);
   });
 });
 

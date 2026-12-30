@@ -25,14 +25,14 @@
  *   6  a held call's run carries none of the caller's keys                                   enforce only
  *   E  each gate's evidence chain verifies (`--check`)
  *
- * Every run uses its own directory under the OS temp directory (`mcpack-rc21a-check-*`, removed at the end); the
+ * Every run uses its own directory under the OS temp directory (`mp-*`, removed at the end); the
  * board's `~/mcpack-rc21a` is never touched. Exit 0 only when every check passes and no server process is left.
  *
  * @since v2.0 (Phase 21)
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
@@ -50,6 +50,7 @@ import {
   rootPaths,
 } from './rc21a-server.js';
 import type { Fault, RootPaths } from './rc21a-server.js';
+import { serverPids } from './server-pids.js';
 
 // ─── Setup ─────────────────────────────────────────────────────────────────────
 
@@ -57,7 +58,8 @@ const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const SERVER = 'test/harness/rc21a-server.ts';
 const APPROVE_BIN = 'dist/bin/mcpack-approve.js';
 const WAIT_MS = 40_000;
-const DIR_PREFIX = 'mcpack-rc21a-check-';
+// Short on purpose: the approver's socket path under it must stay within 103 bytes, also under macOS's long temp path.
+const DIR_PREFIX = 'mp-';
 /** The board's deployment directory: never touched here. */
 const BOARD_DIR = join(homedir(), 'mcpack-rc21a');
 
@@ -95,22 +97,6 @@ function check(id: string, column: Column, ok: boolean, what: string, detail = '
 }
 
 // ─── Processes ─────────────────────────────────────────────────────────────────
-
-const SERVER_ARG = /(^|[\s/])test\/harness\/rc21a-(server\.ts|upstream\.mjs)(\s|$)/;
-
-function serverPids(): number[] {
-  const skip = new Set<number>([process.pid, process.ppid]);
-  const found: number[] = [];
-  for (const entry of readdirSync('/proc')) {
-    if (!/^\d+$/.test(entry) || skip.has(Number(entry))) continue;
-    try {
-      if (readFileSync(`/proc/${entry}/cmdline`, 'utf8').split('\0').some((arg) => SERVER_ARG.test(arg) || /rc21a-(server\.ts|upstream\.mjs)$/.test(arg))) found.push(Number(entry));
-    } catch {
-      // Gone, or another user's.
-    }
-  }
-  return found;
-}
 
 async function until(test: () => boolean | Promise<boolean>, ms = WAIT_MS, every = 200): Promise<boolean> {
   const deadline = performance.now() + ms;
@@ -452,7 +438,7 @@ async function main(): Promise<number> {
     out(`FAIL  ${APPROVE_BIN} is missing: run npm run build first`);
     return 1;
   }
-  const before = new Set(serverPids());
+  const before = new Set(serverPids('rc21a'));
   if (before.size > 0) {
     out(`FAIL  an RC21A server is already running (pids ${[...before].join(', ')}): stop it first`);
     return 1;
@@ -475,7 +461,7 @@ async function main(): Promise<number> {
     clearTimeout(timer);
     for (const s of sessions) if (alive(s.pid)) await dispose(s);
     await sleep(500);
-    const left = serverPids();
+    const left = serverPids('rc21a');
     if (left.length > 0) {
       failed += 1;
       failures.push('left');
