@@ -67,6 +67,7 @@ import type {
 } from '../holds/hold-store.js';
 import { isUsablePrincipal, principalAtEntry } from '../identity/resolver.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
+import type { UpstreamBinding } from '../manifest/fingerprint.js';
 import { releaseHold } from '../plans/admission.js';
 import type { UserAdmission } from '../plans/admission.js';
 import { admissionKeyOfPerson, planHoldEvent, principalDigest, recordedCaller } from '../plans/plan-store.js';
@@ -184,6 +185,8 @@ export interface ApprovalQueueOptions {
   readonly quotas: Quotas;
   /** The rulebook: each tool's dead-letter and override roles (18-12). */
   readonly rulebook: NormalisedRulebook | undefined;
+  /** This copy's tool servers: a proof verifier is asked only about a dead letter made for them (21D). */
+  binding(): UpstreamBinding;
   /** A `ProofVerifier` per tool name (ADR-004; 18-12). */
   readonly proofVerifiers?: Readonly<Record<string, ProofVerifier>> | undefined;
   /** A proof verifier's timeout (default 5 s). */
@@ -706,6 +709,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     selfApprovalRoles,
     callerStatus: opts.callerStatus,
     callerStatusTimeoutMs: opts.callerStatusTimeoutMs,
+    binding: () => opts.binding(),
     proofVerifiers: opts.proofVerifiers,
     proofVerifierTimeoutMs: opts.proofVerifierTimeoutMs,
     clockRefuses: opts.clockRefuses,

@@ -1392,6 +1392,7 @@ export function createGate(opts: GateOptions): Gate {
     // Dead letters (18-12): settlements release or commit through the quotas.
     quotas,
     rulebook,
+    binding,
     proofVerifiers: opts.proofVerifiers,
     proofVerifierTimeoutMs: opts.proofVerifierTimeoutMs,
     clockRefuses,

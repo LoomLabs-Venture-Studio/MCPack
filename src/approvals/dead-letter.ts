@@ -19,7 +19,8 @@
  *   idempotency key. Without one (no verifier, `false`, a throw, no answer in
  *   5 s, or the request gone with its key), it is an **override**: only the
  *   tool's override role may make it, with a written reason of at most 500
- *   characters; else `override_required`.
+ *   characters; else `override_required`. The verifier isn't asked about a hold made for another tool server or account
+ *   than today's (21D): it would look where the call never ran, find nothing and confirm.
  * - **Re-dispatch** (`redispatch`): the stored request runs once more under a
  *   new execution and the same idempotency key, through the run on approval's
  *   checks 2 to 7 (`src/approvals/run.ts`), with the earlier of the plan's
@@ -75,6 +76,7 @@ import { DEFAULT_HASH_ALG } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { escapeForDisplay, jsonForDisplay } from '../display.js';
 import type { PlanView } from '../engine/risk-engine.js';
+import type { UpstreamBinding } from '../manifest/fingerprint.js';
 import { actionKeyOf, deadLetterEnded, decidingIndex, finalTimes, requestKeyOf, resultKeyOf, fittingArgHash } from '../holds/hold-store.js';
 import type {
   BatchParts,
@@ -226,7 +228,9 @@ export type DeadLetterActionResponse =
  * operator's `proofRef` shows a run had no effect upstream, for example by
  * looking up the run's idempotency key there. Only `true` counts as proof;
  * `false`, a throw, or no answer before `signal` aborts (5 s) leaves settling
- * as not done an override. Called outside any store write.
+ * as not done an override. Called outside any store write. Never called for a
+ * dead letter made for another tool server, address or credential than this
+ * copy's: it would look at the wrong account.
  *
  * @since v2.0 (Phase 18)
  */
@@ -270,6 +274,8 @@ export interface DeadLetterOptions {
   readonly selfApprovalRoles: ReadonlySet<string>;
   readonly callerStatus?: CallerStatusCheck | undefined;
   readonly callerStatusTimeoutMs?: number | undefined;
+  /** This copy's tool servers, which a hold's binding is compared with before a verifier is asked. Required: without it one would be asked about any account. */
+  binding(): UpstreamBinding;
   /** A proof verifier per tool name. */
   readonly proofVerifiers?: Readonly<Record<string, ProofVerifier>> | undefined;
   readonly proofVerifierTimeoutMs?: number | undefined;
@@ -696,16 +702,21 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     return execution.outcome === 'running' ? 'stale_execution' : 'already_decided';
   };
 
-  const verifierOf = (tool: string): ProofVerifier | undefined =>
-    opts.proofVerifiers !== undefined && Object.hasOwn(opts.proofVerifiers, tool) ? opts.proofVerifiers[tool] : undefined;
+  /**
+   * The verifier that may be asked about a hold: its tool's, while the hold is for the tool server and account of today. For
+   * another one, or when nothing says which (a hold from before bindings), there is none (21D). It is the hold's own server
+   * that counts, not its plan's others: the verifier looks up this one call.
+   */
+  const verifierOf = ({ record }: DeadHold): ProofVerifier | undefined =>
+    opts.proofVerifiers !== undefined && Object.hasOwn(opts.proofVerifiers, record.tool) && opts.binding().compare(record) === 'same' ? opts.proofVerifiers[record.tool] : undefined;
 
   /**
-   * Whether the tool's verifier confirms the proof; false without a verifier (ADR-003 RD-16). Undefined when there is
+   * Whether the tool's verifier confirms the proof; false without one that may be asked (ADR-003 RD-16). Undefined when there is
    * one and it wasn't asked, because the request (its key) is gone or can't be read: that says nothing about the proof.
    */
   const verifyProof = async (holdId: string, read: DeadHold, proofRef: string, executionId: string): Promise<boolean | undefined> => {
     const tool = read.record.tool;
-    const verifier = verifierOf(tool);
+    const verifier = verifierOf(read);
     if (verifier === undefined) return false;
     const stored = await storedOf(holdId, read);
     // The retention may have ended during that read: nothing is asked with a key that counts as deleted.
@@ -833,7 +844,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       const stale = repeat === undefined ? executionRefusal(record, action) : undefined;
       const requestKey = requestKeyOf(read.key);
       // A re-dispatch runs the stored request, and a proof is checked with its key.
-      const needsRequest = action.action === 'redispatch' || (action.proofRef !== undefined && proof === undefined && verifierOf(record.tool) !== undefined);
+      const needsRequest = action.action === 'redispatch' || (action.proofRef !== undefined && proof === undefined && verifierOf(read) !== undefined);
       // Past the retention the request counts as deleted, swept or not: the hold's own record says so.
       const ended = deadLetterEnded(record, holds.now());
       const noRequest = needsRequest && (ended || (await store.get(requestKey, { fresh: true })) === undefined);

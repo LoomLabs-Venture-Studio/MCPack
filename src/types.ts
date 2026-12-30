@@ -184,7 +184,9 @@ export interface MCPackConfig {
    * A `ProofVerifier` per tool: confirms an operator's proof that a dead
    * letter's run had no effect upstream. Each named tool must have a rulebook
    * entry with `deadLetter`. Without one for a tool, settling its dead letters
-   * as not done is an override (the tool's override role, with a reason).
+   * as not done is an override (the tool's override role, with a reason). So
+   * it is for a dead letter made for another tool server, address or
+   * credential than this start's: its verifier isn't asked.
    *
    * @since v2.0 (Phase 18)
    */
