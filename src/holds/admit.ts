@@ -686,7 +686,8 @@ export function createHoldAdmission(
           if (now < existing.record.expiresAt) {
             // A hold that is only queued, or that another copy hasn't flushed, can still be lost: then it never was.
             const standing = await whetherOnDisk(store, { [existing.key]: existing.version });
-            if (standing === 'on_disk') return heldResult(existingId, call.decisionId, existing.record.expiresAt);
+            // A repeat is told the first answer's decision, which has the `held` record; none is written for this one.
+            if (standing === 'on_disk') return heldResult(existingId, entry.value.decisionId ?? call.decisionId, existing.record.expiresAt);
             if (standing === 'unavailable') return unavailable(call.decisionId);
             continue;
           }
@@ -785,7 +786,7 @@ export function createHoldAdmission(
       const put: Record<string, unknown> = {
         [holdKey]: record,
         [requestKeyOf(holdKey)]: sealedRequest,
-        [dedupeKey]: { holdKey } satisfies DedupeEntry,
+        [dedupeKey]: { holdKey, decisionId: call.decisionId } satisfies DedupeEntry,
         [userKey]: admitted.user,
         [DEPLOYMENT_KEY]: admitted.deployment,
       };

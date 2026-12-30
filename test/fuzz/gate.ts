@@ -393,7 +393,7 @@ function fits({ says }: Outcome, { ask, reply }: Sent): Told | undefined {
   if ('held' in says) {
     const { status, hold_id: id = '', expires_at: until, decision, message, ...more } = told;
     const asIs = typeof says.held === 'string' ? id === says.held : !says.held.includes(id);
-    const good = status === 'held' && /^hold_[\w-]{20,}$/.test(id) && asIs && Object.keys(more).length === 0 && HELD(id).exec(String(message))?.[1] === decision;
+    const good = status === 'held' && /^hold_[\w-]{20,}$/.test(id) && asIs && (says.decision === undefined || decision === says.decision) && Object.keys(more).length === 0 && HELD(id).exec(String(message))?.[1] === decision;
     return good && Date.parse(until!) === says.until ? told : undefined;
   }
   const { plan_handle: handle = '', hold_id: id, expires_at: until, ...more } = told;

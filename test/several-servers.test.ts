@@ -217,9 +217,10 @@ describe('a close while the child starts leaves no process', () => {
     const server = local('files', ['--fail=cursor', '--stubborn']);
     expect(await refusal(createMCPackProxy({ allowAll: true, upstreams: [server.entry] } as unknown as MCPackProxyConfig))).toBe(CURSOR('files'));
     expect(left()).toEqual([]);
-    // A later page's failure still has the server's own words here, as before several servers.
-    const later = local('files', ['--fail=page-2']);
-    expect(await refusal(start([later]))).toMatch(/^MCPack: tools\/list page 2 failed: .*refused undefined/);
+    // A later page's failure names the server and has none of its words, through the public entry too.
+    const later = local('files', ['--fail=page-2'], { secretFiles: { TOKEN: file('sk-in-the-words') } });
+    const run = createMCPackProxy({ allowAll: true, upstreams: [later.entry] } as unknown as MCPackProxyConfig);
+    expect(await refusal(run)).toBe('MCPack: upstream "files": tools/list page 2 failed (JSON-RPC error -32011).');
     expect(left()).toEqual([]);
   });
 });
@@ -428,6 +429,14 @@ describe('the seam by itself', () => {
     expect(closed).toEqual(['a', 'c', 'a', 'c']);
   });
 
+  it('a server that can\'t be stopped cleanly does not hide why the start was refused', async () => {
+    closed.length = 0;
+    const failing = source('b', { error: new Error('MCPack: upstream "b" could not be started (ENOENT).') });
+    const run = startSources([source('a', { stuck: true }), failing], () => undefined);
+    expect(await refusal(run)).toBe('MCPack: upstream "b" could not be started (ENOENT).');
+    expect(closed).toEqual(['a']);
+  });
+
   it('a log that fails on a line that waited fails no server; a name that none lists has no server', async () => {
     const said: string[] = [];
     const log = (line: string): void => {
@@ -570,9 +579,13 @@ describe('calls to several servers at once', () => {
     }
 
     // `mail` exits under a call, and `web` can't be reached: the others go on.
-    const during = call('files.work', { n: 2_000, ms: 300 });
+    // Long enough to be still running when the exit has been seen, also on a slow runner.
+    const during = call('files.work', { n: 2_000, ms: 5_000 });
+    let answered = false;
+    void during.then(() => (answered = true), () => undefined);
     expect((await call('mail.crash', { n: 0 })).isError).toBe(true);
     await vi.waitFor(() => expect(lines).toContain('MCPack: upstream "mail" exited; its 3 tools are answered as not sent until a restart.'), WAIT);
+    expect(answered).toBe(false);
     expect(textOf(await call('mail.work', { n: 1 }))).toBe('Tool "mail.work" failed: its tool server has stopped, so nothing was sent to it. It is unavailable until the gate restarts; tell the operator.');
     await web.close();
     expect(textOf(await call('web.work', { n: 1 }))).toContain('nothing was sent');

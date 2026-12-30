@@ -294,7 +294,9 @@ describe('several copies, a clock reset and the build before, with such a list',
 
       // Paused outside the write lock, so that everything the new copy writes comes before its next read.
       await stopOutsideWriteLock(old, d);
-      const next = await start(d, using('c2', 2));
+      // The next generation: the older build's configuration fingerprint isn't this one's (21D), so the same generation
+      // is refused. The older copy must still stop at the format, before it learns that it was superseded.
+      const next = await start(d, using('c2', 3));
       expect(await tip(next)).toBe(true);
       expect(await itemsOf(next)).toEqual(short);
       const bytes = readFileSync(d.journalPath);
@@ -312,7 +314,7 @@ describe('several copies, a clock reset and the build before, with such a list',
 
       await next.request('windows', { n: NAMES, from: 1_000 });
       await next.close();
-      const third = await start(d, using('c3', 3));
+      const third = await start(d, using('c3', 4));
       const items = await itemsOf(third);
       expect(Object.keys(items).length).toBeGreaterThan(NAMES + 60);
       for (const [name, setting] of Object.entries(short)) expect(items[name]).toEqual(setting);

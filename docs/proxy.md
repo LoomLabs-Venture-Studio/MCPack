@@ -239,6 +239,9 @@ MCPack: ended 2 call holds, 1 plan: a tool server's ID, address or credential ch
 
 - **What ends nothing:** an unchanged restart, a secret file at another path with the same content, a trailing line break added to one or removed.
 - **Another `id`** ends what waits, also with the same command and secret. It renames every tool of the upstream too, so the rulebook and the roles need the new names. Decide what is waiting first, and settle dead letters: under another `id` nobody sees them.
+- **Settle a server's [dead letters](approvals.md#dead-letters-and-the-override-role) before you remove it, too.** Without its tools in the rulebook nobody can. After another address or credential they can be settled, but no `ProofVerifier` is asked: "not done" needs the override role, and without an `overrideRole` in the rule only "done" can be recorded until you add one and start again.
+- **Never give a used `id` to another server.** Its operators could then read the requests of the old server's dead letters.
+- **Another rulebook** ends nothing, but what was made under the old one [can't be used while it differs](approvals.md#when-the-rulebook-changes). The start says how many.
 - **Reordering the names in `env` counts as a change,** though the upstream gets the same variables: keep the order.
 - **A new key for the same account ends them too,** and so does an upgrade that changes the command line: MCPack can't tell either from another account. Decide what is waiting first.
 - **The change is noticed at startup only.** MCPack reads the files and variables once, and a start with other values needs a higher `deployment.generation`.
@@ -453,6 +456,7 @@ After the upstream started (it is stopped before the promise rejects):
 | It can't be started | `MCPack: upstream "<id>" could not be started (ENOENT).` (Node's error code only) |
 | It exits, closes its output or answers with an error before the handshake completes | `MCPack: upstream "<id>" did not complete the MCP initialize handshake: it exited, closed its output or refused.` Its own reason, if any, is on its stderr. |
 | It lists no tools | `MCPack: no tools found on upstream "<id>".` |
+| A page of its tool list after the first fails | `MCPack: upstream "<id>": tools/list page <n> failed (JSON-RPC error <code>).`, or `(no usable answer)`. The server's words aren't repeated. |
 | It exits, or takes no more messages, right after it has listed its tools | `MCPack: upstream "<id>" started, but stopped before the gate could serve.` |
 | It lists a tool whose [name](#tool-names) no tool may have | `MCPack: upstream "<id>": tools[<n>].name …`, with the reason: `<n>` is the tool's place in the list, from 0. The name isn't printed. |
 | The usual setup checks fail against its tools | The same `MCPack: …` texts as build and wrap mode: a tool schema declaring `plan_handle` or `hold_id`, roles, identity, the rulebook, the store guard, the keys. |
