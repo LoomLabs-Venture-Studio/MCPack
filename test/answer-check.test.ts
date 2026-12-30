@@ -340,18 +340,18 @@ describe('no detector changes, holds or loses an answer', () => {
     expect((await d.completed()).map((record) => record.rulesFired)).toEqual([['quota.completed', 'response.timeout']]);
   });
 
-  it('the copy: a handler that keeps its answer changes nothing after the check; what has no copy goes on as it is, marked', async () => {
+  it('the copy: a handler that keeps its answer changes nothing after the check; what has no copy is marked and not checked', async () => {
     const live = { content: [{ type: 'text' as const, text: 'first' }], structuredContent: { n: 1 } };
     const cyclic: Record<string, unknown> = { ...said('round') };
     cyclic.structuredContent = { self: cyclic };
+    const odd = said('odd');
+    (odd.content[0] as unknown as { toJSON(): unknown }).toJSON = () => 'no part any more';
     const { engine, seen } = detector((ctx) => ((live.content[0]!.text = 'second'), (live.structuredContent.n = 2), void ctx, FOUND));
-    // A wrapped server's answer reaches the gate as its own object; an own handler's is already a checked copy.
-    const d = await served(await wrapped({ live: () => live, cyclic: () => cyclic }), { engine });
+    const d = await served(build({ live: () => live, cyclic: () => cyclic, odd: () => odd }), { engine });
     expect(await d.call('live')).toEqual({ content: [{ type: 'text', text: 'first' }], structuredContent: { n: 1 } });
     expect(seen[0]!.response).toMatchObject({ parts: [{ text: 'first' }], structured: { n: 1 } });
-    const round = await d.call('cyclic');
-    expect(textOf(round)).toBe('round');
-    expect(() => JSON.stringify(round)).toThrow(/circular/);
+    const invalid = (name: string) => said(`Tool "${name}" failed: the tool returned an invalid result`, { isError: true });
+    expect([await d.call('cyclic'), await d.call('odd')]).toEqual([invalid('cyclic'), invalid('odd')]);
     expect(seen).toHaveLength(1);
     expect(await d.session()).toMatchObject(MARKED('response_error'));
   });
@@ -535,8 +535,9 @@ describe('RH-4: not in use means off', () => {
       return { copies, metrics: d.handle.metrics().responses, sessions: seen.sessions - before.sessions, waited: seen.waited - before.waited, batches: seen.batches - before.batches };
     };
     const [off, labelled] = [await run({}), await run(LABEL)];
-    expect(off).toMatchObject({ copies: 0, metrics: null, sessions: 0 });
-    expect(labelled).toMatchObject({ copies: 0, metrics: { checked: 0, unscreened: 0 }, waited: off.waited, batches: off.batches });
+    // The own handler's backend takes its one copy of each of the three answers; the response check takes none.
+    expect(off).toMatchObject({ copies: 3, metrics: null, sessions: 0 });
+    expect(labelled).toMatchObject({ copies: 3, metrics: { checked: 0, unscreened: 0 }, waited: off.waited, batches: off.batches });
     expect(labelled.sessions).toBeGreaterThan(0);
   });
 });

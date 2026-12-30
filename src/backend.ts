@@ -439,6 +439,24 @@ export function httpUpstreamFailure(name: string, error: unknown, aborted: boole
   return failure;
 }
 
+/** The invalid-result failures made for an answer that had no plain copy. */
+const UNCOPIED = new WeakSet<CallToolResult>();
+
+/**
+ * True for the invalid-result failure a build-mode backend made for an answer that couldn't be copied (contracts
+ * §3.5): the response hook isn't run on the fixed text, and the answer is marked `response_error`. An invalid result
+ * the schema itself refuses is not one of these.
+ */
+export function isUncopied(result: CallToolResult): boolean {
+  return UNCOPIED.has(result);
+}
+
+function uncopied(name: string): CallToolResult {
+  const failure = invalidResult(name);
+  UNCOPIED.add(failure);
+  return failure;
+}
+
 /**
  * A backend's result as it goes back (contracts draft 3.7, A-15): its `_meta` filtered ({@link filterResultMeta}), the
  * same object when nothing is removed. Provenance first: whether it is a failure a backend made itself
@@ -453,11 +471,13 @@ export function filteredResult(result: CallToolResult): CallToolResult {
   const reason = NOT_SENT.get(result);
   const status = HTTP_STATUS.get(result);
   const withheld = WITHHELD.has(result);
+  const noCopy = UNCOPIED.has(result);
   const filtered = filterResultMeta(result);
   if (noAnswer) NO_ANSWER.add(filtered);
   if (reason !== undefined) NOT_SENT.set(filtered, reason);
   if (status !== undefined) HTTP_STATUS.set(filtered, status);
   if (withheld) WITHHELD.add(filtered);
+  if (noCopy) UNCOPIED.add(filtered);
   return filtered;
 }
 
@@ -485,19 +505,35 @@ function checkedResult(name: string, result: unknown): CallToolResult {
   return isCallToolResult(result) ? result : invalidResult(name);
 }
 
+/** True for an object literal, or one with no prototype: what JSON reads whole. */
+function isPlainObject(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
 /**
  * A build-mode handler's result, when it has a `content` array, as one plain copy that was checked: what is sent is
- * what was checked, and no getter or `toJSON` is read after that. Anything else is the invalid-result failure: a
- * result the schema refuses, or one JSON can't hold (a cycle, a `BigInt`, a getter or `toJSON` that throws), which
- * the transport couldn't write, so the caller would get no answer.
+ * what was checked, and no getter or `toJSON` is read after that. The copy is what
+ * `JSON.parse(JSON.stringify(result))` gives, as the response hook's is (contracts §3.5).
  *
- * The schema's parse comes first: it is what the SDK does before it writes a result, and it reads the members a
- * class defines as getters, which JSON alone would leave out.
+ * A class can define members as getters, which JSON alone would leave out. For a result or a content part that isn't
+ * a plain object, the schema's parse is copied instead: it reads them, as the SDK does before it writes a result.
+ *
+ * A result the schema refuses is the invalid-result failure. So is one with no valid copy (a cycle, a `BigInt`, a
+ * getter or `toJSON` that throws), which the transport couldn't write, so the caller would get no answer; that one
+ * is marked ({@link isUncopied}).
  */
 function checkedCopy(name: string, result: CallToolResult): CallToolResult {
-  const parsed = specTypeSchemas.CallToolResult['~standard'].validate(result);
-  if (parsed instanceof Promise || parsed.issues !== undefined) return invalidResult(name);
-  return checkedResult(name, JSON.parse(JSON.stringify(parsed.value)));
+  if (!isCallToolResult(result)) return invalidResult(name);
+  let source: unknown = result;
+  if (!isPlainObject(result) || !result.content.every(isPlainObject)) {
+    const parsed = specTypeSchemas.CallToolResult['~standard'].validate(result);
+    if (parsed instanceof Promise || parsed.issues !== undefined) return uncopied(name);
+    source = parsed.value;
+  }
+  const copy: unknown = JSON.parse(JSON.stringify(source));
+  return isCallToolResult(copy) ? copy : uncopied(name);
 }
 
 /** A handler's return value as the result that goes back. Never throws. */
@@ -509,7 +545,8 @@ function handlerResult(name: string, value: unknown): CallToolResult {
     // Any other object than the value itself is one it built from the value's JSON text.
     return result === value ? checkedCopy(name, result) : checkedResult(name, result);
   } catch {
-    return invalidResult(name);
+    // A cycle, a `BigInt`, a getter or `toJSON` that throws.
+    return uncopied(name);
   }
 }
 

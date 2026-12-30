@@ -63,13 +63,17 @@ describe('build mode: the caller is answered', () => {
   });
 
   it('what is sent is what was checked: a result that answers differently the second time', async () => {
-    let reads = 0;
-    const text = await client(() => ({ content: [{ type: 'text', get text() { return (reads += 1) === 1 ? 'first' : 1; } }] }));
-    expect(await text.callTool('t')).toEqual({ content: [said('first')] });
+    // Read once by the check of what the handler gave, once for the copy; the copy is checked again and is what goes.
+    const answering = (later: unknown) => {
+      let reads = 0;
+      return client(() => ({ content: [{ type: 'text', get text() { return (reads += 1) === 1 ? 'first' : later; } }] }));
+    };
+    expect(await (await answering('second')).callTool('t')).toEqual({ content: [said('second')] });
+    expect(await (await answering(1)).callTool('t')).toEqual(invalid('t'));
     let turns = 0;
     const json = await client(() => ({ content: [], structuredContent: { toJSON: () => ((turns += 1) === 1 ? { n: 1 } : boom()) } }));
     expect(await json.callTool('t')).toEqual({ content: [], structuredContent: { n: 1 } });
-    expect([reads, turns]).toEqual([1, 1]);
+    expect(turns).toBe(1);
   });
 
   it('a change the handler makes after it returned is not sent', async () => {
@@ -93,6 +97,7 @@ describe('build mode: the caller is answered', () => {
       ],
       [new Answer(), '{"content":[{"type":"text","text":"from a class"}]}'],
       [{ content: [], toJSON: () => ({ content: [said('toJSON')] }) }, '{"content":[{"type":"text","text":"toJSON"}]}'],
+      [{ content: [new (class { type = 'text'; get text() { return 'a part from a class'; } })()] }, '{"content":[{"type":"text","text":"a part from a class"}]}'],
     ];
     for (const [value, sent] of good) {
       const c = await client(() => value);
