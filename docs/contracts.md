@@ -2784,6 +2784,7 @@ export interface ManifestToolEntry {
  * - a name that is an `Object.prototype` member name (a rulebook can't name
  *   it) or one of the standard surface's (`search_tools`, `declare_intent`,
  *   `call_tool`);
+ * - a name with a `*`;
  * - a name listed twice;
  * - a description that isn't a string, when given;
  * - a schema that isn't an object, when given (startup refuses one);
@@ -2807,6 +2808,7 @@ export function manifestToolPins(
 - **Validation.** It throws `MCPack: …`, naming the tool by its index, when:
   - a name isn't a non-empty string of at most 128 bytes (`toolNameBytes`) without a lone surrogate;
   - a name is an `Object.prototype` member name, or one of `RESERVED_TOOLS` (`search_tools`, `declare_intent`, `call_tool`);
+  - a name has a `*`;
   - a name appears twice;
   - a description isn't a string;
   - a schema, when given, isn't an object (startup refuses one), isn't JSON (NaN or an infinity included) or can't be canonicalised (a lone surrogate);

@@ -666,6 +666,7 @@ function pinRefusal(message: string): Error {
  * - a name that is an `Object.prototype` member name (a rulebook can't name
  *   it) or one of the standard surface's (`search_tools`, `declare_intent`,
  *   `call_tool`);
+ * - a name with a `*`;
  * - a name listed twice;
  * - a description that isn't a string, when given;
  * - a schema that isn't an object, when given (startup refuses one);
@@ -721,6 +722,7 @@ export function manifestToolPins(
     if (RESERVED_TOOL_NAMES.has(name)) {
       throw pinRefusal(`${at}.name is reserved by MCPack's standard tool surface (${RESERVED_TOOLS.join(', ')}); rename the tool`);
     }
+    if (name.includes('*')) throw pinRefusal(`${at}.name has a "*", which no tool name may hold; rename the tool`);
     const earlier = first.get(name);
     if (earlier !== undefined) throw pinRefusal(`${at}.name is also the name of tools[${earlier}]; each tool is listed once`);
     first.set(name, index);
