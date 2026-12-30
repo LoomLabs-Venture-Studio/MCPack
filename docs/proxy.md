@@ -345,6 +345,7 @@ After the upstream started (it is stopped before the promise rejects):
 | It can't be started | `MCPack: upstream "<id>" could not be started (ENOENT).` (Node's error code only) |
 | It exits, closes its output or answers with an error before the handshake completes | `MCPack: upstream "<id>" did not complete the MCP initialize handshake: it exited, closed its output or refused.` Its own reason, if any, is on its stderr. |
 | It lists no tools | `MCPack: no tools found on upstream "<id>".` |
+| It exits, or takes no more messages, right after it has listed its tools | `MCPack: upstream "<id>" started, but stopped before the gate could serve.` |
 | It lists a tool whose [name](#tool-names) no tool may have | `MCPack: upstream "<id>": tools[<n>].name …`, with the reason: `<n>` is the tool's place in the list, from 0. The name isn't printed. |
 | The usual setup checks fail against its tools | The same `MCPack: …` texts as build and wrap mode: a tool schema declaring `plan_handle` or `hold_id`, roles, identity, the rulebook, the store guard, the keys. |
 

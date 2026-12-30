@@ -673,7 +673,7 @@ export async function startProxy(config: MCPackProxyConfig, internal: ProxyInter
   // An own key only: nothing inherited turns a stdio upstream into an HTTP one.
   const sources = upstreams.map((upstream, index) => (has(upstream, 'transport') ? httpSource(upstream, entryLabel(index), enforce) : stdioSource(upstream)));
   try {
-    // §1.5 step 3: read by the gate itself, after the check.
+    // §1.5 step 3: every credential file, read by the gate itself, once, after the check and before the upstream starts.
     readSources(sources);
     // 21B contracts §5.1: before anything is sent to a remote server.
     if (enforce) for (const upstream of upstreams) if (has(upstream, 'transport')) log(remoteServerLine(upstream.id));
