@@ -691,7 +691,7 @@ export function startRunClock(): () => RunClock {
 export interface DurableRunSpec {
   readonly workload: 'W1' | 'Wg';
   readonly layer: 'L1';
-  readonly variant: DurableVariant;
+  readonly variant: DurableVariant | 'G0h';
   readonly conc: number;
   readonly rep: number;
   readonly warm: number;

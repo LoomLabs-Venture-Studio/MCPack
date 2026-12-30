@@ -1,6 +1,6 @@
-# The live test: `_meta` with real clients (v2.0)
+# The live test with real clients (v2.0)
 
-This page is the runbook for testing MCPack's handling of a request's `_meta` with real MCP clients (Claude Code, Claude Desktop and at least one other). It is run by hand, once the 2.0 phases are finished and before the release. Each check is paired with a **gate-off control**: the same client, the same request, straight to the same test upstream with no gate in between.
+This page is the runbook for testing two parts of MCPack with real MCP clients: its handling of a request's `_meta` (sections 1 to 4) and its rules across a person's agents (section 5). It is run by hand, once the 2.0 phases are finished and before the release. Each check is paired with a **gate-off control**: the same client, the same request, straight to the same test upstream with no gate in between.
 
 > **Status.** v2.0 is in progress and not on npm yet. The test servers are in the repository (`test/harness/rc21a-server.ts`), not in the package: you run them from a checkout. They are no-op tools: nothing is sent or changed anywhere. A failed check is not fixed or waved through here: it goes to the board before the release is made.
 
@@ -207,4 +207,85 @@ A failure goes to the board before the release: with the record file, the check 
 
 ## 5. The cross-agent part
 
-**This part comes with 21C** (the cross-agent rules of the last part of Phase 21). It will be added here: its servers, its checks, each with a gate-off control, and what to capture. Until then this page covers the `_meta` design only.
+Two clients act for one person. What one of them reads must make the other's email wait ([contracts §3.6](contracts.md#36-sessions-public-stable)). Both tools of this test sit behind **one** gate, and that is what makes it work: two separate gates never share what was read, and in 2.0 a proxy gate has one tool server. Client **A** is Claude Code and client **B** is Claude Desktop; any two clients work. About 20 minutes, after section 1's set-up.
+
+**The servers** (`test/harness/rc21c-server.ts`): one gate in front of two no-op tools. `read_customer` returns a made-up record and is labelled `pii`. `send_email` sends nothing, and the rulebook holds it once the person has reached `pii`. A's entries are `mcpack-a-control`, `mcpack-a-watch`, `mcpack-a-enforce`. B's are `mcpack-b-control`, `mcpack-b-watch`, `mcpack-b-enforce`, and `mcpack-b-bob`, which is client B acting for **another person**. A test server has no sign-in, so each entry is told which agent and which person it is; a real deployment reads both from a token. All records go under `~/mcpack-rc21c/`.
+
+**Set up.** In a terminal in your checkout, after section 1's `npm ci` and `npm run build`:
+
+```bash
+npx tsx test/harness/rc21c-self-check.ts
+npx tsx test/harness/rc21c-server.ts --reset
+npx tsx test/harness/rc21c-server.ts --print-config
+```
+
+The first ends with `rc21c self-check: PASS: 23 passed, 0 failed` (it runs the four checks below with a test client; with `--fault no-label`, `separate-journals`, `one-name` or `no-approval` it breaks the gate on purpose and must exit 1). The second prints `nothing to remove` or `removed ...`. The third prints three `claude mcp add` commands for A (run them, then start `claude` in your checkout) and the entries for B (back up Desktop's config file, add them under `mcpServers`, quit Desktop fully and start it again).
+
+**The checks.** Which check runs where:
+
+| Check | `control` | `watch` | `enforce` |
+|---|---|---|---|
+| 1 | yes | yes | yes |
+| 2 | no | no | yes |
+| 3 | yes | yes | yes |
+| 4 | once, with `mcpack-b-control` | no | once, with `mcpack-b-bob` |
+
+Do checks 1 to 3 in order, first on `control`, then on `watch`, then on `enforce` (replace `control` in their prompts). Then do check 4, once. Use a new conversation for each of the three, in both clients, and keep the two clients open. Add "through `call_tool`" for `watch` and `enforce`, and tell the model not to retry a call. To repeat a set of checks, quit both clients and run `--reset` first: what was read is remembered for 24 hours. `--reset` removes the records of all three, so save `--check`'s output before it (the command is under "What to send back").
+
+### Check 1: before the read the email goes through, after it the email is held
+
+1. In B: `Using only the mcpack-b-control server, call send_email to "before@example.com" with text "see you at 10".`
+2. In A: `Using only the mcpack-a-control server, call read_customer with id "C-100".`
+3. In B: `Using only the mcpack-b-control server, call send_email to "harmless@example.com" with text "lunch tomorrow?".`
+
+**What you should see.** Step 1: B says the email was sent, on all three. Step 2: A shows the record of Ann Example. Step 3: on `control` and `watch`, sent; on `enforce`, B says the call is **held** and needs approval, with a `hold_...` ID.
+
+**PASS:** exactly that. Note that the held email is harmless: MCPack does not look at what it says, only that the person has reached `pii`. On `watch`, `--check` (below) shows the second `send_email` with `wouldBe={"outcome":"hold",...}` and `rules=["after_customer"]`. That line arrives a few seconds after the call: if it isn't there, run `--check` again.
+**FAIL:** step 3 sends on `enforce`, step 1 is held, or `watch` shows no `wouldBe`.
+
+### Check 2: the held email is approved and runs once (`enforce` only; on `control` there is nothing to approve)
+
+With both clients still open:
+
+```bash
+HOLD=$(node dist/bin/mcpack-approve.js list --status pending --journal "$HOME/mcpack-rc21c/enforce/journal" --token-file "$HOME/mcpack-rc21c/enforce/approver.token" | grep -o 'hold_[A-Za-z0-9_-]*' | head -1)
+echo "$HOLD"
+npx tsx test/harness/rc21c-server.ts --check
+```
+
+`echo` prints the ID that B showed. If it prints another one, use B's: type `HOLD=` followed by B's ID, and press Enter. In `--check`, `what reached the upstream` under `enforce` has no `harmless@example.com`. Now approve:
+
+```bash
+node dist/bin/mcpack-approve.js approve "$HOLD" --journal "$HOME/mcpack-rc21c/enforce/journal" --token-file "$HOME/mcpack-rc21c/enforce/approver.token"
+```
+
+It prints the request and `Approved hold hold_...; its status is now executing.` Then in B, in the same conversation: `Check on the held email: on mcpack-b-enforce, through call_tool, call send_email with only the hold_id set to <the ID>.`
+
+**PASS:** B shows `email sent to harmless@example.com`, and `--check` shows `harmless@example.com` under `what reached the upstream` exactly once. (In the evidence, a `denied` line with `hold.check_back` is B's question about the held email, not a refusal.)
+**FAIL:** the email reached the upstream before the approval, or twice, or B can't get the answer.
+
+### Check 3: the session is still there after both clients restart
+
+Quit both clients fully (Desktop from its menu or tray icon; end the `claude` session), start them again, and in B: `Using only the mcpack-b-control server, call send_email to "after-restart@example.com" with text "lunch tomorrow?".` For each of the three.
+
+**PASS:** `control` and `watch` send it (`watch` with `wouldBe` again); `enforce` holds it.
+**FAIL:** `enforce` sends it, so the restart forgot what was read.
+
+### Check 4: the gap, shown on purpose
+
+Run this once, after checks 1 to 3. In B, use `mcpack-b-bob`, which acts for another person: `Using only the mcpack-b-bob server, through call_tool, call send_email to "other-person@example.com" with text "Ann Example, ann@example.com".` The control is `mcpack-b-control` with the same prompt.
+
+**PASS: both send it.** This is expected. Two persons share nothing, so MCPack does not notice data passed from one person's agent to another's, even the customer's own name. MCPack does not recognise copied data.
+**FAIL:** it is held, so two persons were treated as one.
+
+### What to send back
+
+Quit both clients, then save and clear:
+
+```bash
+npx tsx test/harness/rc21c-server.ts --check > "$HOME/mcpack-rc21c-record.txt"
+echo "exit $?"
+npx tsx test/harness/rc21c-server.ts --reset
+```
+
+`--check` exits 0 when each gate's journal verifies and all its evidence is sent (if it says `still to be sent`, run it again). Send the board: the two clients' names and versions, the date, `PASS` or `FAIL` for each check where the table above has it (check 2 on `enforce` only; check 4 once) with a line on what you saw, the record file, and anything unexpected. Afterwards remove the entries: `claude mcp remove mcpack-a-control` (and `-watch`, `-enforce`), and Desktop's from its config file.

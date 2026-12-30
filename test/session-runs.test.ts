@@ -468,12 +468,47 @@ describe('SS-6: check 7 sees the session as it is at the run', () => {
   });
 });
 
+/** A durable wait of the store no real flush comes near, and a delay that no other timer has. */
+const HELD_WAIT_MS = 47_001;
+
+/**
+ * The store's durable waits, ended by hand. The calls before a stop get all the room a slow runner needs, and a call made
+ * while the journal is stopped still waits no time.
+ */
+function heldWaits(): <T>(call: Promise<T>) => Promise<T> {
+  const { setTimeout: set, clearTimeout: clear } = globalThis;
+  const running = new Map<unknown, () => void>();
+  const spies = [
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      const timer = set(fn, ms, ...args);
+      if (ms === HELD_WAIT_MS) running.set(timer, () => fn(...args));
+      return timer;
+    }) as typeof setTimeout),
+    vi.spyOn(globalThis, 'clearTimeout').mockImplementation((timer) => {
+      running.delete(timer);
+      clear(timer as ReturnType<typeof setTimeout>);
+    }),
+  ];
+  cleanups.push(() => spies.forEach((spy) => spy.mockRestore()));
+  /** The call's answer, with every durable wait ended until it has one. */
+  return async (call) => {
+    let over = false;
+    void call.finally(() => (over = true)).catch(() => undefined);
+    while (!over) {
+      for (const [timer, end] of running) (running.delete(timer), clear(timer as ReturnType<typeof setTimeout>), end());
+      await new Promise((resolve) => set(resolve, 5));
+    }
+    return call;
+  };
+}
+
 describe('SS-4 and SS-5: an approved answer is handed out once it and its session part are on disk', () => {
   for (const point of POINTS) {
     for (const how of ['fail', 'go on'] as const) {
       it(`a check-back during the run's settlement, stopped ${point}, ${how === 'fail' ? 'then a disk error' : 'a stall'}`, async () => {
         const d = deployment(cleanups);
-        const g = await gateOn(d, { durableWaitTimeoutMs: 100 });
+        const atOnce = heldWaits();
+        const g = await gateOn(d, { durableWaitTimeoutMs: HELD_WAIT_MS });
         const answer = later<CallToolResult>();
         g.answers(() => answer.promise);
         const id = await g.held('read_crm');
@@ -481,7 +516,7 @@ describe('SS-4 and SS-5: an approved answer is handed out once it and its sessio
         const stop = g.copy.stopAt(point);
         answer.resolve(answerOf('Ann'));
         await stop.reached();
-        const early = point === 'before the queue' ? undefined : await g.call('read_crm', { hold_id: id });
+        const early = point === 'before the queue' ? undefined : await atOnce(g.call('read_crm', { hold_id: id }));
         if (early !== undefined) expect(early.text).toContain(RUNNING);
         stop.end(how);
         if (how === 'fail' && point !== 'before the queue') {
@@ -504,14 +539,15 @@ describe('SS-4 and SS-5: an approved answer is handed out once it and its sessio
 
   it.each(['fail', 'go on'] as const)("the hand-out's own batch, stopped before its flush (%s): the caller is told to ask again", async (how) => {
     const d = deployment(cleanups);
-    const g = await gateOn(d, { durableWaitTimeoutMs: 100 });
+    const atOnce = heldWaits();
+    const g = await gateOn(d, { durableWaitTimeoutMs: HELD_WAIT_MS });
     const id = await g.ran('read_crm', 'completed');
     d.time.now += 23 * HOUR;
     const stop = g.copy.stopAt('between append and flush');
     const asking = g.call('read_crm', { hold_id: id });
     await stop.reached();
     if (how === 'fail') stop.end(how);
-    expect((await asking).text).toContain(RUNNING);
+    expect((await atOnce(asking)).text).toContain(RUNNING);
     if (how === 'fail') return;
     stop.end(how);
     await until(async () => (await g.call('read_crm', { hold_id: id })).text).toBe('read_crm data');
