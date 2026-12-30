@@ -14,10 +14,13 @@
  *   (a per-call condition, so earlier calls never make a small one held);
  *   its dead letters are the `ops` role's;
  * - `note` has no limits (the saturating load of MC-5);
+ * - with {@link CopyOptions.labels} (21C): `read_customer` (`customer`; held for `finance` when `q` is `hold`),
+ *   `read_mail` (`mail`), `read_file` (`file`), and `send_email`, held for `finance` once the person's session has
+ *   reached `customer`; their answers are `done <tool>`;
  * - `read`, only with {@link CopyOptions.reads} (21B PR 5a): no side effects, under a plan and the rolling cap
  *   `read.cap`. A read of amount 0 answers at once; any other waits for `failReads`, which fails every one waiting
  *   in the copy at the same instant.
- * Callers: the stdio principal (role `agent`); approvers and operators are
+ * Callers: the stdio principal (role `agent`); agents named `agent…` (role `agent`) for a person; approvers and operators are
  * verified principals named by subject (`fin…` → `finance`, `op…` → `ops`,
  * through a code role mapping the manifest versions).
  *
@@ -30,6 +33,10 @@
  * stalls, epoch ms), `stalls`
  * (event-loop gaps over 250 ms, epoch ms, with the CPU used meanwhile), `close`;
  * `joinSession` (a person's session joins a call of `tip` now; 21C);
+ * for sessions across copies (21C): `callFor` (a call by the agent `agent` acting for the person `userKey`; with
+ * `die`, the copy writes its answer and `SIGKILL`s itself in the same turn), `session` (that person's session as this
+ * copy reads it), `seen` (the session the engine was shown at its last call of `tool`, with
+ * {@link CopyOptions.detector}) and `records` (every evidence record);
  * for 19-12's duties: `metricsAll`, `listen`, `listener`, `whenActive`
  * (20-11b: answers once the listener's `whenActive()` resolves), `unlisten`,
  * `callOp` (an operation ID), `reads` (the authority reads), `decideTimed`,
@@ -130,6 +137,13 @@ export interface CopyOptions {
   readonly slowMs?: number;
   /** Adds the tool `read` (module comment). Default off, so no other suite's manifest changes. */
   readonly reads?: boolean;
+  /** 21C: adds the labelled tools (module comment). Default off, so no other suite's manifest changes. */
+  readonly labels?: boolean;
+  /**
+   * 21C: an engine that allows every call and has a response hook. It scores `read_customer`'s answers
+   * `injection: 0.9`, and another labelled tool's answer 1 under the name its `score` argument gives. Default off.
+   */
+  readonly detector?: boolean;
   /** How long a copy needing a key switch waits for the other copies to stop (`journalIo.switchWaitMs`; 21A-fix1). Default the gate's, 10 s. */
   readonly switchWaitMs?: number;
 }
@@ -226,7 +240,7 @@ export interface CopyDeployment {
 }
 
 const COPY_CHILD = String.raw`
-import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync, writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 const cfg = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const generation = Number(process.argv[3]);
@@ -344,6 +358,29 @@ const tools = [
   } }]),
 ];
 const readCaps = cfg.reads !== true ? {} : { read: { calls: 1000000, measure: 1000000000 } };
+const labelled = (name, label) => ({
+  name, description: name, inputSchema: { type: 'object', properties: { q: { type: 'string', maxLength: 64 }, score: { type: 'string', maxLength: 64 } } }, handler: handler(name),
+});
+if (cfg.labels === true) tools.push(labelled('read_customer'), labelled('read_mail'), labelled('read_file'), labelled('send_email'));
+const labelledRead = (dataClass, more = {}) => ({ needsPlan: false, effect: 'read', sideEffects: 'none', dataClasses: [dataClass], ...more });
+const labelledRules = cfg.labels !== true ? {} : {
+  read_customer: labelledRead('customer', { hold: { when: [{ id: 'asked', arg: '/q', op: 'eq', value: 'hold' }], approverRole: 'finance' } }),
+  read_mail: labelledRead('mail'),
+  read_file: labelledRead('file'),
+  send_email: { needsPlan: false, effect: 'send', sideEffects: 'once', hold: { when: [{ id: 'after-customer', session: 'reached', dataClass: 'customer' }], approverRole: 'finance' } },
+};
+const seenSessions = {};
+const detector = cfg.detector !== true ? undefined : {
+  name: 'copies-detector', version: '1',
+  evaluateCall: (ctx) => {
+    seenSessions[ctx.tool.name] = ctx.session ?? null;
+    return { outcome: 'allow', rulesFired: [], scores: {} };
+  },
+  evaluateResponse: (ctx) => ({
+    scores: ctx.tool.name === 'read_customer' ? { injection: 0.9 } : ctx.args.score === undefined ? {} : { [ctx.args.score]: 1 },
+    rulesFired: [],
+  }),
+};
 const rulebook = {
   version: 1,
   ...(cfg.admission === undefined ? {} : { admission: cfg.admission }),
@@ -359,6 +396,7 @@ const rulebook = {
       handlerTimeoutMs: cfg.handlerTimeoutMs,
     },
     note: { needsPlan: false },
+    ...labelledRules,
     ...(cfg.reads !== true ? {} : { read: { needsPlan: true, measure: { arg: '/amount', unit: 'pages' }, sideEffects: 'none', handlerTimeoutMs: 60000 } }),
   },
 };
@@ -366,7 +404,7 @@ const manifestFile = cfg.root + '/manifest-' + generation + '-' + variant + '.js
 const temp = manifestFile + '.' + process.pid;
 writeFileSync(temp, JSON.stringify({
   mcpackManifest: 1, deployment: { id: cfg.deploymentId, generation }, evidence: { profile: cfg.evidenceProfile },
-  hooks: { roleMapping: variant === 'a' ? '1' : '2' }, rulebook,
+  hooks: { roleMapping: variant === 'a' ? '1' : '2', ...(detector === undefined ? {} : { riskEngine: '1' }) }, rulebook,
   tools: tools.map((tool) => manifestToolEntry(tool, upstreamId)),
 }), { mode: 0o600 });
 renameSync(temp, manifestFile);
@@ -461,7 +499,8 @@ try {
     {
       roles: { agent: { tools: '*' }, finance: { tools: '*' }, ops: { tools: '*' } },
       ...(identity === undefined ? { defaultRole: 'agent' } : { identity }),
-      roleMapping: (p) => (p.subject.startsWith('fin') ? 'finance' : p.subject.startsWith('op') ? 'ops' : undefined),
+      roleMapping: (p) => (p.subject.startsWith('fin') ? 'finance' : p.subject.startsWith('op') ? 'ops' : p.subject.startsWith('agent') ? 'agent' : undefined),
+      ...(detector === undefined ? {} : { riskEngine: detector }),
       keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: contentKeys, webhook: keyOf('w1'), principal: principalKeys },
       manifest: { file: manifestFile, hash: loadManifest(manifestFile).hash },
       journal: { dir: cfg.journalDir, fsyncProbe: cfg.fsyncProbe, durableWaitTimeoutMs: tweak.durableWaitTimeoutMs ?? cfg.durableWaitTimeoutMs },
@@ -593,6 +632,19 @@ const ops = {
     return store.commit({ expect: read.versions, put: joinSession(read, { tool: 'tip', classes: [] }).put });
   },
   planKey: async ({ handle }) => planKeyOf(content, handle),
+  callFor: async ({ agent, userKey, tool, args }) => {
+    const result = await started.gate.callTool(Object.freeze({ ...principal(agent), userKey }), tool, args, signal);
+    return { isError: result.isError === true, text: text(result) };
+  },
+  session: async ({ userKey }) => {
+    const { readSession, sessionNames } = await load('session/store.js');
+    return (await readSession(store, sessionNames(started.keys.principal, userKey), started.gate)).record ?? null;
+  },
+  seen: async ({ tool }) => seenSessions[tool] ?? null,
+  records: async () => {
+    await store.catchUp();
+    return (await store.readAfter(0, { limit: 1000000 })).flatMap((r) => (r.kind === 'evidence' ? [r.record] : []));
+  },
   catchUp: () => store.catchUp(),
   runsIdle: () => started.gate.runsIdle(),
   metrics: async () => started.handle.metrics().journal,
@@ -709,6 +761,12 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   const { id, op, ...args } = JSON.parse(line);
   try {
     const value = await ops[op](args);
+    if (args.die === true) {
+      // Nothing the copy has queued but not written gets out after this.
+      writeSync(1, JSON.stringify({ id, ok: true, value }) + '\n');
+      process.kill(process.pid, 'SIGKILL');
+      return;
+    }
     send({ id, ok: true, value: value ?? null });
     if (op === 'close') process.exit(0);
   } catch (error) {
@@ -883,6 +941,8 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
       admission: options.admission,
       switchWaitMs: options.switchWaitMs,
       reads: options.reads,
+      labels: options.labels,
+      detector: options.detector,
       slowMs: options.slowMs ?? 0,
     }),
   );
