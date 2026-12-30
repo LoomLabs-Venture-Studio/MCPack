@@ -89,7 +89,21 @@ The upstream gets **`PATH` plus exactly the variables you name in `env`**, copie
 
 ## No restart
 
-If the upstream exits after startup, MCPack doesn't restart it, and every call then fails until you restart the deployment. A call of a tool without a rulebook entry fails as `Tool "<name>" failed: …`. A call of a tool with one gets no answer: it is recorded as uncertain (`quota.uncertain_error`), its usage reserved for an operator to release, or as failed and released (`quota.failed_error`) for a tool without side effects. A run on approval that was going when the upstream exited becomes a dead letter with error class `lost_reply`. For a stdio deployment, that means reconnecting or restarting the client, so it starts MCPack and the upstream again.
+If the upstream exits after startup, MCPack doesn't restart it: its tools are unavailable until you restart the deployment. For a stdio deployment, that means reconnecting or restarting the client, so it starts MCPack and the upstream again. The operator reads one line on stderr:
+
+```
+MCPack: upstream "tracker" exited; its 12 tools are answered as not sent until a restart.
+```
+
+| When the call was made | The call |
+|---|---|
+| Before the upstream went, and it gave no answer | **Unknown**: it may have run. A tool with side effects is recorded as uncertain (`quota.uncertain_error`), its usage reserved for an operator to release; one without as failed and released (`quota.failed_error`). A run on approval becomes a dead letter with error class `lost_reply`. |
+| After it went | **Never sent**: nothing is written to it. Recorded with `call.not_sent`, and the usage is given back, whatever the tool's side effects. The agent reads `Tool "create_issue" failed: its tool server has stopped, so nothing was sent to it. It is unavailable until the gate restarts; tell the operator.` |
+| Approved after it went | **Never sent**, and the approval is used up. The agent reads `This call did not run: its tool server had stopped, so nothing was sent to it. The approval is used up. Ask again once the gate has been restarted.` |
+
+**"Never sent" is certain.** MCPack says it only of a call it hadn't begun to write. A write that fails, for example because the upstream closed its input, leaves that call unknown. From then on the upstream counts as gone, even if it runs on, and the line says `no longer takes calls` in place of `exited`; calls already in progress can still be answered. An upstream that MCPack stops for a message over 10 MiB counts as gone too, and calls in progress then get no answer.
+
+`handle.metrics().upstreams` has the upstream under its ID, with its `state` (`serving` or `exited`) and how many calls were `answered`, `notSent` and `unknown` ([contracts §13.1](contracts.md#131-handlemetrics-public-stable)).
 
 ## When the tool server or its credential changes
 
@@ -237,7 +251,7 @@ MCPack holds one session for each copy of the gate, and every caller of the gate
 | The tool answered, errors included | Answered | The tool's result |
 | Any other HTTP status (401, 429, 500, a redirect), a lost connection, a reply MCPack can't use | **Unknown**: it may have run. A tool with side effects stays uncertain for an operator | `... may have run ...` |
 
-`handle.metrics().upstream` counts them: `answered`, `refused` (HTTP 400 to 499), `notSent`, `unknown`, `sessions` and `withheld`. A call the gate cancelled is `unknown` if it was sent and `notSent` if not. Each call in progress can take up to 10 MiB for its answer.
+`handle.metrics().upstreams` counts them under the server's `id`: `answered`, `refused` (HTTP 400 to 499), `notSent`, `unknown`, `sessions` and `withheld`; its `state` is `serving`, `unreachable` or `changed` (other tools than at startup). A call the gate cancelled is `unknown` if it was sent and `notSent` if not. Each call in progress can take up to 10 MiB for its answer.
 
 ### Operator lines
 
