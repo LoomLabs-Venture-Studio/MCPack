@@ -544,6 +544,42 @@ describe('AP-12 (client side): mcpack-approve over the developer approver\'s soc
     expect((await cli(['show', holdId, ...args])).stdout).toContain('  run refused:       caller_inactive\n');
   });
 
+  it('a reason this version doesn\'t know is shown as unknown, never as "did not run" (both lists are open)', async () => {
+    const view = { holdId: 'hold_1', kind: 'call', tool: 'note', status: 'pending', statementDigest: `sha384:${'a'.repeat(96)}`, plan: null, selfApproval: false };
+    let shownRefusal: string | undefined;
+    let answer: unknown;
+    const api = await fakeApi((method) => (method === 'GET' ? { status: 200, body: { ...view, ...(shownRefusal === undefined ? {} : { refusal: shownRefusal }) } } : { status: 200, body: answer }));
+    const file = await tokenFile();
+    const args = ['--socket', api.socketPath, '--token-file', file.path];
+
+    // A decision that isn't recorded: no "nothing was decided".
+    for (const reason of ['newer_reason', 'constructor']) {
+      answer = { ok: false, reason };
+      const r = await cli(['approve', 'hold_1', ...args]);
+      expect(r.code).toBe(APPROVE_EXIT.refused);
+      expect(r.stderr).toBe(
+        `mcpack-approve: the approval wasn't accepted, for a reason this mcpack-approve doesn't know (${reason}); read the hold again before deciding: mcpack-approve show hold_1\n`,
+      );
+    }
+    // An approval whose answer names a run's refusal this version doesn't know, whatever the status.
+    for (const status of ['refused', 'uncertain']) {
+      answer = { ok: true, status, refusal: 'newer_refusal' };
+      const r = await cli(['approve', 'hold_1', ...args]);
+      expect(r.code).toBe(APPROVE_EXIT.refused);
+      expect(r.stderr).toBe(
+        "mcpack-approve: the answer names a reason this mcpack-approve doesn't know (newer_refusal); read the hold again before deciding: mcpack-approve show hold_1\n",
+      );
+    }
+    // A known one still says what it always said.
+    answer = { ok: false, reason: 'already_decided' };
+    expect((await cli(['approve', 'hold_1', ...args])).stderr).toBe('mcpack-approve: the approval was refused: already_decided (the hold was already decided); nothing was decided\n');
+    // show: a stored refusal it doesn't know.
+    shownRefusal = 'newer_refusal';
+    const shown = await cli(['show', 'hold_1', ...args]);
+    expect(shown.stdout).toContain('  refusal:           newer_refusal (unknown to this mcpack-approve; read the hold again before deciding)\n');
+    expect(shown.stdout).not.toMatch(/did not run|will not run|run refused/);
+  });
+
   it('a hold that is unknown, or not this approver\'s, is refused (exit 1) by show, approve and deny', async () => {
     const { args } = await developerDeployment();
     for (const command of ['show', 'approve', 'deny']) {
@@ -906,7 +942,7 @@ describe('terminal safety: every string from the API is escaped before it is pri
         "  agent's words:     refund \\u{1b}[8mhidden\\u{feff} (the agent's own, unchecked)",
         '  self-approval:     you asked for this call, so deciding it will be refused',
         '  decided:           approve by x\\u{1b} at 100000000000000000000',
-        '  run refused:       caller\\u{1b}[0m\\u{0}',
+        '  refusal:           caller\\u{1b}[0m\\u{0} (unknown to this mcpack-approve; read the hold again before deciding)',
         '  statement digest:  sha256:\\u{1b}[2Jabc',
         '',
       ].join('\n'),
@@ -917,7 +953,9 @@ describe('terminal safety: every string from the API is escaped before it is pri
     const refused = await cli(['approve', 'hold_1', ...args]);
     expect(refused.code).toBe(APPROVE_EXIT.refused);
     expect(refused.stdout).toBe(`Approving:\n${shown.stdout}`);
-    expect(refused.stderr).toBe('mcpack-approve: the approval was refused: already\\u{1b}[2J\\u{202e}; nothing was decided\n');
+    expect(refused.stderr).toBe(
+      `mcpack-approve: the approval wasn't accepted, for a reason this mcpack-approve doesn't know (already\\u{1b}[2J\\u{202e}); read the hold again before deciding: mcpack-approve show hold_1\n`,
+    );
     expect(await cli(['approve', 'hold_1', '--digest', 'sha256:abc', ...args])).toMatchObject({
       code: APPROVE_EXIT.refused,
       stderr: `mcpack-approve: hold hold_1's statement digest is sha256:\\u{1b}[2Jabc, not the sha256:abc you gave; nothing was decided (review it again with: mcpack-approve show hold_1)\n`,

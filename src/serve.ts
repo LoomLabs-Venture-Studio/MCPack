@@ -34,7 +34,7 @@ import {
 import { describeValue, snapshotRoleConfig } from './roles.js';
 import type { CommitResult, StateStore } from './state/store.js';
 import { assertStoreAllowed } from './state/test-only.js';
-import { CONFIG_MODE_REFUSAL, checkDeclaredUpstreams, modeOf, readEnforceConfig } from './enforce/config.js';
+import { CONFIG_MODE_REFUSAL, checkDeclaredUpstreams, givenStatements, modeOf, readEnforceConfig, stdioServers } from './enforce/config.js';
 import { runEnforceCheck } from './enforce/check.js';
 import { judgeSocketDirectoryOf, rememberEnforceSeam } from './enforce/socket.js';
 import { enforceFailText, enforcePassLine, enforcementOf, watchLine } from './enforce/report.js';
@@ -102,7 +102,7 @@ import type { FsyncProbeResult } from './journal/fsync-probe.js';
 import { commitAtReset, createUnreadableSessions, notWritten, olderSessionKey } from './session/over-time.js';
 import type { ResetGuard, UnreadableSessions } from './session/over-time.js';
 import { CLOCK_RESET_KEY, createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS, isPendingClockReset, JOURNAL_FILE, lowerGenerationRefusal, SwitchNeededError } from './journal/file-store.js';
-import type { ClockResetRequest, FileStateStore } from './journal/file-store.js';
+import type { ClockResetRequest, FileStateStore, WriterIdentity } from './journal/file-store.js';
 import { createCompactionDuty } from './journal/compaction.js';
 import type { CompactionDuty } from './journal/compaction.js';
 import { readJournalSetting, runStartupSwitch, takePresenceForSwitch } from './journal/switch.js';
@@ -2177,6 +2177,12 @@ function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSl
   slot.draining = { done: done.catch(() => undefined) };
 }
 
+/** Proxy mode: what this copy's `start` evidence record says of the configuration (21D). Build and wrap mode write none. */
+function startOf(config: Readonly<MCPackConfig>): Pick<WriterIdentity, 'start'> {
+  const servers = stdioServers(config);
+  return servers === undefined ? {} : { start: { stdioServers: servers, declaration: givenStatements(config.enforce) } };
+}
+
 /**
  * Open the journal (19-03's startup order, then 19-07's): the filesystem
  * check (nothing is created on a refused one), the directory, the look for a
@@ -2184,7 +2190,7 @@ function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSl
  * the look for a newer version that takes the journal over (22-23), the shared presence lock, the lock self-check, the fsync probe on the
  * store's own FileOps (an fsync error there fails the journal before
  * serving), then the store: recovery, the generation and fingerprint check,
- * and the `writer` record.
+ * and the `writer` record, in proxy mode with the `start` evidence record (21D).
  *
  * Checkpoints (19-13; ADR-001 §4.5), when the sink keeps them: the sink is
  * built here, the store's latest checkpoint is read before the store opens
@@ -2238,7 +2244,7 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
       locks,
       clock: journal.clock,
       setting,
-      identity: { generation: manifest.manifest.deployment.generation, fingerprint, manifest: manifest.hash, mode: assembled.mode, enforcement: assembled.enforcement },
+      identity: { generation: manifest.manifest.deployment.generation, fingerprint, manifest: manifest.hash, mode: assembled.mode, enforcement: assembled.enforcement, ...startOf(assembled.config) },
       policyHash: assembled.policyHash ?? policyHash(null),
       durableWaitTimeoutMs: config.durableWaitTimeoutMs,
       ...(startupCheck === undefined ? {} : { startupCheck }),

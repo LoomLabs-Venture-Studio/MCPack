@@ -157,7 +157,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.tool_error` | `uncertain`, `completed` | A run on approval of a tool with side effects returned an error: an error result, a build-mode handler's own throw, or a JSON-RPC error from the wrapped server or upstream. The error is kept for the operator, and the run becomes a dead letter. |
 | `hold.tool_not_available` | `completed`, `dead_letter` (deny) | A run on approval was refused: under the current role mapping, the caller's role no longer sees the tool. With `role.not_visible`. |
 | `hold.uncertain` | `uncertain`, `completed` | A run on approval's outcome is unknown, and it becomes a dead letter. With its cause: `hold.handler_timeout`, `hold.lost_reply`, `hold.copy_died`, `hold.switch` or `hold.tool_error`. On a `completed` record: a tool error after an operator's settlement. |
-| `hold.upstream_changed` | `expired`; `completed`, `dead_letter` (deny) | A held call was still waiting when MCPack started with another address or credential for its tool server, or for one that its plan names (for a stdio upstream: another command, argument, variable or secret), so it was ended; the agent asks again. On a run on approval or a run-again: refused for the same reason. The record doesn't say what changed. |
+| `hold.upstream_changed` | `expired`; `completed`, `dead_letter` (deny) | A held call was still waiting when MCPack started with another `id`, address or credential for its tool server, or for one that its plan names (for a stdio upstream: another command, argument, variable or secret), so it was ended; the agent asks again. On a run on approval or a run-again: refused for the same reason. The record doesn't say what changed. |
 
 ### `approval.*`: approvers' decisions
 
@@ -310,7 +310,7 @@ Stage 9 reserves what a call uses (its plan's counts, the rolling windows and ca
 
 | Rule ID | Records | Meaning |
 |---|---|---|
-| `call.not_sent` | `completed`; `uncertain` | The call never left the gate: MCPack couldn't reach or verify the tool server, or couldn't open a session with it (HTTP upstreams only). On an `uncertain` record, this attempt wasn't sent but an earlier one may have been. With `journal.durable_timeout`, for any upstream: a run on approval that was never started, because its approval reached the disk too late. |
+| `call.not_sent` | `completed`; `uncertain` | The call never left the gate: MCPack couldn't reach or verify the tool server, or couldn't open a session with it (proxy mode). On an `uncertain` record, this attempt wasn't sent but an earlier one may have been. With `journal.durable_timeout`, for any upstream: a run on approval that was never started, because its approval reached the disk too late. |
 | `call_tool.shape` | `denied` | A `call_tool` call's arguments aren't a string `name` and, optionally, an object `arguments`. The record names the tool `call_tool`. |
 | `caller.check_unavailable` | `approval`, `dead_letter` | A run on approval wasn't started: the caller-status hook threw, answered neither true nor false, or didn't answer in time (5 s by default). The hold stays as it was. |
 | `caller.inactive` | `completed`, `dead_letter` (deny) | A run on approval was refused: the caller-status hook says the caller is no longer active. With `hold.caller_inactive`. |

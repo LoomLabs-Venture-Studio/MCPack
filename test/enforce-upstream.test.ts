@@ -15,6 +15,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { HEADER_BYTES, nativeHeader, systemCommandHeader } from '../src/enforce/binary.js';
 import { CHECK_IDS, runEnforceCheck } from '../src/enforce/check.js';
 import type { EnforceCheckInput, EnforceCheckResult } from '../src/enforce/check.js';
+import { knowsDisableSigusr1 } from '../src/enforce/node-options.js';
 import { NO_ENTRY_POINT, UPSTREAM_DETAIL, judgeUpstreams, upstreamResult } from '../src/enforce/checks/upstream.js';
 import { readEnforceConfig } from '../src/enforce/config.js';
 import type { EnforceIo } from '../src/enforce/io.js';
@@ -222,6 +223,7 @@ const REFERENCE: EnforceConfig = {
     startedOnlyThroughLauncher: true,
     toolsCannotActAsGateUser: true,
     approvalsFromElsewhere: true,
+    stdioServersTrustedAsGate: true,
   },
 };
 
@@ -567,6 +569,10 @@ describe('21A-fix15: the gate\'s own Node by another name (nodejs, node22) is th
     expect(run([])).toBe(D.entry('files', NO_ENTRY_POINT));
     expect(run(['/opt/mcpack-upstream/server.js', '/home/agent/notes.txt'])).toBe(D.argument('files', '/home/agent/notes.txt', AGENT));
     expect(run(['--no-warnings', '/opt/mcpack-upstream/server.js'])).toBe('pass');
+    // A Node tool server's command takes the same option as the gate's, by the same rule (GW-E3).
+    const sigusr1 = run(['--disable-sigusr1', '/opt/mcpack-upstream/server.js']);
+    if (knowsDisableSigusr1(process.versions.node)) expect(sigusr1).toBe('pass');
+    else expect(sigusr1).toContain(`Node ${process.versions.node} doesn't have it`);
   });
 
   it('a different file named nodejs or node22 is still refused, as given and as resolved', () => {

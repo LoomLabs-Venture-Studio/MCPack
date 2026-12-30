@@ -84,7 +84,7 @@ import { createDeadLetters } from './dead-letter.js';
 import type { DeadLetterAction, DeadLetterActionResponse, DeadLetterView, ProofVerifier } from './dead-letter.js';
 import { VIEW_READS_AGAIN, whetherOnDisk } from './on-disk.js';
 import { actorRules, approverKeyOf, attestationRefusal, ruleAR } from './rule-ar.js';
-import type { ApprovalDecisionRequest, ApprovalRefusal, DecidableHold } from './rule-ar.js';
+import type { ApprovalDecisionRequest, ApprovalRefusal, DecidableHold, KnownApprovalRefusal } from './rule-ar.js';
 import { finalRules } from './run.js';
 import type { Runner } from './run.js';
 import { actionDigestOf, signedAction } from './statement.js';
@@ -357,7 +357,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
    * way. An approver that is no usable principal, or a deployment without
    * evidence (D-19-04), has nothing to record.
    */
-  const refused = async (reason: ApprovalRefusal, rule: string, ctx: AttemptContext): Promise<ApprovalDecisionResponse> => {
+  const refused = async (reason: KnownApprovalRefusal, rule: string, ctx: AttemptContext): Promise<ApprovalDecisionResponse> => {
     if (recording && isUsablePrincipal(ctx.approver)) {
       await store.commit(withRecords({ put: {} }, { evidence: [refusedRecord(rule, ctx)] })).catch(() => undefined);
     }

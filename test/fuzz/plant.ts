@@ -33,6 +33,8 @@ const ALLOWED = /(every answer|a page) is one the rules allow/;
 const MODEL_OR_CALLER = new RegExp(`${MODEL.source}|runs for its own caller`);
 /** The connection is let go of while the client still sends. */
 const RESET = /taken, not reset/;
+/** The same for the whole gate: on the answer to a call or a plan, or on the run of an approved call. */
+const JUDGED = /every answer is one the rules allow|an approved call runs once/;
 const FAULTS: readonly Fault[] = [
   { name: 'depth: one level too many passes', file: 'transport/raw-scan', from: 'open.length >= maxDepth', to: 'open.length > maxDepth', found: MODEL },
   { name: 'names: the first 16 are forgotten when an object grows', file: 'transport/raw-scan', from: 'for (let k = base; k < spans.length; k += 2) set.add(', to: 'for (let k = base; k < base; k += 2) set.add(', found: MODEL },
@@ -70,6 +72,32 @@ const FAULTS: readonly Fault[] = [
   { name: 'evidence: a refused attempt is recorded as allowed', file: 'approvals/queue', from: "ctx.decisionId, ctx.now, 'deny', [rule], approval);", to: "ctx.decisionId, ctx.now, 'allow', [rule], approval);", found: /leaves the record/ },
   { name: 'cookie: a token in a cookie signs in', file: 'approver/listener', from: 'await authenticate(req.headers.authorization)', to: "await authenticate(req.headers.authorization ?? req.headers.cookie?.replace(/^token=/, 'Bearer '))", found: ALLOWED },
   { name: 'browser: an Origin passes on the socket', file: 'approver/listener', from: '} else if (req.headers.origin !== undefined) {', to: '} else if (false) {', found: ALLOWED },
+  { name: 'cap: one call past a rolling cap runs', file: 'pipeline/rolling', from: 'sum.calls + 1 > cap.calls', to: 'sum.calls > cap.calls', found: JUDGED },
+  { name: 'cap: a use stops counting before its window ends', file: 'pipeline/rolling', from: 'start + bucketWidth(windowSeconds) > now', to: 'start > now', found: JUDGED },
+  { name: 'threshold: what a target had before is not counted', file: 'engine/rule-engine', from: 'measure + used > threshold', to: 'measure > threshold', found: JUDGED },
+  { name: "plan: another person's handle is good", file: 'plans/plan-store', from: 'record === undefined || !samePrincipal(principalRing(), query.principal, record.principalKey)', to: 'record === undefined', found: JUDGED },
+  { name: 'plan: one of several targets is enough', file: 'plans/plan-store', from: '!target.keys.every((k) => named.includes(k))', to: 'false', found: JUDGED },
+  { name: 'plan: an expired one is good', file: 'plans/plan-store', from: "if (query.now >= record.expiresAt) return { ok: false, hint: 'expired', rule: 'plan.expired' };", to: '', found: JUDGED },
+  { name: 'secret: a cap answers like a limit the agent asked for', file: 'plans/plan-store', from: "rule: 'plan.over_cap_limit', generic: true", to: "rule: 'plan.over_cap_limit', generic: false", found: JUDGED },
+  { name: 'hidden: a search names tools of other roles', file: 'core', from: 'return scoreAndRank(query, visible, Infinity).slice(0, limit);', to: 'return scoreAndRank(query, this.index, Infinity).slice(0, limit);', found: /holds nothing hidden|only the tools of the role/ },
+  { name: 'record: an unknown tool leaves none', file: 'gate', from: "await recordDenied({ principal: caller, role, decisionId, tool: name, known: false, rulesFired: ['tool.unknown'] });", to: '', found: /leaves the record/ },
+  { name: 'call_tool: an unknown argument is left out', file: 'gate', from: 'let innerArgs = inner.arguments;', to: 'let { extra: _, ...innerArgs } = inner.arguments;', found: JUDGED },
+  { name: 'arguments: changed after the decision', file: 'pipeline/stages', from: 'config.dispatch(call, signal)', to: "config.dispatch({ ...call, canonicalArgs: call.canonicalArgs.replace('inv-7\"', 'inv-8\"') }, signal)", found: JUDGED },
+  { name: 'twice: the tool gets a call two times', file: 'pipeline/stages', from: 'config.dispatch(call, signal)', to: 'config.dispatch(call, signal).then(() => config.dispatch(call, signal))', found: /recorded once when it ends|no answer tells of/ },
+  { name: 'arguments: an unsafe integer passes', file: 'canonical', from: "if (Number.isInteger(value) && !Number.isSafeInteger(value)) throw new Refusal('unsafe_integer');", to: '', found: /every answer is one the rules allow|leaves the record/ },
+  { name: 'holds: another client of the person gets the result', file: 'holds/check-back', from: '!callers.has(record.principalKey) || ', to: '', found: JUDGED },
+  { name: 'holds: one approved for other rules runs', file: 'approvals/run', from: "if (!sameHold(record, runs, rule)) return final('rules_changed', 'rules.other_hold');", to: '', found: /approved call runs once/ },
+  { name: 'holds: an approved one runs past a cap', file: 'approvals/run', from: 'if (!read.ok || !read.capsHaveRoom) {', to: 'if (!read.ok) {', found: /approved call runs once/ },
+  { name: 'holds: one waits a minute only', file: 'holds/admit', from: 'DEFAULT_HOLD_TTL_MS = 24 * 3600 * 1000', to: 'DEFAULT_HOLD_TTL_MS = 60 * 1000', found: JUDGED },
+  { name: 'holds: one ends a second after it is made', file: 'holds/admit', from: ': Math.min(now + ttl, planExpiresAt);', to: ': Math.min(now + 1000, planExpiresAt);', found: JUDGED },
+  { name: 'holds: the same call under another plan gets the same hold', file: 'holds/hold-store', from: 'JSON.stringify([quotaKey, planId, contentHash])', to: 'JSON.stringify([quotaKey, contentHash])', found: JUDGED },
+  { name: 'holds: a result is told for ever', file: 'holds/check-back', from: '(record.resultUntil !== undefined && now >= record.resultUntil)', to: 'false', found: JUDGED },
+  { name: 'holds: a check-back ignores its arguments', file: 'holds/check-back', from: '!matchesContentHash(holds.contentKey(), input.tool, input.canonicalArgs, record.contentHash)', to: 'false', found: JUDGED },
+  { name: 'holds: a plan hold counts only until its plan ends', file: 'plans/admission', from: 'const until = Math.max(plan.expiresAt, now + PLAN_HOLD_MIN_COUNT_MS);', to: 'const until = plan.expiresAt;', found: JUDGED },
+  { name: 'holds: one that needs no hold any more is refused', file: 'approvals/run', from: "if (!sameHold(record, runs, rule)) return final(", to: "if (!sameHold(record, runs, rule) || runs.every((r) => r.decision.outcome !== 'hold')) return final(", found: /approved call runs once/ },
+  { name: 'record: an approved run starts without its approval', file: 'approvals/run', from: 'evidence: input.parts.evidence,', to: 'evidence: [],', found: /leaves its records and no other/ },
+  { name: 'record: a run ends twice', file: 'pipeline/reserve', from: '[record(got.value, next)]), ...(added?.evidence ?? [])];', to: '[record(got.value, next)]), ...(added?.evidence ?? []), ...(added?.evidence ?? [])];', found: /leaves its records and no other/ },
+  { name: 'holds: one more may wait than the limit', file: 'holds/admit', from: 'holds.length + 1 > limits.pendingHolds', to: 'holds.length > limits.pendingHolds', found: JUDGED },
 ];
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -88,7 +116,7 @@ try {
     const text = readFileSync(path, 'utf8');
     if (text.split(from).length !== 2) throw new Error(`"${from}" is not in src/${file}.ts exactly once: bring the fault "${name}" up to date`);
     writeFileSync(path, text.replace(from, () => to));
-    const target = file.startsWith('transport/') ? 'raw' : 'approver';
+    const target = file.startsWith('transport/') ? 'raw' : /^approver\/|rule-ar$|queue$/.test(file) ? 'approver' : 'gate';
     const { status, stderr } = spawnSync(process.execPath, ['--import', 'tsx', 'test/fuzz/run.ts', '--target', target, '--quiet'], { cwd: copy, encoding: 'utf8', maxBuffer: 1 << 28 });
     writeFileSync(path, text);
     const ok = status === 1 && found.test(/^rule: (.*)$/m.exec(stderr)?.[1] ?? '');

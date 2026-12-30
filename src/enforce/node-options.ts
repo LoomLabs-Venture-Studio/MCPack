@@ -7,8 +7,10 @@
  * `--openssl-config`, `--snapshot-blob`, `--experimental-sea-config`, the inspector, and every option not listed here,
  * Node's underscore spelling (`--max_old_space_size`) and a negation (`--no-enable-source-maps`) included.
  *
- * Every listed option is on Node 22.13 and 22.23.3 (checked by running it, 2026-12-16; the test does it again on the
- * Node it runs on). Node itself refuses the `--x v` spelling of its three V8 options (`--max-old-space-size`,
+ * Every listed option but `--disable-sigusr1` is on Node 22.13 and 22.23.3 (checked by running it, 2026-12-16; the test
+ * does it again on the Node it runs on). `--disable-sigusr1` stops Node opening its debugger when the process gets
+ * `SIGUSR1`; Node has it from 22.14.0 and 23.7.0 (Node's CLI reference), and it is refused where the Node doesn't
+ * have it ({@link knowsDisableSigusr1}). Node itself refuses the `--x v` spelling of its three V8 options (`--max-old-space-size`,
  * `--max-semi-space-size`, `--stack-size`: `bad option`, exit 9), so a command written that way never starts.
  *
  * @since v2.0 (Phase 21)
@@ -31,6 +33,7 @@ export const NODE_OPTION_ALLOW_LIST: readonly string[] = Object.freeze([
   '--stack-size=<n>',
   '--unhandled-rejections=<mode>',
   '--title=<text>',
+  '--disable-sigusr1',
   '--',
 ]);
 
@@ -42,6 +45,19 @@ const FLAGS: ReadonlySet<string> = new Set([
   '--trace-warnings',
   '--trace-uncaught',
 ]);
+
+/**
+ * Whether Node `version` (as `process.versions.node` words it) has `--disable-sigusr1`: 22.14.0 and later in the 22
+ * line, 23.7.0 and later, and every later major (Node's CLI reference, "added in").
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function knowsDisableSigusr1(version: string): boolean {
+  const [major = 0, minor = 0] = version.split('.').map((part) => Number.parseInt(part, 10));
+  if (major === 22) return minor >= 14;
+  if (major === 23) return minor >= 7;
+  return major > 23;
+}
 
 /** Node's `--unhandled-rejections` modes (Node 22). */
 const REJECTION_MODES: ReadonlySet<string> = new Set(['throw', 'strict', 'warn', 'none', 'warn-with-error-code']);
@@ -87,23 +103,28 @@ function shown(element: string, next?: string): string {
 export type NodeOptionsScan =
   | { readonly kind: 'script'; readonly index: number }
   | { readonly kind: 'none' }
-  | { readonly kind: 'refused'; readonly option: string };
+  | { readonly kind: 'refused'; readonly option: string; readonly why?: string };
 
 /**
  * Scan `args` from `from` the way Node reads its options: up to the first element that doesn't start with `-`, or past
  * `--`. Every option must be on {@link NODE_OPTION_ALLOW_LIST}: a flag exactly as listed; a value option as `--x=v` or
  * as `--x` followed by `v`, the value one Node would take (not empty, not starting with `-`, which Node reads as a
  * missing value) and of the listed kind. A short flag (`-e`, `-r`, `-pe`) and `-` alone (a script read from stdin) are
- * never on it.
+ * never on it. `version` is the Node the options are judged by: this process's, also for a Node upstream (MCPack doesn't
+ * run another Node to ask it).
  *
  * @since v2.0 (Phase 21)
  */
-export function scanNodeOptions(args: readonly string[], from = 0): NodeOptionsScan {
+export function scanNodeOptions(args: readonly string[], from = 0, version: string = process.versions.node): NodeOptionsScan {
   for (let index = from; index < args.length; index++) {
     const element = args[index] as string;
     if (element === '--') return index + 1 < args.length ? { kind: 'script', index: index + 1 } : { kind: 'none' };
     if (!element.startsWith('-')) return { kind: 'script', index };
     if (FLAGS.has(element)) continue;
+    if (element === '--disable-sigusr1') {
+      if (knowsDisableSigusr1(version)) continue;
+      return { kind: 'refused', option: element, why: `Node ${version} doesn't have it (it is in Node 22.14.0, 23.7.0 and later)` };
+    }
     const equals = element.indexOf('=');
     if (equals > 2) {
       const valid = VALUES.get(element.slice(0, equals));

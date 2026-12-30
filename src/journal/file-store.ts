@@ -118,7 +118,7 @@ import { fstatSync, readFileSync, statSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { canonicalise } from '../canonical.js';
-import type { GateMode } from '../contracts.js';
+import type { GateMode, StartEvidence } from '../contracts.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
 import { isFencedBatch } from '../evidence/buffer.js';
@@ -283,10 +283,10 @@ export function clockResetIn(records: readonly JournalRecord[]): number | undefi
 
 /**
  * Gate records the journal writes itself (a deployment's first checkpoint, a
- * repaired tail's gap, later switches and compaction): never committed by a
+ * repaired tail's gap, later switches and compaction, a proxy copy's start): never committed by a
  * caller, so never keyed state; {@link FileStateStore.readAfter} has them.
  */
-const JOURNAL_PHASES: ReadonlySet<string> = new Set(['checkpoint', 'gap', 'alarm_gap']);
+const JOURNAL_PHASES: ReadonlySet<string> = new Set(['checkpoint', 'gap', 'alarm_gap', 'start']);
 
 /** Evidence phases that decide (red team RT-15): an approver decision, a dead-letter action, the sweep's expiry. */
 const DECIDING_PHASES: ReadonlySet<string> = new Set(['approval', 'dead_letter', 'expired']);
@@ -308,6 +308,11 @@ export interface WriterIdentity {
    * ran no check would: `{ checked: false, failed: [] }` in watch, `{ checked: true, failed: [] }` in enforce.
    */
   readonly enforcement?: { readonly checked: boolean; readonly failed: readonly string[] };
+  /**
+   * Proxy mode (21D): the tool servers this copy started itself and the statements its operator gave, for the `start`
+   * evidence record written in one batch with the `writer` record. Without it (build and wrap mode) none is written.
+   */
+  readonly start?: Pick<StartEvidence, 'stdioServers' | 'declaration'>;
 }
 
 /** @since v2.0 (Phase 19) */
@@ -510,7 +515,7 @@ export interface FileStateStore extends StateStore {
    * when the retired key IDs don't fit their record: that one has no longer frame.
    */
   switchBytes(carried: Readonly<Record<string, HashSetting>> | null): number;
-  /** The switch's last step: this copy's `writer` record, once the announcement is acknowledged. */
+  /** The switch's last step: this copy's `writer` record, with its `start` record in proxy mode, once the announcement is acknowledged. */
   writeWriterRecord(): Promise<void>;
 }
 
@@ -1302,6 +1307,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         if (item.kind === 'state') {
           unchained = { kind: 'state', key: item.key, value: item.value };
         } else if (item.kind === 'evidence') {
+          // A copy's start is this store's to say (startRecordsNow), never a caller's.
+          if (item.value['phase'] === 'start') return settledBoth(conflict('record_invalid'));
           // Indexed by its own decision ID and phase, so the key survives a restart.
           if (item.key !== evidenceKey(item.value as unknown as EvidenceRecord)) return settledBoth(conflict('record_invalid'));
           const probe = { v: 0, kind: 'evidence', record: { ...item.value, seq: 1, prev: zero, evidenceSeq: 1, evidencePrev: zero, hash: zero } };
@@ -1913,20 +1920,29 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     log(keptFileSetAsideLine(`${KEPT_FILE}-${ms}`));
   };
 
-  /** This copy's `writer` record (§2.3; ADR-001 §4.7 item 10). */
-  const writerRecordNow = (now: number): UnchainedRecord => ({
-    kind: 'writer',
-    ts: now,
-    writer: writerNumber!,
-    writerId: `wr_${randomId()}`,
-    generation: identity.generation,
-    fingerprint: identity.fingerprint,
-    manifest: identity.manifest,
-    mode: identity.mode,
-    enforcement: identity.enforcement ?? { checked: identity.mode === 'enforce', failed: [] },
-    mcpack: mcpackVersion(),
-    node: process.version,
-  });
+  /**
+   * What says that this copy started, always in one batch: its `writer` record (§2.3; ADR-001 §4.7 item 10) and, in
+   * proxy mode, the `start` evidence record under the same ID (21D), so neither is ever there without the other.
+   */
+  const startRecordsNow = (now: number): readonly UnchainedRecord[] => {
+    const writerId = `wr_${randomId()}`;
+    const writerRecord: UnchainedRecord = {
+      kind: 'writer',
+      ts: now,
+      writer: writerNumber!,
+      writerId,
+      generation: identity.generation,
+      fingerprint: identity.fingerprint,
+      manifest: identity.manifest,
+      mode: identity.mode,
+      enforcement: identity.enforcement ?? { checked: identity.mode === 'enforce', failed: [] },
+      mcpack: mcpackVersion(),
+      node: process.version,
+    };
+    if (identity.start === undefined) return [writerRecord];
+    const start: StartEvidence = { mode: identity.mode, generation: identity.generation, ...identity.start };
+    return [{ kind: 'evidence', record: buildGateEvidence({ ts: now, phase: 'start', decisionId: writerId, policyHash: options.policyHash, start }) }, writerRecord];
+  };
 
   /** The recovered state, for {@link FileStoreOptions.checkState}: under the write lock nothing is newer. */
   const recovered: Pick<StateStore, 'get' | 'scan'> = {
@@ -2056,7 +2072,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         },
       });
 
-      // The startup batch: the first checkpoint, a gap, what a truncation cut with the compaction record, this copy's writer record.
+      // The startup batch: the first checkpoint, a gap, what a truncation cut with the compaction record, this copy's start and writer records.
       const now = clock.now();
       const records: UnchainedRecord[] = [];
       if (result.status === 'empty') {
@@ -2067,8 +2083,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         records.push({ kind: 'evidence', record: buildGateEvidence({ ts: now, decisionId: `gap_${randomId()}`, policyHash: options.policyHash, ...gap }) });
       }
       records.push(...lost);
-      // A startup switch writes its writer record last, once its announcement is acknowledged (ADR-004 decision 9).
-      if (!switchPending) records.push(writerRecordNow(now));
+      // A startup switch writes these last, once its announcement is acknowledged (ADR-004 decision 9).
+      if (!switchPending) records.push(...startRecordsNow(now));
       let startupFailure: EntryFailure | undefined;
       if (records.length > 0) await writer.writeLocked([
         {
@@ -2444,7 +2460,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   const writeWriterRecord = async (): Promise<void> => {
     ensureOpen();
     if (!switchPending) return;
-    await writeOwn([writerRecordNow(clock.now())], false);
+    await writeOwn(startRecordsNow(clock.now()), false);
     switchPending = false;
   };
 

@@ -260,7 +260,7 @@ sudo tee "$GATE_DIR/deployment.json" > /dev/null <<EOF
   "launcher": {
     "wrapper": "$LAUNCHER",
     "cwd": "$GATE_HOME",
-    "command": ["$NODE", "$GATE_DIR/gate.mjs"],
+    "command": ["$NODE", "--disable-sigusr1", "$GATE_DIR/gate.mjs"],
     "env": { "PATH": "$NODE_DIR/bin:/usr/bin:/bin", "HOME": "$GATE_HOME" }
   }
 }
@@ -272,7 +272,7 @@ Success prints that JSON with your leg's paths. `windowsSideTrusted` is `true` o
 
 ### Step 7. The launcher
 
-The reference launcher of [the enforce page](enforce-mode.md#the-launcher), with this leg's paths. Write it to a staging file first, then install it as root:
+The reference launcher of [the enforce page](enforce-mode.md#the-launcher), with this leg's paths (`--disable-sigusr1` needs Node 22.14.0 or later; on 22.13 take it out here and in step 6). Write it to a staging file first, then install it as root:
 
 ```bash
 cat > "$WORK/mcpack-gate-launcher" <<EOF
@@ -282,7 +282,7 @@ cat > "$WORK/mcpack-gate-launcher" <<EOF
 exec /usr/bin/env -i PATH=$NODE_DIR/bin:/usr/bin:/bin HOME=$GATE_HOME /bin/sh -c '
 umask 077
 cd $GATE_HOME || exit 1
-exec /usr/bin/env -u OLDPWD -u PWD -u SHLVL $NODE $GATE_DIR/gate.mjs'
+exec /usr/bin/env -u OLDPWD -u PWD -u SHLVL $NODE --disable-sigusr1 $GATE_DIR/gate.mjs'
 EOF
 sudo install -o root -g "$ROOT_GROUP" -m 0755 "$WORK/mcpack-gate-launcher" "$LAUNCHER"
 as_gate "$LAUNCHER" x; echo "exit $?"

@@ -25,7 +25,10 @@
  *   exited, so its PID is gone when `close()` resolves;
  * - reports the child's own exit through `onclose`, once, after the rest of
  *   its output has been read (bounded by the close grace, in case another
- *   process still holds its stdout).
+ *   process still holds its stdout);
+ * - writes nothing more once the child has gone (21D; {@link UpstreamStdioTransport.gone}):
+ *   {@link UpstreamGoneError} says that a message was never written, and
+ *   nothing else does.
  *
  * @since v2.0 (Phase 18)
  */
@@ -90,6 +93,11 @@ export interface UpstreamStdioOptions {
   readonly closeGraceMs?: number;
   /** Default {@link UPSTREAM_TERM_GRACE_MS}. */
   readonly termGraceMs?: number;
+  /**
+   * Told once, when the child has gone and `close()` wasn't called: true when it exited, false when it no longer takes
+   * messages for another reason (a write to it failed, or it sent a message over the limit and is being stopped).
+   */
+  readonly onGone?: (exited: boolean) => void;
 }
 
 /**
@@ -106,6 +114,19 @@ export class UpstreamStartError extends Error {
     super(`MCPack: the upstream could not be started${code === undefined ? '' : ` (${code})`}.`);
     this.name = 'UpstreamStartError';
     this.code = code;
+  }
+}
+
+/**
+ * The child had gone before the message was written, so it got no byte of it. Its own class, so that nothing else is
+ * taken for it: a failed write, the SDK's "Not connected" and a lost answer don't say what the child got.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export class UpstreamGoneError extends Error {
+  constructor() {
+    super('MCPack: the upstream is not connected.');
+    this.name = 'UpstreamGoneError';
   }
 }
 
@@ -137,6 +158,7 @@ export class UpstreamStdioTransport implements Transport {
   private exited: Promise<void> = Promise.resolve();
   private closing: Promise<void> | undefined;
   private finished = false;
+  private goneTold = false;
   /** Set once the child exited by itself, until its output ends. */
   private outputTimer: NodeJS.Timeout | undefined;
   /** The current message's bytes are `line[0, size)`. */
@@ -156,6 +178,17 @@ export class UpstreamStdioTransport implements Transport {
    */
   get pid(): number | undefined {
     return this.running ? this.child?.pid : undefined;
+  }
+
+  /**
+   * Nothing more is written to the child: it isn't running, it is being stopped, or a write to it has failed (also when
+   * it runs on with its stdin closed). Once started and gone, it stays gone. What was written before may still be answered.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  get gone(): boolean {
+    // Node's `writable` is false from the first failed write on, before that write's callback runs.
+    return !this.running || this.closing !== undefined || this.finished || this.child?.stdin?.writable !== true;
   }
 
   /**
@@ -195,6 +228,7 @@ export class UpstreamStdioTransport implements Transport {
         this.exited = new Promise<void>((done) => {
           child.once('exit', () => {
             this.running = false;
+            this.tellGone(true);
             done();
           });
         });
@@ -202,21 +236,24 @@ export class UpstreamStdioTransport implements Transport {
         resolve();
       });
       // Writing to a child that has gone is an EPIPE here: reported, never an uncaught error.
-      child.stdin?.on('error', this.onChildError);
+      child.stdin?.on('error', (error: Error) => {
+        this.tellGone(false);
+        this.onChildError(error);
+      });
       child.stdout?.on('data', this.onData);
       child.stdout?.on('error', this.onChildError);
       child.once('close', () => this.finish());
     });
   }
 
-  /** Writes one message as a single line; resolves once it has been handed to the child's stdin. */
+  /**
+   * Writes one message as a single line; resolves once it has been handed to the child's stdin. Rejects with
+   * {@link UpstreamGoneError} if nothing was written, and only then: from `write` on, the child may have the message.
+   */
   async send(message: JSONRPCMessage): Promise<void> {
-    const stdin = this.child?.stdin;
-    if (!this.running || this.closing !== undefined || this.finished || stdin === null || stdin === undefined) {
-      throw new Error('MCPack: the upstream is not connected.');
-    }
+    if (this.gone) throw new UpstreamGoneError();
     await new Promise<void>((resolve, reject) => {
-      stdin.write(serializeMessage(message), (error) => (error ? reject(error) : resolve()));
+      this.child!.stdin!.write(serializeMessage(message), (error) => (error ? reject(error) : resolve()));
     });
   }
 
@@ -275,6 +312,13 @@ export class UpstreamStdioTransport implements Transport {
     this.outputTimer.unref();
   }
 
+  /** The child has gone and nobody asked it to: said once ({@link UpstreamStdioOptions.onGone}). */
+  private tellGone(exited: boolean): void {
+    if (this.goneTold || this.closing !== undefined) return;
+    this.goneTold = true;
+    this.options.onGone?.(exited);
+  }
+
   /** The transport is over: drop any partial message and call `onclose` once. */
   private finish(): void {
     if (this.finished) return;
@@ -308,6 +352,7 @@ export class UpstreamStdioTransport implements Transport {
     if (needed > this.maxMessageBytes) {
       this.discard();
       this.reportError(new Error(`MCPack: the upstream sent a message over ${this.maxMessageBytes} bytes; closing it.`));
+      this.tellGone(false);
       void this.close();
       return false;
     }

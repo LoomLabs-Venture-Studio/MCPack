@@ -32,13 +32,13 @@ export function serverIdOf(name: string): string | undefined {
 
 /**
  * Why no tool of `upstream` may be called `name`, or undefined. For a tool server this is the one check that startup
- * and `manifestToolPins` share. Fixed words, but for the ID: never the name, which is the server's own text.
+ * and `manifestToolPins` share, and what the manifest reader holds each pin to. Fixed words, but for the ID: never the
+ * name, which is the server's own text. `most` is the longest full name, in bytes.
  */
-export function toolNameProblem(upstream: string, name: string): string | undefined {
+export function toolNameProblem(upstream: string, name: string, most: number = PERSISTED_LIMITS.toolNameBytes): string | undefined {
   const server = isServerId(upstream);
   if (name === '') return 'must be a non-empty string, but it is an empty string';
   if (hasLoneSurrogate(name)) return 'has a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses';
-  const most = PERSISTED_LIMITS.toolNameBytes;
   if (Buffer.byteLength(fullToolName(upstream, name), 'utf8') > most) {
     return `is longer than ${most} bytes in UTF-8${server ? ` with ${q(`${upstream}.`)} in front` : ''}, the most a tool name may be`;
   }

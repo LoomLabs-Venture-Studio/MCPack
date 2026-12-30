@@ -26,11 +26,9 @@ const MAX_LIMIT = 10;
  *   - finite number: clamped to MAX_LIMIT=10 (v1.0 contract — keeps the
  *     user-facing slice bounded for callers that pass a user-supplied limit).
  *   - `Infinity` (sentinel): explicit opt-out of the cap — returns the FULL
- *     ranked list of score>0 entries. Used by Phase 8's
- *     `scoreAndRankKeywordWithRoleAfter` rank-then-filter path so that role
- *     filtering can be applied AFTER ranking against the full surface
- *     (REQ-v11-role-filter-after-rank). Without this opt-out, callers passing
- *     `Infinity` would silently get top-10 only — see CR-01 fix.
+ *     ranked list of score>0 entries. The engine uses it and applies its own
+ *     limit (src/core.ts). Without this opt-out, callers passing `Infinity`
+ *     would silently get top-10 only.
  *
  * @param query - Search query string (case-insensitive)
  * @param index - Tool index entries to search
@@ -42,10 +40,9 @@ export function scoreAndRank(
   index: ToolIndexEntry[],
   limit?: number,
 ): ToolIndexEntry[] {
-  // Resolve effective limit. `Infinity` is a sentinel for "rank the full
-  // surface; the caller will slice after applying role filter" — required by
-  // the rank-then-filter pivot in src/core.ts (CR-01 fix). Any finite
-  // user-supplied limit remains clamped to MAX_LIMIT=10 (v1.0 contract).
+  // Resolve effective limit. `Infinity` is a sentinel for "rank everything
+  // given; the caller slices". Any finite user-supplied limit remains clamped
+  // to MAX_LIMIT=10 (v1.0 contract).
   const effectiveLimit =
     limit === Infinity
       ? Number.POSITIVE_INFINITY

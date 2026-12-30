@@ -1103,7 +1103,7 @@ describe('batches: seq continuity, header time, record numbering, atomicity', ()
 describe("19-05's evidence record union chains and verifies as built", () => {
   it('caller and gate records from the evidence builders, with the hex policy hash, round-trip and verify', () => {
     expect(EVIDENCE_PHASES).toEqual([...CALLER_PHASES, ...GATE_PHASES]);
-    expect(EVIDENCE_PHASES).toHaveLength(13);
+    expect(EVIDENCE_PHASES).toHaveLength(14);
     const policy = policyHash(null);
     expect(policy).toMatch(/^sha384:[0-9a-f]{96}$/);
     const caller = (extra: Partial<CallerEvidenceInput>): EvidenceRecord =>
@@ -1244,6 +1244,7 @@ describe('§3 evidence shape: every common field required; caller and gate field
     gap: { v: 0, ts: T0, phase: 'gap', decisionId: 'gap_s', policyHash: POLICY_HASH, cause: 'torn_tail' },
     alarm_gap: { v: 0, ts: T0, phase: 'alarm_gap', decisionId: 'gap_a', policyHash: POLICY_HASH, unverifiable: { fromSeq: 3, throughSeq: 9 } },
     clock: { v: 0, ts: T0, phase: 'clock', decisionId: 'clk_s', policyHash: POLICY_HASH, clock: { event: 'raised', wall: T0, highWater: T0 + 9000, stepMs: 9000 } },
+    start: { v: 0, ts: T0, phase: 'start', decisionId: 'wr_s', policyHash: POLICY_HASH, start: { mode: 'enforce', generation: 7, stdioServers: ['files'], declaration: ['stdioServersTrustedAsGate'] } },
   };
   const GAP = GATES['gap'] as Record<string, unknown>;
 
@@ -1418,6 +1419,19 @@ describe('§3 evidence shape: every common field required; caller and gate field
       expect(shapeOf({ ...clock, clock: value })).toBe('its clock record has a missing or invalid clock event');
     }
     for (const event of ['raised', 'cleared', 'reset']) expect(shapeOf({ ...clock, clock: { event, wall: T0, highWater: T0, stepMs: 0 } })).toBe('ok');
+    const start = GATES['start'] as { readonly start: Record<string, unknown> };
+    for (const value of [undefined, null, 'enforce', []]) expect(shapeOf({ ...start, start: value })).toBe('its start record has a missing or invalid start');
+    const started = (change: Record<string, unknown>): Record<string, unknown> => ({ ...start, start: { ...start.start, ...change } });
+    for (const mode of [undefined, 'Enforce', true]) expect(shapeOf(started({ mode }))).toBe('its start record has a missing or unknown mode');
+    for (const generation of [undefined, '7', 1.5, -1]) expect(shapeOf(started({ generation }))).toBe('its start record has a missing or invalid generation');
+    for (const field of ['stdioServers', 'declaration']) {
+      const detail = `its start record has a missing or invalid ${field}; it must be a sorted list of names, none twice`;
+      for (const value of [undefined, null, 'files', { 0: 'files' }, [7], [''], ['b', 'a'], ['a', 'a']]) expect(shapeOf(started({ [field]: value }))).toBe(detail);
+      refusedEverywhere(started({ [field]: ['b', 'a'] }), {}, detail);
+    }
+    // Watch mode, no manifest, no server; and a statement or a member of a later version (§0.2).
+    expect(shapeOf(started({ mode: 'watch', generation: null, stdioServers: [], declaration: [] }))).toBe('ok');
+    expect(shapeOf(started({ declaration: ['aLaterStatement', 'stdioServersTrustedAsGate'], later: 1 }))).toBe('ok');
     const checkpoint = GATES['checkpoint'] as Record<string, unknown>;
     expect(shapeOf({ ...checkpoint, reason: undefined })).toBe('its checkpoint has an unknown reason');
     expect(shapeOf({ ...checkpoint, nextHash: undefined })).toBe('its checkpoint has an invalid nextHash (unknown method or key ID)');
@@ -1464,6 +1478,7 @@ describe('§3 evidence shape: every common field required; caller and gate field
       buildGateEvidence({ ts: T0, phase: 'gap', decisionId: 'gap_t', policyHash: policy, cause: 'torn_tail', lastGoodSeq: 4, discardedBytes: 10, quarantineFile: 'quarantine/torn-5-1.bin' }),
       buildGateEvidence({ ts: T0, phase: 'gap', decisionId: 'gap_a', policyHash: policy, cause: 'accepted_truncation', discarded: { fromSeq: 5, throughSeq: 9 }, quarantineFile: 'quarantine/accepted-4-1.bin' }),
       buildGateEvidence({ ts: T0, phase: 'alarm_gap', decisionId: 'gap_k', policyHash: policy, unverifiable: { fromSeq: 2, throughSeq: 8 } }),
+      buildGateEvidence({ ts: T0, phase: 'start', decisionId: 'wr_k', policyHash: policy, start: { mode: 'watch', generation: null, stdioServers: [], declaration: [] } }),
       buildClockEvidence({ clock: { event: 'raised', wall: T0, highWater: T0 + 9000, stepMs: 9000 }, policyHash: policy }),
       buildClockEvidence({ clock: { event: 'cleared', wall: T0 + 9000, highWater: T0 + 9000, stepMs: 0 }, policyHash: policy }),
       buildClockEvidence({ clock: { event: 'reset', wall: T0, highWater: T0 + 60_000, stepMs: 60_000, expiredAtReset: 2 }, policyHash: policy }),

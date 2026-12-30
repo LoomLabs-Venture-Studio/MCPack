@@ -151,7 +151,8 @@ export const PROXY_FIXTURES = dirname(fileURLToPath(import.meta.url));
 
 /**
  * A valid `config.enforce`: the launcher block with absolute fixtures, `upstreamCode` naming the proxy fixtures'
- * directory (21A-13b; judged only in a proxy deployment), and the five declaration statements `true`.
+ * directory (21A-13b; judged only in a proxy deployment), and the declaration statements `true`: the five, and 21D's
+ * confirmation of a tool server the gate starts itself (needed only in a proxy deployment with one).
  */
 export function enforceFixture(): EnforceConfig {
   return {
@@ -168,6 +169,7 @@ export function enforceFixture(): EnforceConfig {
       startedOnlyThroughLauncher: true,
       toolsCannotActAsGateUser: true,
       approvalsFromElsewhere: true,
+      stdioServersTrustedAsGate: true,
     },
   };
 }

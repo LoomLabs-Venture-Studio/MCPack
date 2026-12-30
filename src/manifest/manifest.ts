@@ -315,7 +315,9 @@ function locateKey(text: string): { readonly path: string; readonly key: string;
  *   generation; a known evidence profile; a version of 1 to 64 printable
  *   ASCII characters per known hook; a rulebook object or `null`; and tool
  *   entries with a name, an upstream ID and two `sha384:<hex>` digests, each
- *   (upstream, name) once.
+ *   (upstream, name) once;
+ * - a tool entry that no gate can serve: an upstream ID MCPack keeps, or a name
+ *   that `toolNameProblem` refuses.
  *
  * The rulebook's own rules are checked later, against the served tools and
  * roles (`normaliseRulebook`).
@@ -429,6 +431,12 @@ export function parseManifest(bytes: Uint8Array, where: string): { readonly mani
         `must be "local" (build mode), "wrap" (wrap mode) or the proxy upstream's ID, but it is ${describeValue(entry.upstream)}`,
       );
     }
+    // A pin that no gate can serve. Under `local` and `wrap` a name over 128 bytes isn't one: build and wrap mode serve it.
+    if (isServerId(entry.upstream) && isKeptUpstreamId(entry.upstream)) {
+      read.fail(`${path}.upstream`, `can't be ${q(entry.upstream)}: ${KEPT_UPSTREAM_IDS_TEXT}`);
+    }
+    const problem = toolNameProblem(entry.upstream, entry.name, isServerId(entry.upstream) ? undefined : Infinity);
+    if (problem !== undefined) read.fail(`${path}.name`, problem);
     for (const field of ['inputSchema', 'description'] as const) {
       if (typeof entry[field] !== 'string' || !SHA384_DIGEST.test(entry[field])) {
         read.fail(`${path}.${field}`, `must be a sha384 digest (sha384: and 96 lowercase hex digits), but it is ${describeValue(entry[field])}`);

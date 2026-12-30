@@ -253,4 +253,5 @@ Every startup refusal throws an `Error` whose text starts with `MCPack:`.
 | Tool drift | `MCPack: tool surface drift: …` with the entry to paste or remove (above) |
 | Missing hook version | `MCPack: config.<hook> is code, so the manifest must name its version in hooks.<hook>.` |
 | Bad `config.manifest` | `MCPack: config.manifest.file must be an absolute path, …`; `MCPack: config.manifest.hash must be the manifest's hash as mcpack manifest hash prints it …` |
+| A pin that no gate can serve | `MCPack: manifest.tools[<n>].upstream can't be "…": …` for an ID MCPack keeps, or `MCPack: manifest.tools[<n>].name …` for a [name no tool may have](proxy.md#tool-names) |
 | Unreadable or malformed file | `MCPack: the manifest file "…" can't be read (ENOENT).`, `… is larger than 4 MiB …`, `… isn't valid UTF-8.`, `… isn't valid JSON (…).`, or a JSON path as above |

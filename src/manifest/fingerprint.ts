@@ -413,8 +413,9 @@ function bindingInput(route: NonNullable<ToolSource['route']>, ring: LoadedKeyRi
  * credential. So a content-key change alone changes no item's binding.
  *
  * An item's binding is the outer digest, under the same key, of `{ v: 2, upstreams: [{ id, binding }] }`, sorted by ID, of
- * the servers its tools' names say (`serverIdOf`). The IDs are in it: without them, two servers that swap addresses would
- * give the same set. `served` are the names of the tools this copy serves: those without a server's ID are its own tools.
+ * the servers its tools' names say (`serverIdOf`). The IDs are in it so that an item says whose binding it has; with the
+ * list sorted by ID, a swap of two servers' addresses differs without them too. `served` are the names of the tools this
+ * copy serves: those without a server's ID are its own tools.
  *
  * @since v2.0 (Phase 21)
  */
