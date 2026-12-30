@@ -58,6 +58,8 @@ import {
   tearingSinks,
   numberAloneSinks,
   topOnlySinks,
+  retryAcceptingSinks,
+  positionMovingSinks,
   overwritingSinks,
   storingThenRejectingSinks,
   tooHighSinks,
@@ -437,18 +439,21 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
     // 20-RV-8: O3 reads back in order, unsorted.
     ['reverses a batch whose records carry an unknown field', probeReorderingSinks, ['O3', 'O4']],
     // O2 asserts "and O1 holds", so a sink that reorders fails both; so does every check that reads back what it wrote.
-    ['reorders each batch', reorderingSinks, ['I4', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
+    ['reorders each batch', reorderingSinks, ['I4', 'I6', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
     // #6: replays and overlaps, read back in order, unchanged, and through verifyEvidenceChain.
     ['moves a replayed record to the end', replayReorderingSinks, ['I4']],
     ['changes the records of a batch that overlaps what it holds', overlapChangingSinks, ['I4', 'S3']],
     ['answers {} under an already-aborted signal', emptyAnswerOnAbortSinks, ['S1']],
     ['moves a replayed record to the end and answers {} under an aborted signal (the review\'s)', reorderingEmptyAnswerSinks, ['I4', 'S1']],
     // I5: what it acknowledges must be held with every record before it.
-    ['holds all of a batch but its second record, and acknowledges the batch', gapSinks, ['I4', 'I5', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
+    ['holds all of a batch but its second record, and acknowledges the batch', gapSinks, ['I4', 'I5', 'I6', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
     // §9.4 rule 3: a record is a replay only if it is the record held under its number.
     ['skips a held number without comparing the record', numberAloneSinks, ['I6']],
     // After an accepted truncation or a restored backup, small batches arrive below the highest number held.
     ['compares records only in a batch that reaches its highest number', topOnlySinks, ['I6']],
+    // The drain sends a rejected batch again, and then the journal goes on.
+    ['rejects another record once and takes the same batch again', retryAcceptingSinks, ['I6']],
+    ['moves its position on a batch it rejected', positionMovingSinks, ['I6']],
     ['replaces what it holds under a number with what it is sent', overwritingSinks, ['I6']],
     ['stores the new records of a batch, then rejects it for another record under a held number', storingThenRejectingSinks, ['I6']],
     ['drops a field it does not know', droppingSinks, ['O3', 'O4']],
@@ -458,9 +463,9 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
     ['drops a batch of one record of a phase it does not know', loneUnknownDroppingSinks, ['O4']],
     ['keeps its records in ts order', byTsSinks, ['O2']],
     // A sink that loses text: every check that reads back finds records changed, failing verifyEvidenceChain.
-    ['stores text through an ASCII-only encoding', asciiSinks, ['I4', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
-    ['stores no character outside the BMP (utf8mb3)', bmpOnlySinks, ['I4', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
-    ['keeps at most 4,096 characters of a text field', fieldCuttingSinks, ['I4', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
+    ['stores text through an ASCII-only encoding', asciiSinks, ['I4', 'I6', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
+    ['stores no character outside the BMP (utf8mb3)', bmpOnlySinks, ['I4', 'I6', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
+    ['keeps at most 4,096 characters of a text field', fieldCuttingSinks, ['I4', 'I6', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
     ['ignores an already-aborted signal and acknowledges', abortIgnoringSinks, ['S1']],
     ['leaves a torn record after an abort', tearingSinks, ['S2']],
     ['acknowledges while its storage is down', downAckingSinks, ['S3']],
@@ -490,10 +495,12 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
   it('I6 says what to do', async () => {
     const i6 = async (h: SinkHarness): Promise<string | undefined> => result(await checkEvidenceSink(h.open, hooks(h)), 'I6').message;
     const skips = await i6(numberAloneSinks());
-    expect(skips).toMatch(/^6 of 6 writes with another record under a held number resolved \(first: other records, by the instance that wrote\): compare each record's hash/);
+    expect(skips).toMatch(/^12 of 12 writes with another record under a held number resolved \(first: other records, by the instance that wrote\): compare each record's hash/);
     expect(skips).toMatch(/readBack changed \(16 values before, 24 after\): a batch with another record under a held number must store, replace and remove nothing$/);
-    expect(await i6(overwritingSinks())).toContain('6 of 6 writes with another record under a held number resolved');
-    expect(await i6(topOnlySinks())).toMatch(/^2 of 6 writes with another record under a held number resolved \(first: other records below the highest number held, by the instance that wrote\): /);
+    expect(await i6(overwritingSinks())).toContain('12 of 12 writes with another record under a held number resolved');
+    expect(await i6(topOnlySinks())).toMatch(/^4 of 12 writes with another record under a held number resolved \(first: other records below the highest number held, by the instance that wrote\): /);
+    expect(await i6(retryAcceptingSinks())).toMatch(/^6 of 12 writes with another record under a held number resolved \(first: other records, sent again, by the instance that wrote\): /);
+    expect(await i6(positionMovingSinks())).toBe('8 of 24 records are missing from readBack; first: evidenceSeq 17');
     expect(await i6(storingThenRejectingSinks())).toBe('readBack changed (16 values before, 24 after): a batch with another record under a held number must store, replace and remove nothing');
   }, SUITE_MS);
 

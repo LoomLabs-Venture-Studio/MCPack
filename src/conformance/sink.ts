@@ -619,8 +619,10 @@ async function neverAhead(run: CheckRun, records: readonly EvidenceWireRecord[])
  * I6: under numbers the storage holds, another record is refused (docs/contracts.md §9.4 rule 3). The storage holds
  * the first 16 records; `other` has the same numbers in another chain. Through the instance that wrote and through a
  * new one, a batch of `other`'s records, one that starts with true replays and goes on with `other`'s to new numbers,
- * and one of `other`'s wholly below the highest number held, must each reject (any rejection counts). readBack is then what it was, and the true batch is acknowledged
- * as before, after which readBack is still what it was.
+ * and one of `other`'s wholly below the highest number held, must each reject, and reject again when sent a second
+ * time, as the drain sends a rejected batch again (any rejection counts). readBack is then what it was, and the true
+ * batch is acknowledged as before, after which readBack is still what it was. Then the true records that follow are
+ * written: a rejected batch must have moved nothing, so readBack is exactly all of them.
  */
 async function otherRecord(run: CheckRun, records: readonly EvidenceWireRecord[], other: readonly EvidenceWireRecord[]): Promise<CheckOutcome> {
   const writer = await run.open();
@@ -649,18 +651,25 @@ async function otherRecord(run: CheckRun, records: readonly EvidenceWireRecord[]
   const resolved: string[] = [];
   for (const [who, sink] of [['the instance that wrote', writer], ['a new instance', added]] as const) {
     for (const [what, batch] of batches) {
-      if (!(await run.write(sink, batch)).threw) resolved.push(`${what}, by ${who}`);
+      for (const sent of [what, `${what}, sent again`]) {
+        if (!(await run.write(sink, batch)).threw) resolved.push(`${sent}, by ${who}`);
+      }
     }
   }
   const accepted =
     resolved.length === 0
       ? undefined
-      : `${resolved.length} of ${2 * batches.length} writes with another record under a held number resolved (first: ${resolved[0]}): compare each record's hash with the one held under its number, and reject the whole batch when it differs or you can't tell`;
+      : `${resolved.length} of ${4 * batches.length} writes with another record under a held number resolved (first: ${resolved[0]}): compare each record's hash with the one held under its number, and reject the whole batch when it differs or you can't tell`;
   const changed = await moved();
   if (accepted !== undefined || changed !== undefined) return verdict(accepted, changed);
   const again = answered(await run.write(writer, held), 16, 'after the rejections, the true batch sent again');
   const elsewhere = answered(await run.write(added, held), 16, 'after the rejections, the true batch sent to the new instance');
-  return verdict(again, elsewhere, await moved());
+  const after = await moved();
+  if (again !== undefined || elsewhere !== undefined || after !== undefined) return verdict(again, elsewhere, after);
+  // A rejected batch moves nothing: the true records that follow are stored, not only acknowledged.
+  const next = answered(await run.write(writer, span(records, 17, RECORDS)), RECORDS, 'after the rejections, the true records that follow');
+  const back = await run.readBack();
+  return verdict(next, typeof back === 'string' ? back : exactly(back, records));
 }
 
 /** Write `records` in the batches that end at `ends`, close, and read back. */
