@@ -33,10 +33,19 @@ describe('a stdio upstream\'s tool list is read strictly', () => {
     ['duplicate-name', 'tools/list gives one tool name two different definitions.'],
     ['redefined-across-pages', 'tools/list gives one tool name two different definitions.'],
     ['twice-across-pages', 'tools/list gives one tool name twice.'],
+    ['endless', 'tools/list has more than 1,000 pages.'],
   ])(
     'mode %s refuses the start',
     async (mode, text) => {
       await expect(proxy(mode)).rejects.toThrow(`MCPack: upstream "files": ${text}`);
+    },
+    SPAWN_TIMEOUT,
+  );
+
+  it(
+    'a list of exactly 1,000 pages starts',
+    async () => {
+      await proxy('thousand-pages');
     },
     SPAWN_TIMEOUT,
   );

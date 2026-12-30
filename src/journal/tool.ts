@@ -601,7 +601,7 @@ function pinsUsage(values: Values, command: readonly string[] | undefined): stri
     if (!isManifestUpstream(values.upstream)) {
       return '--upstream must be the upstream\'s ID, as in config.upstreams[0].id: a lowercase letter, then up to 63 lowercase letters, digits, - or _';
     }
-    if (isKeptUpstreamId(values.upstream)) return `--upstream is an ID MCPack keeps: ${KEPT_UPSTREAM_IDS_TEXT}`;
+    if (isKeptUpstreamId(values.upstream)) return `--upstream can't be this ID: ${KEPT_UPSTREAM_IDS_TEXT}`;
     return timeoutUsage(values);
   }
   if (values.tools !== undefined) {
@@ -613,7 +613,7 @@ function pinsUsage(values: Values, command: readonly string[] | undefined): stri
       return '--upstream must be local (build mode), wrap (wrap mode) or a proxy upstream\'s ID: a lowercase letter, then up to 63 lowercase letters, digits, - or _';
     }
     if (values.upstream !== 'local' && values.upstream !== 'wrap' && isKeptUpstreamId(values.upstream)) {
-      return `--upstream is an ID MCPack keeps: ${KEPT_UPSTREAM_IDS_TEXT}`;
+      return `--upstream can't be this ID: ${KEPT_UPSTREAM_IDS_TEXT}`;
     }
     return undefined;
   }
@@ -623,7 +623,7 @@ function pinsUsage(values: Values, command: readonly string[] | undefined): stri
   if (!isManifestUpstream(values.upstream)) {
     return '--upstream must be the upstream\'s ID, as in config.upstreams[0].id: a lowercase letter, then up to 63 lowercase letters, digits, - or _';
   }
-  if (isKeptUpstreamId(values.upstream)) return `--upstream is an ID MCPack keeps: ${KEPT_UPSTREAM_IDS_TEXT}`;
+  if (isKeptUpstreamId(values.upstream)) return `--upstream can't be this ID: ${KEPT_UPSTREAM_IDS_TEXT}`;
   if (!(values.env ?? []).every(isEnvName)) {
     return '--env takes the name of a variable to copy from this environment ([A-Z_][A-Z0-9_]*), never its value';
   }

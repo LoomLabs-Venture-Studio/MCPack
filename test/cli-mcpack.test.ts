@@ -1588,13 +1588,13 @@ describe('BIN-8: manifest pins', () => {
     await proxyStarts('tracker', 'paged', JSON.parse(run.stdout));
   });
 
-  it('BIN-8: an upstream that never stops paging is read for proxy mode\'s 1,000 pages, as startup reads it', CHILD, async () => {
-    const run = await pinsOf('endless', ['--upstream', 'tracker', '--json']);
+  it('BIN-8: a list of exactly proxy mode\'s 1,000 pages is pinned whole and starts the proxy; a longer one is in the refusals below', CHILD, async () => {
+    const run = await pinsOf('thousand-pages', ['--upstream', 'tracker', '--json']);
     expect(run.code).toBe(MCPACK_EXIT.ok);
     const { tools } = JSON.parse(run.stdout) as { tools: { name: string }[] };
     expect(tools).toHaveLength(MAX_TOOL_LIST_PAGES);
     expect(new Set(tools.map((tool) => tool.name))).toEqual(new Set(Array.from({ length: MAX_TOOL_LIST_PAGES }, (_, i) => `tool_${i + 1}`)));
-    await proxyStarts('tracker', 'endless', tools);
+    await proxyStarts('tracker', 'thousand-pages', tools);
   });
 
   it('BIN-8: the command gets PATH and each --env variable (repeatable, set once), and nothing else of this environment', CHILD, async () => {
@@ -1617,6 +1617,7 @@ describe('BIN-8: manifest pins', () => {
     ['duplicate-name', 'upstream "tracker": tools/list gives one tool name two different definitions.'],
     ['twice-across-pages', 'upstream "tracker": tools/list gives one tool name twice.'],
     ['redefined-across-pages', 'upstream "tracker": tools/list gives one tool name two different definitions.'],
+    ['endless', 'upstream "tracker": tools/list has more than 1,000 pages.'],
     ['repeat-cursor', 'upstream "tracker": tools/list repeats a page cursor, so its list can\'t be read to the end.'],
     ['star-name', 'the upstream\'s tools can\'t be pinned: tools[5].name has a "*", which no tool name may hold; rename the tool.'],
   ])('BIN-8: an upstream in mode %s can\'t be pinned: exit 3, and it is stopped', CHILD, async (mode, message) => {

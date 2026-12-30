@@ -2734,7 +2734,7 @@ mcpack manifest pins --upstream <id> --url <https-url> [--bearer <file>] [--secr
   |---|---|
   | 0 | Printed |
   | 2 | Usage error |
-  | 3 | Something can't be pinned: a schema that isn't JSON, a duplicate or invalid name, a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list. With a command or `--url` also a repeated cursor and two different definitions for one name; with a command also one name listed twice with the same definition; with `--url` also a list over its limits, or a repeated credential |
+  | 3 | Something can't be pinned: a schema that isn't JSON, a duplicate or invalid name, a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list. With a command or `--url` also a repeated cursor and two different definitions for one name; with a command also one name listed twice with the same definition, or a list of more than 1,000 pages; with `--url` also a list over its limits, or a repeated credential |
   | 4 | The command couldn't start or didn't answer within `--timeout-ms` (default 30,000), or the `--tools` file couldn't be read. With `--url`: a file that can't be read or trusted, or a connection, certificate, redirect, HTTP status or timeout problem (an HTTP status counts before the body is looked at) |
 
 **Code helper** (main entry):

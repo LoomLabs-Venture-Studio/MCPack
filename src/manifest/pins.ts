@@ -31,6 +31,7 @@ import {
   LISTED_TWICE_TEXT,
   MAX_TOOL_LIST_PAGES,
   REPEATED_CURSOR_TEXT,
+  TOO_MANY_PAGES_TEXT,
   TWO_DEFINITIONS_TEXT,
   loadClientClass,
 } from '../backend.js';
@@ -188,8 +189,8 @@ function pageFailure(error: unknown, page: number, timeoutMs: number): Exclude<P
  * Every page of the upstream's `tools/list`, by proxy mode's rules
  * (`listAllTools` in `src/backend.ts`), so the tools are the ones startup
  * pins: each page with a raw `tools/list` request; stop on a missing or empty
- * cursor, or after `MAX_TOOL_LIST_PAGES` pages. A repeated cursor or a name
- * listed twice is refused, as at startup. Unlike wrap mode, a failed first
+ * cursor. A repeated cursor, a name listed twice or a list past
+ * `MAX_TOOL_LIST_PAGES` pages is refused, as at startup. Unlike wrap mode, a failed first
  * page is a failure, never an empty list.
  */
 async function listEveryPage(
@@ -216,6 +217,7 @@ async function listEveryPage(
     }
     if (typeof next !== 'string' || next === '') break;
     if (seenCursors.has(next)) return refuse(REPEATED_CURSOR_TEXT);
+    if (page === MAX_TOOL_LIST_PAGES - 1) return refuse(TOO_MANY_PAGES_TEXT);
     seenCursors.add(next);
     cursor = next;
   }

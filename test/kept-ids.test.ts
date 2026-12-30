@@ -49,7 +49,7 @@ describe('server IDs MCPack keeps', () => {
     for (const rest of [['--', 'no-such-command'], ['--url', 'https://tools.example.com/mcp']]) {
       const run = await cli(['manifest', 'pins', '--upstream', id, ...rest]);
       expect(run.code).toBe(MCPACK_EXIT.usage);
-      expect(run.stderr).toContain('--upstream is an ID MCPack keeps: MCPack keeps "local" and "wrap"');
+      expect(run.stderr).toContain('--upstream can\'t be this ID: MCPack keeps "local" and "wrap"');
     }
   });
 
@@ -57,7 +57,7 @@ describe('server IDs MCPack keeps', () => {
     for (const id of KEPT.filter((id) => id !== 'local' && id !== 'wrap')) {
       const run = await cli(['manifest', 'pins', '--tools', 'no-such-file', '--upstream', id]);
       expect(run.code).toBe(MCPACK_EXIT.usage);
-      expect(run.stderr).toContain('--upstream is an ID MCPack keeps');
+      expect(run.stderr).toContain('--upstream can\'t be this ID');
     }
     // Past the usage check: only the file is missing.
     for (const id of ['local', 'wrap', 'locals', 'my-mcpack']) {

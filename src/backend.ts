@@ -626,6 +626,9 @@ export const TWO_DEFINITIONS_TEXT = ': tools/list gives one tool name two differ
 /** The end of the refusal of a stdio upstream that lists one tool twice, the same both times. */
 export const LISTED_TWICE_TEXT = ': tools/list gives one tool name twice.';
 
+/** The end of the refusal of a stdio upstream whose tool list goes on past {@link MAX_TOOL_LIST_PAGES} pages. */
+export const TOO_MANY_PAGES_TEXT = `: tools/list has more than ${MAX_TOOL_LIST_PAGES.toLocaleString('en-US')} pages.`;
+
 /**
  * Read every page of the wrapped server's tools/list (v1.1.1 rules):
  * - each page with the client's raw `tools/list` request, so the client's
@@ -638,7 +641,8 @@ export const LISTED_TWICE_TEXT = ': tools/list gives one tool name twice.';
  *   throws `MCPack: tools/list page N failed: <cause>` with the cause (N1).
  *
  * With `strictFor`, a stdio upstream's ID, the list is read as an HTTP
- * upstream's is: a repeated cursor or a name listed twice refuses the start
+ * upstream's is: a repeated cursor, a name listed twice or a list past
+ * {@link MAX_TOOL_LIST_PAGES} pages refuses the start
  * (`MCPack: upstream "<id>": …`), instead of being dropped without a word.
  */
 export async function listAllTools(inner: Client, strictFor?: string): Promise<ToolDefinition[]> {
@@ -672,6 +676,7 @@ export async function listAllTools(inner: Client, strictFor?: string): Promise<T
       if (strictFor !== undefined) throw refuse(REPEATED_CURSOR_TEXT);
       break;
     }
+    if (strictFor !== undefined && page === MAX_TOOL_LIST_PAGES - 1) throw refuse(TOO_MANY_PAGES_TEXT);
     seenCursors.add(next);
     cursor = next;
   }

@@ -13,7 +13,7 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 
 - **Server IDs MCPack keeps.** `local`, `wrap`, `prototype`, `constructor` and every ID that starts with `mcpack` are refused: in the configuration, by `manifestToolPins` and by `mcpack manifest pins`. `local` and `wrap` still name MCPack's own pin sources (`--tools … --upstream local`, build and wrap mode).
 - **No `*` in names.** A role name, tool name or role entry with a `*` refuses the start, in every mode and in `manifestToolPins`. Only the value `'*'` stays: all tools.
-- **A stdio server's tool list is read as strictly as an HTTP server's.** A repeated page cursor, or one name listed twice (also on a later page), now refuses the start and `mcpack manifest pins`, instead of dropping the rest without a word.
+- **A stdio server's tool list is read as strictly as an HTTP server's.** A repeated page cursor, one name listed twice (also on a later page), or more than 1,000 pages now refuses the start and `mcpack manifest pins`, instead of dropping the rest without a word.
 
 ### Response hook and sessions (Phase 21C, in progress)
 

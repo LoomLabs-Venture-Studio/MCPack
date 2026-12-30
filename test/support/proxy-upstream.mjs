@@ -31,6 +31,7 @@
  *   `silent`:
  *   - `paged`: lists its tools over three pages (cursors `p2` and `p3`);
  *   - `endless`: every page lists one more tool and a new cursor, forever;
+ *   - `thousand-pages`: as `endless`, but page 1,000 is the last;
  *   - `env-tools`: lists one tool per variable of its own environment, named
  *     `env_<NAME>`;
  *   - `duplicate-name`: lists `echo` twice on one page;
@@ -131,9 +132,11 @@ function listPage(id, params) {
     if (cursor === 'p2') return reply(id, { tools: TOOLS.slice(2, 4), nextCursor: 'p3' });
     return reply(id, { tools: [TOOLS[4]] });
   }
-  if (mode === 'endless') {
+  if (mode === 'endless' || mode === 'thousand-pages') {
     const page = cursor === undefined ? 1 : Number(cursor.slice(1));
-    return reply(id, { tools: [{ name: `tool_${page}`, inputSchema: object({}) }], nextCursor: `c${page + 1}` });
+    const tools = [{ name: `tool_${page}`, inputSchema: object({}) }];
+    if (mode === 'thousand-pages' && page === 1000) return reply(id, { tools });
+    return reply(id, { tools, nextCursor: `c${page + 1}` });
   }
   return reply(id, { tools: listedTools() });
 }
