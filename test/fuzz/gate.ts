@@ -28,7 +28,8 @@ import type { Random } from './generate.js';
 import { check } from './model.js';
 
 const HOUR = 3_600_000;
-const START = Date.UTC(2026, 11, 8, 9);
+/** Not at the start of a minute or an hour, so what is counted in steps shows. */
+const START = Date.UTC(2026, 11, 8, 9, 7, 31, 345);
 
 // ─── The deployment's rules ────────────────────────────────────────────────────
 // Every name an agent must not learn has "canary" in it.
@@ -61,6 +62,8 @@ const CONDITIONS: Readonly<Record<'find_note' | 'refund', readonly Omit<Conditio
   ],
   refund: [{ arg: '/amount', op: 'gt', value: 9_000 }, { arg: '/invoice', op: 'in', value: ['inv-7', 'inv-8'] }, { arg: '/note', op: 'matches', value: 'urgent' }, { arg: '/note', op: 'notExists' }],
 };
+/** The one of `refund` that a scene below needs. */
+const URGENT = 2;
 interface Limits {
   readonly threshold: number;
   readonly window: number;
@@ -109,7 +112,7 @@ function rulebook(l: Limits): Rulebook {
       clerk: { tools: { refund: { calls: 1, measure: l.planMeasure } }, maxExpiresInSeconds: 7_200, aboveCapPerDay: l.above },
     },
     rollingCaps: [
-      { id: 'canary-calls', tools: ['find_note', 'mail'], windowSeconds: l.window, calls: l.calls },
+      { id: 'canary-calls', tools: ['find_note', 'mail'], windowSeconds: l.window, calls: l.calls, roles: ['agent'] },
       { id: 'canary-cents', tools: ['refund'], windowSeconds: 2 * l.window, measure: l.measure, roles: ['agent'] },
     ],
     admission: { openPlans: l.open, pendingHolds: l.pending, perMinute: 100_000, burst: 100_000, deploymentWide: 10_000 },
@@ -157,7 +160,7 @@ function generate(r: Random): GateCase {
   const threshold = r.pick([0, 4_999, 4_999, 8_191]);
   const limits: Limits = {
     threshold, window: r.pick([60, 3_600, 86_400]), mails: r.pick([1, 3, 6]), calls: r.pick([2, 3, 7]), measure: r.pick([9_973, 19_997]), planCalls: r.pick([1, 2, 5]), planMeasure: r.pick([7_919, 19_991]),
-    open: r.pick([2, 32, 32]), pending: r.pick([1, 2, 32]), above: r.pick([1, 3]), forward: r.chance(0.5), cap: r.chance(0.7), deny: r.list(0, 2, () => r.int(16)), hold: r.list(0, 2, () => r.int(16)),
+    open: r.pick([2, 32, 32]), pending: r.pick([1, 2, 32]), above: r.pick([1, 3]), forward: r.chance(0.5), cap: r.chance(0.7), deny: r.list(0, 2, () => r.int(16)), hold: r.chance(0.3) ? [r.int(16), URGENT] : r.list(0, 2, () => r.int(16)),
   };
   let plans = 0;
   /** A limit, or next to it. */
@@ -203,6 +206,14 @@ function generate(r: Random): GateCase {
     args = [...new Map(args.map((one) => [one[0], one])).values()];
     return { who, tool, nested: tool === 'search_tools' || tool === 'call_tool' || r.chance(0.4), args: r.chance(0.99) ? members(args) : r.pick(['[]', '7', '"x"']), meta: r.chance(0.8) ? [] : r.list(1, 4, () => r.int(META.length)) };
   };
+  /** One call is held, others use what it needs, then it is approved and asked for. */
+  const scene = (): Step[] => {
+    const who = r.int(3);
+    const one = (tool: string, args: string): Step => ({ together: [{ who, tool, nested: false, args, meta: [] }] });
+    const refund = (note: string): Step => one('refund', `{"invoice":"inv-7","amount":${(threshold >> 1) + r.int(2)},"plan_handle":"{p${who}}"${note}}`);
+    const [held, use] = r.chance(0.6) ? [refund(',"note":"urgent"'), refund('')] : [one('mail', list(r.list(4, 7, () => quoted(r.pick(PEOPLE.slice(0, 3))))).replace(/.*/s, '{"to":$&}')), one('find_note', '{"q":"x"}')];
+    return [held, ...r.list(1, 3, () => use), { decide: 0, plan: false, approve: true }, one('refund', '{"hold_id":"{h0}"}')];
+  };
   const steps: Step[] = WHO.map((_, who) => ({ together: [plan(who, who < 3)] }));
   const asker = (): number => r.pick([0, 0, 0, 1, 1, 2, 3]);
   steps.push(...r.list(5, 14, (): Step => {
@@ -218,6 +229,7 @@ function generate(r: Random): GateCase {
     // Or the same call a few times in a row, up to a cap and over it.
     return { together: [first, ...more] };
   }).flatMap((step) => (Object.hasOwn(step, 'together') && r.chance(0.35) ? Array<Step>(r.pick([2, 3])).fill(step) : [step])));
+  if (r.chance(0.3)) steps.splice(WHO.length + r.int(steps.length - WHO.length + 1), 0, ...scene());
   return { limits, steps };
 }
 
@@ -468,7 +480,7 @@ async function decide(s: State, { decide: n, plan, approve }: Extract<Step, { de
     check(ran.length === 0, 'the approval of a plan runs nothing', ran);
     return { ...s, plans: s.plans.map((other) => (other === one ? { ...one, status: approve ? 'approved' : 'denied' } : other)) };
   }
-  const { runs, args, after } = onApproval(s, world.setup, one);
+  const { runs, secret, args, after } = onApproval(s, world.setup, one);
   const must = approve ? runs : false;
   check(ran.length === (must ?? ran.length > 0 ? 1 : 0), 'an approved call runs once, if the rules still allow it', { hold: one, ran, must, records });
   check(ran.every((got) => got.holdId === id && got.tool === one.tool && got.owner === one.by.owner && got.meta === undefined && plain(got.args) === plain(args)), 'an approved call runs with what was approved', { hold: one, ran });
@@ -477,7 +489,7 @@ async function decide(s: State, { decide: n, plan, approve }: Extract<Step, { de
   if (ran.length > 0) world.claimed.add(first);
   arrivals([]);
   const status = !approve ? 'denied' : ran.length === 0 ? 'refused' : fails(args!) && world.setup.book.tools[one.tool]!.sideEffects !== 'none' ? 'uncertain' : 'completed';
-  const next: Hold = { ...one, status, ...(ran.length > 0 ? { result: `did-${first}`, ranAt: s.now } : {}) };
+  const next: Hold = { ...one, status, secret, ...(ran.length > 0 ? { result: `did-${first}`, ranAt: s.now } : {}) };
   const then = ran.length > 0 ? settled(after()) : s;
   return { ...then, holds: s.holds.map((other) => (other === one ? next : other)) };
 }

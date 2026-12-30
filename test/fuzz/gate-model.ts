@@ -67,6 +67,8 @@ export interface Hold {
   /** What the tool answered, and when: it is kept for a day. */
   readonly result?: string;
   readonly ranAt?: number;
+  /** Its run was refused for a cap that no answer may tell of. */
+  readonly secret?: boolean;
 }
 export interface State {
   readonly now: number;
@@ -246,7 +248,7 @@ function passes(s: State, seconds: number, most: number, more: number, count: (u
 type Verdict = { readonly deny: RegExp; readonly rules: readonly string[] } | { readonly hold: readonly string[] } | { readonly run: true };
 
 /** Stages 4 to 7 and the room in the quotas, for a call the caller may see and that is no check-back. */
-export function judge(s: State, { book, schemas }: Setup, who: Who, tool: string, sent: Args): { readonly verdicts: readonly Verdict[]; readonly read?: Read; readonly plan?: Plan } {
+export function judge(s: State, { book, schemas }: Setup, who: Who, tool: string, sent: Args): { readonly verdicts: readonly Verdict[]; readonly read?: Read; readonly plan?: Plan; readonly full?: Maybe } {
   const rule = book.tools[tool]!;
   const verdicts: Verdict[] = [];
   const only = (deny: RegExp, ...rules: string[]) => ({ verdicts: [...verdicts, { deny, rules }] });
@@ -312,7 +314,7 @@ export function judge(s: State, { book, schemas }: Setup, who: Who, tool: string
   if (big !== false) verdicts.push({ hold: [...held, 'hold.threshold'] });
   if (big !== true && held.length > 0) verdicts.push({ hold: held });
   if (big !== true && held.length === 0 && full !== true) verdicts.push({ run: true });
-  return { verdicts, read, ...(plan === undefined ? {} : { plan }) };
+  return { verdicts, read, full, ...(plan === undefined ? {} : { plan }) };
 }
 
 /** The state after a run: what it used stays used, unless a tool without side effects failed (§4; `quota.failed`). */
@@ -368,19 +370,21 @@ function checkBack(s: State, who: Who, tool: string, { hold_id: id }: Args): Out
   if (hold === undefined) return [answer(GENERIC)];
   if (hold.status === 'pending') return s.now < hold.expiresAt ? [answer({ held: hold.id, until: hold.expiresAt })] : [answer(status('expired', 'This hold has expired and the call did not run\\.'))];
   if (hold.status === 'denied') return [answer(status('denied', 'This call was not approved\\. It did not run\\.'))];
-  // Which of the fixed texts a refused run gives: a plan hint, the changed rules or the generic one.
-  if (hold.status === 'refused') return [answer(status('refused', '(?:Refused|The rules changed after this call was approved, so it did not run\\.)'))];
+  // A refused run gives a plan hint, the changed rules or the generic text. Over a secret cap it is always the generic one.
+  if (hold.status === 'refused') return [answer(GENERIC), ...(hold.secret === true ? [] : [answer(status('refused', '(?:Refused|The rules changed after this call was approved, so it did not run\\.)'))])];
   if (hold.status === 'completed' && s.now - hold.ranAt! >= 86_400_000) return [answer(status('completed', ''))];
   return [answer(hold.status === 'uncertain' ? status('uncertain', '') : new RegExp(`^${hold.result}$`))];
 }
 
 /** What an approval of a waiting hold must lead to: a run, none, or either; and the state after a run. */
-export function onApproval(s: State, setup: Setup, hold: Hold): { readonly runs: Maybe; readonly args?: Args; readonly after: () => State } {
-  const { verdicts, read, plan } = judge(s, setup, hold.by, hold.tool, hold.sent);
+export function onApproval(s: State, setup: Setup, hold: Hold): { readonly runs: Maybe; readonly secret: boolean; readonly args?: Args; readonly after: () => State } {
+  const { verdicts, read, plan, full } = judge(s, setup, hold.by, hold.tool, hold.sent);
   // It runs only as approved: still held, by the same rules (§5.4 check 7). One that needs no hold any more may go either way.
   const good = verdicts.map((verdict) => ('deny' in verdict ? false : 'run' in verdict ? undefined : plain([...verdict.hold].sort()) === plain([...hold.fired].sort())));
-  const runs = good.every((one) => one === true) ? true : good.every((one) => one === false) ? false : undefined;
-  return { runs, ...(read === undefined ? {} : { args: read.args }), after: () => used(s, setup, hold.by, hold.tool, read!, plan?.handle) };
+  // And never past a cap (check 6).
+  const runs = full === true ? false : good.every((one) => one === true) ? true : good.every((one) => one === false) ? false : undefined;
+  const secret = full === true || verdicts.every((verdict) => 'deny' in verdict && verdict.rules.every((rule) => ['quota.rolling_cap', 'plan.over_cap_limit'].includes(rule)));
+  return { runs, secret, ...(read === undefined ? {} : { args: read.args }), after: () => used(s, setup, hold.by, hold.tool, read!, plan?.handle) };
 }
 
 // ─── A plan (§3; CHANGELOG, "declare_intent") ──────────────────────────────────
