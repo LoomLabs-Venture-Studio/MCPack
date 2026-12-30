@@ -1,10 +1,11 @@
 /**
  * The suite of the four guarantees (21C contracts §4.2): the cases of one file, each judged for all four, the minimum
- * counts, and the broken variants of one guarantee, each of which must be found within the file's cases.
+ * counts, the broken variants of one guarantee, each of which must be found within the file's cases, and a few cases made
+ * by hand.
  *
  * On a failure the seed, the case and its steps are printed. To run that one again, set `from` to the seed and `count` to
- * 1 in the test file: the case is printed with everything that happened, and judged. The counts and the variants, which
- * mean nothing for one case, are left out.
+ * 1 in the test file: the case is printed with everything that happened, and judged. The counts, the variants
+ * and the cases made by hand are left out.
  */
 import { rmSync } from 'node:fs';
 import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -12,7 +13,7 @@ import type { Decision } from '../../src/contracts.js';
 import type { SessionChange, SessionRecord } from '../../src/session/record.js';
 import type { CommitBatch, CommitResult } from '../../src/state/store.js';
 import { generate } from './guarantees-cases.js';
-import type { Case } from './guarantees-cases.js';
+import type { Case, Hold, Step } from './guarantees-cases.js';
 import { ALLOWANCES, judge } from './guarantees-model.js';
 import type { Allowance, Happened, Verdict } from './guarantees-model.js';
 import { caseRoot, holdTimers, runCase } from './guarantees-run.js';
@@ -27,7 +28,7 @@ interface Broken {
   readonly rules?: (decision: Decision, engineSays: unknown) => Decision;
   readonly store?: Plant;
 }
-const planted = vi.hoisted(() => ({ now: undefined as Broken | undefined, engine: 'none' as string }));
+const planted = vi.hoisted(() => ({ now: undefined as Partial<Broken> | undefined, engine: 'none' as string }));
 vi.mock('../../src/session/record.js', async (original) => {
   const real = await original<typeof import('../../src/session/record.js')>();
   const mergeSession: typeof real.mergeSession = (before, change, at) => {
@@ -109,6 +110,35 @@ export const BROKEN: Readonly<Record<string, Broken>> = {
   },
 };
 
+// ── Cases made by hand, where an excuse of the model begins and ends ──
+interface Known extends Pick<Case, 'engine' | 'steps'> {
+  readonly guarantee: 1 | 4;
+  readonly store?: Plant;
+  /** What the model must say; else it says nothing. */
+  readonly says?: RegExp;
+  /** The allowances it must use, once each. */
+  readonly allows: readonly Allowance[];
+}
+const HOUR = 3_600_000;
+const JUMPED: Allowance = 'the clock jumped: the session ended while an answer or a start waited';
+const held = (d: string): Step => ({ do: 'call', who: 0, agent: 0, tool: 'read_crm', args: { q: 'hold', d } });
+const mail = (at?: Hold): Step => ({ do: 'call', who: 0, agent: 0, tool: 'read_mail', args: {}, ...(at === undefined ? {} : { 'hold at': at }) });
+/** A check-back waits for another call's turn while a day goes by: it begins a new session, which hasn't the score. */
+const late: readonly Step[] = [held('{"harm":0.9}'), { do: 'approve', hold: -1 }, mail('commit'), { do: 'back', hold: -1 }, { do: 'clock', ms: 25 * HOUR }];
+const KNOWN: Readonly<Record<string, Known>> = {
+  'a compaction leaves out a session that the clock ended while a call waited': {
+    guarantee: 4, engine: 'plain', steps: [mail(), mail('engine'), { do: 'clock', ms: 24 * HOUR + 60_001 }, { do: 'compact' }], allows: [JUMPED],
+  },
+  'the session that a day ended during a check-back had the score': { guarantee: 1, engine: 'hook', steps: late, allows: [JUMPED, 'the clock jumped by more than a day during a check-back: old scores gone'] },
+  'the session that a day ended during a check-back never had the score': {
+    guarantee: 1, engine: 'hook', steps: late, says: /^IV-1: .* was given: harm isn't in scores/, allows: [JUMPED],
+    store: (store) => (batch, options) => store.commit({ ...batch, put: Object.fromEntries(Object.entries(batch.put).map(([key, value]) => [key, isSession(key) && value !== null ? { ...(value as SessionRecord), scores: {} } : value])) }, options),
+  },
+  'a clock reset lowers a mark, and then the answer is handed out': {
+    guarantee: 1, engine: 'hook', steps: [held('throws'), { do: 'clock', ms: 23 * HOUR }, { do: 'approve', hold: -1 }, { do: 'clock reset', ms: HOUR }, { do: 'back', hold: -1 }], allows: [],
+  },
+};
+
 // ── What every file's cases must hold ──
 /** 200 of each in the run's 10,000 cases: a quarter of them in each of the four files, which don't see each other. */
 const LEAST = 50;
@@ -146,14 +176,14 @@ export function guarantees({ from, count, copies = 1, variants, least = LEAST, l
   beforeEach(() => void (back = holdTimers()));
   afterEach(() => back());
   afterAll(() => rmSync(root, { recursive: true, force: true }));
-  const one = async (seed: number, broken?: Broken): Promise<{ c: Case; happened: Happened; verdict: Verdict }> => {
-    const c = generate(seed, copies);
+  const play = async (c: Case, broken?: Partial<Broken>): Promise<{ c: Case; happened: Happened; verdict: Verdict }> => {
     Object.assign(planted, { now: broken, engine: c.engine });
     const happened = await runCase(root, c, broken?.store);
     Object.assign(planted, { now: undefined });
     const verdict = judge(happened, c);
     return { c, happened, verdict };
   };
+  const one = (seed: number, broken?: Broken): ReturnType<typeof play> => play(generate(seed, copies), broken);
   if (count === 1) {
     it(`seed ${from} alone`, { timeout: 60_000 }, async () => {
       const { c, happened, verdict } = await one(from);
@@ -189,6 +219,13 @@ export function guarantees({ from, count, copies = 1, variants, least = LEAST, l
         others.push(...verdict.wrong);
       }
       expect.fail(`not found in ${count} cases; the model said only: ${others.slice(0, 5).join('\n')}`);
+    });
+  }
+  for (const [name, { guarantee, says, allows, store, ...c }] of Object.entries(KNOWN).filter(([, known]) => copies === 1 && (variants as readonly number[]).includes(known.guarantee))) {
+    it(`IV-${guarantee}, by hand: ${name}`, async () => {
+      const { verdict } = await play({ seed: 0, mode: 'enforce', copies, persons: 1, realFlush: false, near: [], ...c }, store && { store });
+      expect(verdict.wrong).toEqual(says === undefined ? [] : [expect.stringMatching(says)]);
+      expect([...verdict.counts].filter(([what]) => what.startsWith('allowance: ')).sort()).toEqual(allows.map((what) => [`allowance: ${what}`, 1]).sort());
     });
   }
 }

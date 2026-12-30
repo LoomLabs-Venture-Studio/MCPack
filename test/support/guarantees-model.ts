@@ -227,6 +227,9 @@ export function judge(happened: Happened, { mode, engine }: Setting): Verdict {
   /** The person's points in one file, up to a number of its bytes. */
   const upTo = (who: number, file: number, bytes: number): Point[] => history[who]!.filter((point) => point.file === file && point.end <= bytes);
   const stateAt = (who: number, { file, flushed }: Place): Session | undefined => upTo(who, file, flushed).at(-1)?.session;
+  /** The person's sessions from the beginning of the file at one event to what was flushed at another. */
+  const during = (who: number, from: Event, to: Event): Session[] =>
+    history[who]!.flatMap(({ file, end, session }) => (session !== undefined && file >= from.at.file && (file < to.at.file || (file === to.at.file && end <= to.at.flushed)) ? [session] : []));
 
   // ── The calls and the runs ──
   const of = <K extends Event['kind']>(kind: K): Of<K>[] => events.filter((event): event is Of<K> => event.kind === kind);
@@ -372,15 +375,15 @@ export function judge(happened: Happened, { mode, engine }: Setting): Verdict {
   /**
    * What the file had flushed at a start or an answer covers it: the person's session has what it needs. `since` is when
    * the wait for the disk can have begun: activity then is at most `within` and a minute old. If that session has ended
-   * by now, with or without a new one after it, only the clock did it while the wait lasted: a stated limit.
+   * by now, with or without a new one after it, only the clock did it while the wait lasted: a stated limit. A compaction
+   * since then has left it out of the new file: it is looked for in the one before, too.
    */
   const covered = (who: number, event: Event, since: Event, within: number, need: Need, missing: (what: string, guarantee: 1 | 4) => void): void => {
     const recent = (session: Session): boolean => session.lastActivity + within + MINUTE >= since.now;
-    const states = upTo(who, event.at.file, event.at.flushed).map(({ session }) => session);
-    const now = states.at(-1);
+    const now = stateAt(who, event.at);
     const lacking = lacks(now, need, () => allow('a name under a full flag'));
     if (lacking.length === 0 && recent(now!) && !ended(now!, event.now)) return;
-    if (states.some((session) => session !== undefined && ended(session, event.now) && recent(session) && lacks(session, need).length === 0)) return allow('the clock jumped: the session ended while an answer or a start waited');
+    if (during(who, since, event).some((session) => ended(session, event.now) && recent(session) && lacks(session, need).length === 0)) return allow('the clock jumped: the session ended while an answer or a start waited');
     if (lacking.length === 0) missing(`the session's last activity is ${(since.now - now!.lastActivity) / HOUR} hours old`, 4);
     for (const { guarantee, what } of lacking) missing(what, guarantee);
   };
@@ -429,14 +432,20 @@ export function judge(happened: Happened, { mode, engine }: Setting): Verdict {
     const need: Need = { tools: [start.tool], classes: toolsOf(configAt(back ? reply : start))[start.tool]!.classes };
     const found = engine === 'hook' ? foundIn(number) : { scores: {} };
     if (found === undefined) missing('the detector was never asked', 1);
-    // Since when the answer can have waited: the end of its check, or the check-back.
-    const since = back ? ask : of('detected').find((event) => event.run === number) ?? last(of('limit'), (event) => event.limit === 'detector' && indexOf.get(event)! < indexOf.get(reply)!) ?? gave;
-    // A mark lasts 48 hours from its answer: an answer handed out later may have none.
-    const until = gave.now + 2 * DAY;
+    // Since when the answer can have waited: the check-back, or the end of its check. A detector may end long after its time,
+    // so that is its end or its time limit, whichever came first.
+    const question = of('asked').find((event) => event.run === number);
+    const checked = question && events.slice(indexOf.get(question)!, indexOf.get(reply)!).find((event) => (event.kind === 'detected' && event.run === number) || (event.kind === 'limit' && event.limit === 'detector'));
+    const since = back ? ask : checked ?? gave;
+    // A mark lasts 48 hours from its answer, or from the time that a clock reset went back to (§6.4): an answer handed out
+    // later may have none.
+    const until = Math.min(gave.now, ...between('moved', gave, reply).filter(({ why }) => why === 'clock reset').map(({ now }) => now)) + 2 * DAY;
     const all: Need = { ...need, scores: found?.scores ?? {}, mark: found?.mark === undefined || until <= reply.now ? undefined : { reason: found.mark, until } };
     const state = stateAt(ask.who, reply.at);
-    // The old session ended while the check-back was under way: the new one has the tool, not what the check found.
-    if (back && reply.now - ask.now > DAY && state !== undefined && state.startedAt > ask.now && lacks(state, all).length > 0 && lacks(state, need).length === 0) {
+    // The old session, which had what the check found, ended while the check-back was under way: the new one has the tool alone.
+    const old = last(during(ask.who, ask, reply), ({ startedAt }) => startedAt < (state?.startedAt ?? 0));
+    const hadIt = old !== undefined && !ended(old, ask.now) && lacks(old, all).length === 0;
+    if (back && reply.now - ask.now > DAY && state !== undefined && state.startedAt > ask.now && lacks(state, all).length > 0 && lacks(state, need).length === 0 && hadIt) {
       allow('the clock jumped by more than a day during a check-back: old scores gone');
       continue;
     }
