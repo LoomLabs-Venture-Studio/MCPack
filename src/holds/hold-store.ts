@@ -351,7 +351,7 @@ export interface StoredExecution {
   readonly outcome: 'running' | 'completed' | 'failed' | 'uncertain' | 'settled_done' | 'settled_not_done';
   readonly errorClass?: ExecutionErrorClass;
   readonly finishedAt?: number;
-  /** An HTTP upstream's run that never left the gate (21B contracts draft 3.4), always `failed`; absent on every other run and on older records. */
+  /** A proxy upstream's run that never left the gate (21B contracts draft 3.4), always `failed`; absent on every other run and on older records. */
   readonly notSent?: true;
   /** The HTTP status the tool server answered with instead of a result. */
   readonly httpStatus?: number;

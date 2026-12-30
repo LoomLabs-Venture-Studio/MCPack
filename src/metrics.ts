@@ -168,23 +168,37 @@ export interface MCPackMetrics {
     readonly withheldSlow: number;
   };
   /**
-   * Proxy mode with an HTTP upstream; null otherwise. Counts since this copy started. The first four count `tools/call`
-   * requests, each once; one the gate cancelled is `unknown` if it was sent and `notSent` if it wasn't.
+   * Proxy mode: each tool server under its ID; `{}` without one. Look an ID up with `Object.hasOwn`. Counts since this
+   * copy started; `answered`, `refused`, `notSent` and `unknown` count `tools/call` requests, each once.
    * @since v2.0 (Phase 21)
    */
-  readonly upstream: null | {
-    /** Calls with the tool's own answer, a withheld one included. */
-    readonly answered: number;
-    /** Calls answered with an HTTP status from 400 to 499. */
-    readonly refused: number;
-    readonly notSent: number;
-    /** Every other call without an answer. */
-    readonly unknown: number;
-    /** Sessions opened, the first included. */
-    readonly sessions: number;
-    /** Messages that repeated a credential or the session ID. */
-    readonly withheld: number;
-  };
+  readonly upstreams: Readonly<
+    Record<
+      string,
+      {
+        readonly transport: 'stdio' | 'http';
+        /**
+         * An open union: readers ignore a value they don't know. `exited` (stdio): it exited or no longer takes calls, and
+         * stays so until a restart. `unreachable` (HTTP): what MCPack last sent couldn't be delivered, or no session could
+         * be opened; the next call tries again. `changed` (HTTP): it lists other tools than at startup; no call is sent
+         * until a restart. A server that refuses MCPack's credential is `serving`: `refused` counts those calls.
+         */
+        readonly state: 'serving' | 'unreachable' | 'changed' | 'exited' | (string & {});
+        /** Calls with the tool's own answer, an error or a withheld one included. */
+        readonly answered: number;
+        /** HTTP: calls answered with a status from 400 to 499. Always 0 for stdio. */
+        readonly refused: number;
+        /** Calls that never left the gate. HTTP: also one the gate cancelled before it was sent. Stdio: the calls made after the server had gone. */
+        readonly notSent: number;
+        /** Every other call: it may have run. Stdio: also every call the gate cancelled or timed out. */
+        readonly unknown: number;
+        /** HTTP: sessions opened, the first included. Always 0 for stdio. */
+        readonly sessions: number;
+        /** HTTP: messages that repeated a credential or the session ID. Always 0 for stdio. */
+        readonly withheld: number;
+      }
+    >
+  >;
   readonly holdEvents: null | {
     readonly readThroughSeq: number;
     readonly unscoped: number;
@@ -272,7 +286,7 @@ export interface MetricsRegistry {
  * @since v2.0 (Phase 19)
  */
 export function createMetricsRegistry(at: () => number, required: Pick<MetricsProviders, RequiredSection>): MetricsRegistry {
-  const providers: Partial<Record<MetricsSection, () => unknown>> = { ...required };
+  const providers: Partial<Record<MetricsSection, () => unknown>> = { upstreams: () => ({}), ...required };
   const section = <K extends MetricsSection>(name: K): MCPackMetrics[K] =>
     (providers[name] === undefined ? null : (providers[name]() as MCPackMetrics[K])) as MCPackMetrics[K];
   return Object.freeze({
@@ -296,7 +310,7 @@ export function createMetricsRegistry(at: () => number, required: Pick<MetricsPr
           duties: section('duties'),
           approverListener: section('approverListener'),
           holdEvents: section('holdEvents'),
-          upstream: section('upstream'),
+          upstreams: section('upstreams'),
           responses: section('responses'),
         }),
       );

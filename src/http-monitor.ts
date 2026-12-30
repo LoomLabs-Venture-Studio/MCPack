@@ -1,6 +1,6 @@
 /**
- * What an operator learns about a remote tool server while the gate runs (Phase 21B contracts §7.5, §7.6): the
- * `upstream` section of `handle.metrics()`, and a line when the server's state changes. One per backend, told by every
+ * What an operator learns about a remote tool server while the gate runs (Phase 21B contracts §7.5, §7.6): its entry in
+ * `handle.metrics().upstreams`, and a line when the server's state changes. One per backend, told by every
  * session's transport. Nothing here holds a URL, a header, a credential, a session ID or any of the server's words.
  *
  * @since v2.0 (Phase 21)
@@ -16,7 +16,8 @@ export const UPSTREAM_LINE_MS = 60_000;
 /** What the last line about the server said, or what the server does now. */
 type State = 'up' | 'unreachable' | 'untrusted' | 'address' | 'refused' | 'no_session';
 
-export type UpstreamMetrics = NonNullable<MCPackMetrics['upstream']>;
+/** One tool server's entry in `handle.metrics().upstreams`. */
+export type UpstreamMetrics = MCPackMetrics['upstreams'][string];
 
 export class UpstreamMonitor {
   readonly #counts = { answered: 0, refused: 0, notSent: 0, unknown: 0, sessions: 0, withheld: 0 };
@@ -26,6 +27,9 @@ export class UpstreamMonitor {
   readonly #printed = new Map<string, number>();
   /** What the operator was last told. */
   #told: State = 'up';
+  /** What the server did last, whether or not a line said it. */
+  #state: State = 'up';
+  #changed = false;
   /** Requests are numbered as they start; `#failedAt` is the last one that had started when a failure was last seen. */
   #started = 0;
   #failedAt = 0;
@@ -45,7 +49,9 @@ export class UpstreamMonitor {
   }
 
   metrics(): UpstreamMetrics {
-    return { ...this.#counts };
+    // A server that refuses the credential was reached: the calls it refuses are counted as such.
+    const reached = this.#state === 'up' || this.#state === 'refused';
+    return { transport: 'http', state: this.#changed ? 'changed' : reached ? 'serving' : 'unreachable', ...this.#counts };
   }
 
   /** The first session is open. */
@@ -114,6 +120,7 @@ export class UpstreamMonitor {
 
   /** Said once: the backend calls it once. */
   toolsChanged(): void {
+    this.#changed = true;
     this.#failedAt = this.#started;
     this.#say(' now lists other tools than at startup; every call is refused until a restart. Review them with mcpack manifest pins.');
   }
@@ -164,6 +171,7 @@ export class UpstreamMonitor {
 
   /** A line when the state is not the one last told, so "answers again" follows only a line that said it doesn't. */
   #observe(state: State, line: string): void {
+    this.#state = state;
     if (state !== this.#told && this.#print(state, line)) this.#told = state;
   }
 

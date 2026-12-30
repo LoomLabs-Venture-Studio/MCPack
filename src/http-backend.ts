@@ -45,7 +45,7 @@ export const HTTP_LIST_MAX_TOOLS = 2_000;
 export interface HttpBackend extends ClientBackend {
   readonly upstream: { readonly id: string };
   readonly route: HttpRoute;
-  /** `handle.metrics().upstream` (§7.5). */
+  /** This server's entry in `handle.metrics().upstreams` (§7.5). */
   readonly metrics: () => UpstreamMetrics;
 }
 

@@ -201,7 +201,7 @@ describe('HU-K1: the credential, the session ID, a header value and the query st
     // The stream was read: the gate got to the answer behind the progress report that it withheld.
     expect(JSON.stringify(seen)).toContain('done');
     expect(JSON.stringify(seen)).toContain(WITHHELD_TEXT);
-    expect(metrics.upstream!.withheld).toBeGreaterThanOrEqual(5);
+    expect(metrics.upstreams['remote']!.withheld).toBeGreaterThanOrEqual(5);
     const records = await readFileSinkRecords(deployment.sink);
     expect(records.length).toBeGreaterThan(Object.keys(faults).length);
     expectNone(seen);
@@ -265,7 +265,7 @@ describe('HU-K1: the credential, the session ID, a header value and the query st
 
 // ─── §7.5 ──────────────────────────────────────────────────────────────────────
 
-describe('metrics().upstream counts each tools/call once', () => {
+describe('metrics().upstreams counts each tools/call once', () => {
   const held: Array<() => void> = [];
   const faults: Record<string, Fault> = {
     ok: replies(text('done')),
@@ -296,19 +296,22 @@ describe('metrics().upstream counts each tools/call once', () => {
     // Last: it ends the session.
     ['s404', 'refused'],
   ];
-  const counts = (proxy: MCPackServer) => proxy.handle.metrics().upstream!;
+  const counts = (proxy: MCPackServer) => proxy.handle.metrics().upstreams['remote']!;
   const delta = (before: ReturnType<typeof counts>, after: ReturnType<typeof counts>) =>
     Object.fromEntries((['answered', 'refused', 'notSent', 'unknown'] as const).map((name) => [name, after[name] - before[name]]).filter(([, n]) => n !== 0));
 
   it('over every outcome of §3.3, a cancelled call, a call without a session and a server that is down', async () => {
     const upstream = await server(faults);
     const { proxy, call } = await gate(upstream.url);
-    expect(counts(proxy)).toEqual({ answered: 0, refused: 0, notSent: 0, unknown: 0, sessions: 1, withheld: 0 });
+    expect(proxy.handle.metrics().upstreams).toEqual({ remote: counts(proxy) });
+    expect(counts(proxy)).toEqual({ transport: 'http', state: 'serving', answered: 0, refused: 0, notSent: 0, unknown: 0, sessions: 1, withheld: 0 });
     for (const [name, counter] of ROWS) {
       const before = counts(proxy);
       await call(name);
       expect([name, delta(before, counts(proxy))]).toEqual([name, { [counter]: 1 }]);
     }
+    // A server that refuses the credential, or fails, was reached.
+    expect(counts(proxy).state).toBe('serving');
     // The 400 ended the first session, and the call after it opened the second.
     expect([counts(proxy).withheld, counts(proxy).sessions]).toEqual([1, 2]);
 
@@ -332,7 +335,10 @@ describe('metrics().upstream counts each tools/call once', () => {
     before = counts(proxy);
     await call('ok');
     expect(delta(before, counts(proxy))).toEqual({ notSent: 1 });
+    expect(counts(proxy).state).toBe('unreachable');
     upstream.down.now = false;
+    await call('ok');
+    expect(counts(proxy).state).toBe('serving');
 
     // No new session can be opened: never sent, although no transport was ever given the call.
     await call('s404');
@@ -340,16 +346,10 @@ describe('metrics().upstream counts each tools/call once', () => {
     before = counts(proxy);
     await call('ok');
     expect(delta(before, counts(proxy))).toEqual({ notSent: 1 });
+    expect(counts(proxy).state).toBe('unreachable');
     upstream.down.now = false;
     expect(counts(proxy).sessions).toBe(3);
   }, 60_000);
-
-  it('is null for a server that MCPack starts', async () => {
-    const upstream = fileURLToPath(new URL('./support/proxy-upstream.mjs', import.meta.url));
-    const proxy = await createMCPackProxy({ allowAll: true, upstreams: [{ id: 'local', transport: 'stdio', command: process.execPath, args: [upstream] }] });
-    cleanups.push(() => proxy.handle.destroy());
-    expect(proxy.handle.metrics().upstream).toBeNull();
-  }, 30_000);
 });
 
 // ─── §7.6 ──────────────────────────────────────────────────────────────────────
@@ -615,6 +615,7 @@ describe('each line at most once a minute, by a steady clock', () => {
     lines.length = 0;
     earlier({});
     expect(lines).toEqual([]);
+    expect(made.metrics().state).toBe('changed');
   });
 
   it('the withheld line is once a minute and every message is counted; a log that throws changes nothing', () => {
@@ -690,7 +691,7 @@ describe('HU-O3: 1,000 calls with random faults and cancels', () => {
     };
     await Promise.all(Array.from({ length: 8 }, worker));
     upstream.down.now = false;
-    const metrics = proxy.handle.metrics().upstream!;
+    const metrics = proxy.handle.metrics().upstreams['remote']!;
     await proxy.handle.destroy();
 
     expect(new Set(received).size).toBe(received.length);

@@ -30,7 +30,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { Server } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
-import { createBuildBackend, createWrapBackend, isNoAnswer } from '../src/backend.js';
+import { createBuildBackend, createWrapBackend, isNoAnswer, stoppedText } from '../src/backend.js';
 import type { BuildToolDefinition, GateHandlerContext, ToolBackend } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
 import type { Principal } from '../src/contracts.js';
@@ -697,9 +697,10 @@ describe('20-FIX-3: the connection to the tool is lost mid-call (the wrapped ser
         expect(plain(retry)).toBe(QUOTA_TEXTS.uncertain);
         expect(retry).not.toContain('failed');
         expect(upstream.calls('echo')).toBe(1);
-        // A later call, once the connection is gone, never reaches the tool, and gets no answer either.
-        expect(plain(textOf(await f.call(ALICE, 'echo', { text: 'again' }, 'op-2')))).toBe(QUOTA_TEXTS.uncertain);
-        expect((await f.operation('op-2'))?.status).toBe('uncertain');
+        // A later call never reaches the tool. Only proxy mode's own transport can say so (21D): test/upstream-gone.test.ts.
+        const [said, status] = mode === 'proxy' ? [stoppedText('echo'), 'failed'] : [QUOTA_TEXTS.uncertain, 'uncertain'];
+        expect(plain(textOf(await f.call(ALICE, 'echo', { text: 'again' }, 'op-2')))).toBe(said);
+        expect((await f.operation('op-2'))?.status).toBe(status);
         expect(upstream.calls('echo')).toBe(1);
       },
       TEST_TIMEOUT,
