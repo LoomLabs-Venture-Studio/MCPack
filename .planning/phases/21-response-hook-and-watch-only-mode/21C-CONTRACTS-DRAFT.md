@@ -297,7 +297,7 @@ export interface SessionView {
 ```
 
 - **The view is frozen at every depth.** `PlanContext` gains nothing: a plan is judged by its caps, and its calls meet the session.
-- **A mark lasts 48 hours** from the latest such answer, or until the session ends, if that is sooner **[DOCUMENTED]** (corrected 2026-12-29), not as long as the session: an hour's fault in a detector would otherwise stay for good with an agent that never rests. An approved answer can be collected for half of that.
+- **A mark lasts 48 hours, and up to one more minute,** from the latest such answer, or until the session ends, if that is sooner **[DOCUMENTED]** (corrected 2026-12-29; the minute, approved by the user the same day, is there because a mark's end is written again only when it would gain more than 60 seconds), not as long as the session: an hour's fault in a detector would otherwise stay for good with an agent that never rests. An approved answer can be collected for half of that.
 
 ### 2.3 The record **[INTERNAL; the numbers of names DOCUMENTED: 2.x may raise them, never lower them]**
 
@@ -359,7 +359,7 @@ The join is in the batch the dispatch already waits for, and only when it change
 | **A direct call without one, and every watch call** (`authorizeUnreserved`) | The same | Read, join and try again, without judging the call again; at most 64 times, then refused `quota.contention`, in watch mode too | The same | The same |
 | **A run on approval, and an operator's run again** | **Always** the session's versions that its check 7 read | All checks again from check 1, within today's 128 attempts; then today's "try again" to the approver, and the hold stays pending | `journal_unavailable`, as today; nothing runs | The same. If the batch lands after all, the sweep makes the hold `uncertain` at its deadline, as today |
 
-A dispatch batch that lands after its call was refused adds a tool that never ran. That only makes the rules stricter: a stated limit.
+A dispatch batch that lands after its call was refused adds a tool that never ran. That only makes the rules stricter: a stated limit. **The other way round** (clarified 2026-12-30, approved by the user): a call can be refused, or marked in watch mode, on another call's join that is still queued and then never lands, and it isn't judged again. That is only ever stricter too.
 
 #### Before somebody gets an answer
 
@@ -439,7 +439,7 @@ export type SessionCondition =
 ```
 
 - The rule engine reads `ctx.session` (`src/engine/rule-engine.ts`): a hit in `denyIf` is `critical`, in `hold.when` `high`, as today. Conditions keep today's limit of 16 per list, and IDs stay unique per tool.
-- **Both look at earlier calls only.** A call doesn't see its own tool's labels or its own answer.
+- **Both look at earlier calls only.** A call doesn't see its own tool's labels or its own answer. An operator's run again is a later run, so it sees what the call's own earlier run added (clarified 2026-12-30, approved by the user).
 - **A hold still needs an `effect`,** and an `approvalThreshold` or a `when` (`src/rulebook/validate.ts`). A session condition in `when` is enough.
 - **A label counts from the configuration that has it,** and so does a hook. Labelling a tool today says nothing about its answers from yesterday, or from a copy still finishing under the old configuration. A stated limit.
 - `dataClasses` is sorted and without repeats in the normalised rulebook, and absent when not given. So a rulebook without the new keys has the policy hash it has today.
@@ -545,7 +545,7 @@ They share the journal, so they share sessions.
 | `the principal key can't change again yet: <n> sessions still use "<id>", from before the last change, until <time>.` | Live sessions would need two older keys |
 
 - **`<time>`** is when the last of those sessions ends. It doesn't move while the operator waits: any new activity moves a session to the active key. It is at most 24 hours and a minute after the last copy with the old configuration stopped.
-- **A session record that isn't one MCPack writes** (damaged, or edited by hand) refuses its person's calls (added 2026-12-29). When it hasn't changed for 24 hours and a minute, the sweep and compaction delete it, as they do an ended session, and the operator gets one line, without a name. At startup it counts as a live session of its key.
+- **A session record that isn't one MCPack writes** (damaged, or edited by hand) refuses its person's calls (added 2026-12-29). When it hasn't changed for 24 hours and a minute, the sweep deletes it, as it does an ended session; a compaction before then keeps it. The operator gets a line, without a name. At startup it counts as a live session of its principal key when that key is loaded; otherwise the line says how many such records there are. (Corrected 2026-12-30 to what the user approved and #71 built.)
 
 ### 6.4 Compaction, the sweep, clock reset
 

@@ -188,7 +188,7 @@ type ToolRef =
   | { readonly tool: null; readonly toolBytes?: never; readonly phase: 'denied' };  // refused before the message was parsed (raw scan)
 ```
 
-- **`principalKey`.** When a hold's caller can't be named under the active principal key (its request was gone or unreadable when the key changed), `principalKey` is the HMAC under that key of the pseudonym stored with the hold, and `rulesFired` has `caller.pseudonym_replaced`. (Changed on 2026-12-29 with the board's approval.)
+- **`principalKey`.** When a hold's caller can't be named under the active principal key (for example because its request was gone or unreadable when the key changed), `principalKey` is the HMAC under that key of the pseudonym stored with the hold, and `rulesFired` has `caller.pseudonym_replaced`. (Changed on 2026-12-29 with the board's approval.)
 - **`role`** on `approval` and `dead_letter` records is the role of the hold's caller, as stored with the hold. The approver's role is in `approval.approverRole`.
 - **What the evidence profile changes** (from the manifest, §5):
   - `minimal`: `facts: null`, no `args`.
