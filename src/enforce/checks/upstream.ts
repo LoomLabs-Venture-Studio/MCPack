@@ -35,7 +35,7 @@
  * below it, 21A-fix18). So root-owned code isn't enough: it must not be writable by group or others either.
  *
  * An HTTP upstream (21B contracts §5.1) has no program, argument, working directory or environment to judge, and the
- * check doesn't use the network: `upstreamCode` isn't required when the only upstream is one, and the check is
+ * check doesn't use the network: `upstreamCode` isn't required when every upstream is one, and the check is
  * `declared`, never `pass`, in both modes: MCPack can't see what the server runs.
  *
  * Not a proxy deployment (no `config.upstreams`), the check passes and adds nothing: `upstreamCode` names no code that

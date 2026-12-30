@@ -442,6 +442,16 @@ describe('GW-O2: an own tool that cannot be served is refused before anything st
     expect([await g.call('work', { n: 1 }), await g.call('files.work', { n: 2 })]).toEqual(['own did 1', 'files did 2']);
   });
 
+  it('names an agent makes up reach no source, and no plan is bound to one: each is an unknown tool', async () => {
+    const d = await deployment();
+    const g = await d.start();
+    for (const name of ['gone.work', 'crm.note', 'files.', '.work', 'work.', 'local.work', 'local']) {
+      expect([await g.call(name, { n: 200 }), await g.call('call_tool', { name, arguments: { n: 200 } })]).toEqual([`Unknown tool: ${name}`, `Unknown tool: ${name}`]);
+      expect(await g.call('declare_intent', { goal: 'work', tools: ['work', name], limits: { work: { max_calls: 1 }, [name]: { max_calls: 1 } } })).toMatch(/^Plan denied/);
+    }
+    expect([d.own.given(), d.files.given(), d.crm.given()]).toEqual([[], [], []]);
+  });
+
   it('`assemble` refuses a dot by itself: in a tool that no server lists, whether it is given as an own one or not', () => {
     const { backend } = createBuildBackend([]);
     const listed = (names: readonly string[]) => names.map((name) => ({ name, inputSchema }));
