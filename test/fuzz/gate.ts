@@ -158,9 +158,11 @@ const members = (all: readonly (readonly [string, string] | false)[]): string =>
 
 function generate(r: Random): GateCase {
   const threshold = r.pick([0, 4_999, 4_999, 8_191]);
+  // What chance almost never makes: 0, one call held under two plans; 1, check-backs; 2, a plan hold past its plan.
+  const rare = r.int(12);
   const limits: Limits = {
     threshold, window: r.pick([60, 3_600, 86_400]), mails: r.pick([1, 3, 6]), calls: r.pick([2, 3, 7]), measure: r.pick([9_973, 19_997]), planCalls: r.pick([1, 2, 5]), planMeasure: r.pick([7_919, 19_991]),
-    open: r.pick([2, 32, 32]), pending: r.pick([1, 2, 32]), above: r.pick([1, 3]), forward: r.chance(0.5), cap: r.chance(0.7), deny: r.list(0, 2, () => r.int(16)), hold: r.chance(0.3) ? [r.int(16), URGENT] : r.list(0, 2, () => r.int(16)),
+    open: rare === 0 ? 32 : r.pick([2, 32, 32]), pending: rare === 0 ? 32 : r.pick(rare === 2 ? [1, 2] : [1, 2, 32]), above: r.pick([1, 3]), forward: r.chance(0.5), cap: r.chance(0.7), deny: rare === 0 ? [] : r.list(0, 2, () => r.int(16)), hold: rare === 0 ? [URGENT] : r.chance(0.3) ? [r.int(16), URGENT] : r.list(0, 2, () => r.int(16)),
   };
   let plans = 0;
   /** A limit, or next to it. */
@@ -201,7 +203,7 @@ function generate(r: Random): GateCase {
     if (['refund', 'deploy'].includes(tool) ? r.chance(0.96) : r.chance(0.05)) args.push(['plan_handle', r.chance(0.98) ? quoted(handle()) : r.pick(ODD)]);
     if (r.chance(0.05)) args.push([r.pick(['extra', 'Amount', 'toString', 'constructor', 'planHandle', 'hold_ID']), render(r, json(r, 4))]);
     if (r.chance(0.04) && args.length > 0) args[r.int(args.length)] = [r.pick(args)[0], r.pick(ODD)];
-    if (r.chance(0.1)) args = [['hold_id', r.chance(0.92) ? quoted(r.pick(['{h0}', '{h0}', '{h1}', '{h2}', '{h0}x', '{p0}'])) : r.pick(ODD)]];
+    if (r.chance(0.1)) args = [...(r.chance(0.7) ? [] : args), ['hold_id', r.chance(0.92) ? quoted(r.pick(['{h0}', '{h0}', '{h1}', '{h2}', '{h0}x', '{p0}'])) : r.pick(ODD)]];
     // A name twice is the raw scan's to refuse.
     args = [...new Map(args.map((one) => [one[0], one])).values()];
     return { who, tool, nested: tool === 'search_tools' || tool === 'call_tool' || r.chance(0.4), args: r.chance(0.99) ? members(args) : r.pick(['[]', '7', '"x"']), meta: r.chance(0.8) ? [] : r.list(1, 4, () => r.int(META.length)) };
@@ -213,6 +215,21 @@ function generate(r: Random): GateCase {
     const refund = (note: string): Step => one('refund', `{"invoice":"inv-7","amount":${(threshold >> 1) + r.int(2)},"plan_handle":"{p${who}}"${note}}`);
     const [held, use] = r.chance(0.6) ? [refund(',"note":"urgent"'), refund('')] : [one('mail', list(r.list(4, 7, () => quoted(r.pick(PEOPLE.slice(0, 3))))).replace(/.*/s, '{"to":$&}')), one('find_note', '{"q":"x"}')];
     return [held, ...r.list(1, 3, () => use), { decide: 0, plan: false, approve: true }, one('refund', '{"hold_id":"{h0}"}')];
+  };
+  /** One of the three by `rare`, put before all other calls, so that its hold is the first. */
+  const rareScene = (): Step[] => {
+    const one = (tool: string, args: string): Step => ({ together: [{ who: 2, tool, nested: false, args, meta: [] }] });
+    const declare = (more = ''): Step => one('declare_intent', `{"goal":"again","tools":["refund"]${more}}`);
+    const mail = (copies: number, more = ''): Step => one('mail', `{"to":${list(Array<string>(copies).fill('"a@x.test"'))}${more}}`);
+    // `{l0}` is the newest plan.
+    const refund = one('refund', '{"invoice":"inv-7","amount":1,"note":"urgent","plan_handle":"{l0}"}');
+    if (rare === 0) return [declare(), refund, declare(), refund];
+    if (rare === 2) {
+      const lapsed = declare(',"limits":{"refund":{"max_calls":1000000}},"expires_in_seconds":60');
+      return [lapsed, { wait: r.pick([60_000, 899_999, 900_000]) }, ...Array.from({ length: limits.pending }, (_, n) => mail(7 + n))];
+    }
+    const back = (): Step[] => [mail(7, ',"hold_id":"{h0}"'), mail(8, ',"hold_id":"{h0}"'), one('mail', '{"hold_id":"{h0}"}')];
+    return [mail(7), ...back(), { decide: 0, plan: false, approve: true }, ...back(), { wait: r.pick([86_399_999, 86_400_000, 90_000_000]) }, ...back()];
   };
   const steps: Step[] = WHO.map((_, who) => ({ together: [plan(who, who < 3)] }));
   const asker = (): number => r.pick([0, 0, 0, 1, 1, 2, 3]);
@@ -230,6 +247,7 @@ function generate(r: Random): GateCase {
     return { together: [first, ...more] };
   }).flatMap((step) => (Object.hasOwn(step, 'together') && r.chance(0.35) ? Array<Step>(r.pick([2, 3])).fill(step) : [step])));
   if (r.chance(0.3)) steps.splice(WHO.length + r.int(steps.length - WHO.length + 1), 0, ...scene());
+  if (rare < 3) steps.splice(WHO.length, 0, ...rareScene());
   return { limits, steps };
 }
 
@@ -272,6 +290,7 @@ interface Entry {
   readonly rulesFired: readonly string[];
   readonly facts: Readonly<Record<string, unknown>> | null;
   readonly holdId: string | null;
+  readonly outcome: string;
 }
 
 async function startWorld(limits: Limits) {
@@ -316,8 +335,8 @@ async function startWorld(limits: Limits) {
     for await (const [key, { value }] of store.scan('evidence/')) {
       if (read.has(key)) continue;
       read.add(key);
-      const { phase, decisionId, tool, rulesFired, facts, holdId } = value as Entry;
-      entries.push({ phase, decisionId, tool, rulesFired, facts, holdId });
+      const { phase, decisionId, tool, rulesFired, facts, holdId, outcome } = value as Entry;
+      entries.push({ phase, decisionId, tool, rulesFired, facts, holdId, outcome });
     }
     return entries;
   };
@@ -332,6 +351,22 @@ interface Sent {
   readonly ask: Ask;
   readonly args: unknown;
   readonly reply: Reply;
+}
+
+/** How often the cases made what chance rarely does, for the campaign's report. */
+const seen = { 'same call held under two plans': 0, 'check-back with the hold\'s arguments': 0, 'check-back with others': 0, 'check-back a day after a run': 0, 'a hold asked for while a plan hold outlives its plan': 0 };
+function tally(before: State, after: State, sent: readonly Sent[], records: readonly Entry[]): void {
+  const waits = (old: Hold, hold: Hold): boolean => old.status === 'pending' && before.now < old.expiresAt && old.by.owner === hold.by.owner && old.tool === hold.tool;
+  for (const hold of after.holds.slice(before.holds.length)) if (before.holds.some((old) => waits(old, hold) && old.key !== hold.key && plain(old.args) === plain(hold.args))) seen['same call held under two plans'] += 1;
+  const asksForAHold = records.some(({ phase, rulesFired }) => phase === 'held' || rulesFired.some((rule) => rule.endsWith('pending_hold_limit')));
+  for (const { ask, args } of sent) {
+    if (asksForAHold && before.plans.some((plan) => plan.by.person === WHO[ask.who]!.person && plan.holdId !== undefined && plan.status !== 'approved' && before.now >= plan.expiresAt && before.now < plan.at + 900_000)) seen['a hold asked for while a plan hold outlives its plan'] += 1;
+    const { hold_id: id, plan_handle: _, ...rest } = args as Args;
+    const hold = before.holds.find((one) => one.id === id && one.by.owner === WHO[ask.who]!.owner && one.tool === ask.tool);
+    if (hold === undefined) continue;
+    if (Object.keys(rest).length > 0) seen[plain(rest) === plain(hold.args) ? 'check-back with the hold\'s arguments' : 'check-back with others'] += 1;
+    if (hold.status === 'completed' && before.now - hold.endedAt! >= 86_400_000) seen['check-back a day after a run'] += 1;
+  }
 }
 
 /** What `_meta` the tool must have been given. */
@@ -357,12 +392,13 @@ function fits({ says }: Outcome, { ask, reply }: Sent): Told | undefined {
   const told = JSON.parse(text) as Told & Readonly<Record<string, unknown>>;
   if ('held' in says) {
     const { status, hold_id: id = '', expires_at: until, decision, message, ...more } = told;
-    const good = status === 'held' && /^hold_[\w-]{20,}$/.test(id) && id === (says.held ?? id) && Object.keys(more).length === 0 && HELD(id).exec(String(message))?.[1] === decision;
-    return good && Date.parse(until!) <= says.until ? told : undefined;
+    const asIs = typeof says.held === 'string' ? id === says.held : !says.held.includes(id);
+    const good = status === 'held' && /^hold_[\w-]{20,}$/.test(id) && asIs && Object.keys(more).length === 0 && HELD(id).exec(String(message))?.[1] === decision;
+    return good && Date.parse(until!) === says.until ? told : undefined;
   }
   const { plan_handle: handle = '', hold_id: id, expires_at: until, ...more } = told;
   if (!/^pln_[\w-]{32}$/.test(handle)) return undefined;
-  if (says.plan === 'held') return id !== undefined && isDeepStrictEqual(more, { status: 'held', message: PLAN_HELD }) ? told : undefined;
+  if (says.plan === 'held') return id !== undefined && until === undefined && isDeepStrictEqual(more, { status: 'held', message: PLAN_HELD }) ? told : undefined;
   return id === undefined && plain(more) === plain({ status: 'approved', ...says.echo }) && Date.parse(until!) === says.until ? told : undefined;
 }
 
@@ -422,17 +458,35 @@ function arrivals(sent: readonly Sent[]): void {
 function finished(s: State, records: readonly Entry[], runs: number): Entry[] {
   const of = (...phases: string[]): Entry[] => records.filter(({ phase }) => phases.includes(phase));
   check(of('completed', 'uncertain').length === runs, 'each run is recorded once when it ends', { records, runs });
-  for (const { holdId } of of('expired')) {
+  lapsed(s, records);
+  return records.filter(({ phase }) => !['completed', 'uncertain', 'expired'].includes(phase));
+}
+
+/** The records of holds found past their time (§5.1), each once; what is left is returned. */
+function lapsed(s: State, records: readonly Entry[]): Entry[] {
+  for (const { holdId } of records.filter(({ phase }) => phase === 'expired')) {
     const late = s.holds.some(({ id, status, expiresAt }) => id === holdId && status === 'pending' && s.now >= expiresAt);
     check(late && !world.expired.has(holdId!), 'a hold ends once, after its time', { holdId, records });
     world.expired.add(holdId!);
   }
-  return records.filter(({ phase }) => !['completed', 'uncertain', 'expired'].includes(phase));
+  return records.filter(({ phase }) => phase !== 'expired');
+}
+
+/**
+ * The records of one decision, and no other: the `approval` with what was decided, then for a run its `authorized` and its
+ * one end, or for a refused run its refusal (contracts §9.2). Of a refusal only that it names the hold is judged.
+ */
+function accounted(records: readonly Entry[], id: string, approve: boolean, status: Hold['status'] | 'plan'): void {
+  const run = status === 'completed' || status === 'uncertain';
+  const want = [approve ? 'approval allow approval.approved' : 'approval deny approval.denied', ...(run ? ['authorized allow hold.run', `${status} allow`] : status === 'refused' ? ['completed deny'] : [])];
+  const got = records.map(({ phase, outcome, rulesFired, holdId }) => (holdId !== id ? 'of another hold' : `${phase} ${outcome}${phase === 'approval' || phase === 'authorized' ? ` ${rulesFired.join()}` : ''}`));
+  check(plain(got.sort()) === plain(want.sort()), 'a decision leaves its records and no other', { records, want });
 }
 
 async function together(before: State, asks: readonly Ask[]): Promise<State> {
   const first = world.arrived.length;
-  const fill = (text: string): string => text.replace(/\{([phc])(\d)\}/g, (_, what: string, n: string) => {
+  const fill = (text: string): string => text.replace(/\{([phcl])(\d)\}/g, (_, what: string, n: string) => {
+    if (what === 'l') return before.plans.at(-1)?.handle ?? 'pln_none';
     const all = what === 'h' ? before.holds.map(({ id }) => id) : before.plans.map(({ handle }) => handle);
     const one = all[Number(n) % Math.max(1, all.length)] ?? `${what}ln_none`;
     // A handle cut short.
@@ -461,6 +515,7 @@ async function together(before: State, asks: readonly Ask[]): Promise<State> {
     check(false, 'each decision leaves the record the documents name', { records: rest, told });
   }
   arrivals(sent);
+  tally(before, after, calls, rest);
   return settled(after);
 }
 
@@ -476,9 +531,10 @@ async function decide(s: State, { decide: n, plan, approve }: Extract<Step, { de
   check(view?.status === 'pending', 'an approver sees the hold that waits', { id, view });
   const first = world.arrived.length;
   await queue.decide(LEAD, id, { decision: approve ? 'approve' : 'deny', statementDigest: view.statementDigest });
-  const records = await world.written();
+  const records = lapsed(s, await world.written());
   const ran = world.arrived.slice(first);
   if ('handle' in one) {
+    accounted(records, id, approve, 'plan');
     check(ran.length === 0, 'the approval of a plan runs nothing', ran);
     return { ...s, plans: s.plans.map((other) => (other === one ? { ...one, status: approve ? 'approved' : 'denied' } : other)) };
   }
@@ -486,11 +542,10 @@ async function decide(s: State, { decide: n, plan, approve }: Extract<Step, { de
   const must = approve ? runs : false;
   check(ran.length === (must ?? ran.length > 0 ? 1 : 0), 'an approved call runs once, if the rules still allow it', { hold: one, ran, must, records });
   check(ran.every((got) => got.holdId === id && got.tool === one.tool && got.owner === one.by.owner && got.meta === undefined && plain(got.args) === plain(args)), 'an approved call runs with what was approved', { hold: one, ran });
-  const begun = records.filter(({ phase, holdId }) => phase === 'authorized' && holdId === id);
-  check(begun.length === ran.length, 'the run of an approved call is recorded', records);
   if (ran.length > 0) world.claimed.add(first);
   arrivals([]);
   const status = !approve ? 'denied' : ran.length === 0 ? 'refused' : fails(args!) && world.setup.book.tools[one.tool]!.sideEffects !== 'none' ? 'uncertain' : 'completed';
+  accounted(records, id, approve, status);
   const next: Hold = { ...one, status, secret, endedAt: s.now, ...(ran.length > 0 ? { result: `did-${first}` } : {}) };
   const then = ran.length > 0 ? settled(after()) : s;
   return { ...then, holds: s.holds.map((other) => (other === one ? next : other)) };
@@ -527,6 +582,7 @@ async function runCase(c: GateCase): Promise<void> {
 }
 
 export const gate = {
+  summary: (): string => Object.entries(seen).map(([what, times]) => `${what}: ${times}`).join('\n'),
   /** Text that no log line may hold. */
   secrets: ['secret-goal', 'pln_', 'hold_'],
   generate,

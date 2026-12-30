@@ -24,6 +24,7 @@ interface Target {
   generate(r: Random): unknown;
   run(input: unknown): Promise<void>;
   close(): Promise<void>;
+  summary?(): string;
 }
 /** Counting starts before the code under test loads. */
 const coverage = await startCoverage();
@@ -115,5 +116,6 @@ if (only !== null) {
     for (const name of Object.keys(done)) for (let n = 0; n < COUNTS[name]! / 80 && left(name); n += 1) await runMade(name, done[name]!++);
   }
   say(`${Object.entries(done).map(([name, count]) => `${count} ${name} cases`).join(', ')}: no finding\n${await coverage()}`);
+  for (const name of Object.keys(done)) if (TARGETS[name]!.summary !== undefined) say(TARGETS[name]!.summary!());
 }
 for (const target of Object.values(TARGETS)) await target.close();

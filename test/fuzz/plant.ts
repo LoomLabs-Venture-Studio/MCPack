@@ -88,6 +88,15 @@ const FAULTS: readonly Fault[] = [
   { name: 'holds: another client of the person gets the result', file: 'holds/check-back', from: '!callers.has(record.principalKey) || ', to: '', found: JUDGED },
   { name: 'holds: one approved for other rules runs', file: 'approvals/run', from: "if (!sameHold(record, runs, rule)) return final('rules_changed', 'rules.other_hold');", to: '', found: /approved call runs once/ },
   { name: 'holds: an approved one runs past a cap', file: 'approvals/run', from: 'if (!read.ok || !read.capsHaveRoom) {', to: 'if (!read.ok) {', found: /approved call runs once/ },
+  { name: 'holds: one waits a minute only', file: 'holds/admit', from: 'DEFAULT_HOLD_TTL_MS = 24 * 3600 * 1000', to: 'DEFAULT_HOLD_TTL_MS = 60 * 1000', found: JUDGED },
+  { name: 'holds: one ends a second after it is made', file: 'holds/admit', from: ': Math.min(now + ttl, planExpiresAt);', to: ': Math.min(now + 1000, planExpiresAt);', found: JUDGED },
+  { name: 'holds: the same call under another plan gets the same hold', file: 'holds/hold-store', from: 'JSON.stringify([quotaKey, planId, contentHash])', to: 'JSON.stringify([quotaKey, contentHash])', found: JUDGED },
+  { name: 'holds: a result is told for ever', file: 'holds/check-back', from: '(record.resultUntil !== undefined && now >= record.resultUntil)', to: 'false', found: JUDGED },
+  { name: 'holds: a check-back ignores its arguments', file: 'holds/check-back', from: '!matchesContentHash(holds.contentKey(), input.tool, input.canonicalArgs, record.contentHash)', to: 'false', found: JUDGED },
+  { name: 'holds: a plan hold counts only until its plan ends', file: 'plans/admission', from: 'const until = Math.max(plan.expiresAt, now + PLAN_HOLD_MIN_COUNT_MS);', to: 'const until = plan.expiresAt;', found: JUDGED },
+  { name: 'holds: one that needs no hold any more is refused', file: 'approvals/run', from: "if (!sameHold(record, runs, rule)) return final(", to: "if (!sameHold(record, runs, rule) || runs.every((r) => r.decision.outcome !== 'hold')) return final(", found: /approved call runs once/ },
+  { name: 'record: an approved run starts without its approval', file: 'approvals/run', from: 'evidence: input.parts.evidence,', to: 'evidence: [],', found: /leaves its records and no other/ },
+  { name: 'record: a run ends twice', file: 'pipeline/reserve', from: '[record(got.value, next)]), ...(added?.evidence ?? [])];', to: '[record(got.value, next)]), ...(added?.evidence ?? []), ...(added?.evidence ?? [])];', found: /leaves its records and no other/ },
   { name: 'holds: one more may wait than the limit', file: 'holds/admit', from: 'holds.length + 1 > limits.pendingHolds', to: 'holds.length > limits.pendingHolds', found: JUDGED },
 ];
 
