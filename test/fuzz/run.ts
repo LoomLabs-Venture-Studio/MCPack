@@ -3,7 +3,7 @@
  *
  *   npm run fuzz                              the pull-request run: seed 1, a set count of cases for each target
  *   npm run fuzz -- --seed 7 --minutes 20     for a time, every target in turn
- *   npm run fuzz -- --target approver         only one target: raw, approver
+ *   npm run fuzz -- --target approver         only one target: raw, approver, gate
  *   npm run fuzz -- --seed 7 --only raw:1234  one case again; `--save f.json` also writes it, and a file put in saved/ always runs
  *
  * `--quiet`, for a public log, prints no input and no detail, only the broken rule's name: the seed and the case are enough to see it at home.
@@ -27,9 +27,9 @@ interface Target {
 }
 /** Counting starts before the code under test loads. */
 const coverage = await startCoverage();
-const TARGETS = { raw: (await import('./raw.js')).raw, approver: (await import('./approver.js')).approver } as Readonly<Record<string, Target>>;
+const TARGETS = { raw: (await import('./raw.js')).raw, approver: (await import('./approver.js')).approver, gate: (await import('./gate.js')).gate } as Readonly<Record<string, Target>>;
 /** Cases in the pull-request run. */
-const COUNTS: Readonly<Record<string, number>> = { raw: 40_000, approver: 4_000 };
+const COUNTS: Readonly<Record<string, number>> = { raw: 40_000, approver: 4_000, gate: 4_000 };
 /** How long a case may take before it counts as a hang. A usual one takes under a millisecond. */
 const HANG_MS = 60_000;
 
