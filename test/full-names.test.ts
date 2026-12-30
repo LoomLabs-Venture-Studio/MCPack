@@ -320,6 +320,14 @@ describe('GW-N3: a call by the name without the ID', () => {
     }
     expect(server.called()).toEqual([]);
   });
+
+  it('a role that lists it starts, and doesn\'t get the tool', { timeout: SPAWN_TIMEOUT }, async () => {
+    const server = await stdioServer(ID);
+    const call = await connect(await start(server, { roles: { agent: { tools: ['issue_refund', 'files.note'] } }, defaultRole: 'agent' }));
+    for (const name of ['issue_refund', 'files.issue_refund']) expect(textOf(await call(name))).toBe(`Unknown tool: ${name}`);
+    expect(textOf(await call('files.note'))).toBe('noted');
+    expect(server.called()).toEqual(['note']);
+  });
 });
 
 describe('GW-N4: a server cannot take a name that something else is granted or ruled by', () => {
