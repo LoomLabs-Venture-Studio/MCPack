@@ -2,8 +2,9 @@
  * The suite of the four guarantees (21C contracts §4.2): the cases of one file, each judged for all four, the minimum
  * counts, and the broken variants of one guarantee, each of which must be found within the file's cases.
  *
- * On a failure the seed, the case and its steps are printed. `MCPACK_GUARANTEES_SEED=<seed>` runs that one alone, with
- * everything that happened.
+ * On a failure the seed, the case and its steps are printed. To run that one again, set `from` to the seed and `count` to
+ * 1 in the test file: the case is printed with everything that happened, and judged. The counts and the variants, which
+ * mean nothing for one case, are left out.
  */
 import { rmSync } from 'node:fs';
 import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -85,7 +86,7 @@ export const BROKEN: Readonly<Record<string, Broken>> = {
     guarantee: 4, says: /^IV-4: .* was given: the session's last activity is/,
     store: (store, hook) => (batch, options) => store.commit(!hook && phases(batch).includes('completed') ? without(batch) : batch, options),
   },
-  // Beyond the eight of §4.2: without these two, nothing would notice the first two allowances grow too wide.
+  // Beyond the eight of §4.2: without these three, nothing would notice an allowance of the model grow too wide.
   'a flag set for a name that had room': {
     guarantee: 4, says: /^IV-4: .*though it had room/,
     merge: (before, { tool }, merged) => (before.tools.length === 0 || before.tools.includes(tool) ? merged : { ...merged, tools: before.tools, toolsFull: true }),
@@ -95,6 +96,15 @@ export const BROKEN: Readonly<Record<string, Broken>> = {
     store: (store) => async (batch, options) => {
       const done = await store.commit(batch, options);
       return done.ok && phases(batch).includes('authorized') && !phases(batch).includes('approval') ? { ok: false, conflict: 'journal_failed' } : done;
+    },
+  },
+  "a dispatch that doesn't join because a session that had ended has its tool": {
+    guarantee: 4, says: /^IV-4: .* started .*: the session's last activity is/,
+    store: (store) => async (batch, options) => {
+      const [key, next] = (Object.entries(batch.put).find(([name, value]) => isSession(name) && value !== null) ?? []) as [string?, SessionRecord?];
+      const old = key === undefined || !phases(batch).includes('authorized') ? undefined : (await store.get<SessionRecord>(key))?.value;
+      const begunAnew = old !== undefined && next!.startedAt > old.startedAt;
+      return store.commit(begunAnew && next!.tools.every((tool) => old.tools.includes(tool)) ? without(batch) : batch, options);
     },
   },
 };
@@ -126,7 +136,7 @@ const MOST: Readonly<Record<Allowance, number>> = {
 
 const story = (c: Case, { wrong }: Verdict, happened?: Happened): string => {
   const { steps, ...rest } = c;
-  return [`seed ${c.seed}: ${JSON.stringify(rest)}`, ...steps.map((step, i) => `  ${i}. ${JSON.stringify(step)}`), ...wrong, ...(happened?.events ?? []).map((event) => JSON.stringify(event)), `Again: MCPACK_GUARANTEES_SEED=${c.seed} with this file alone.`].join('\n');
+  return [`seed ${c.seed}: ${JSON.stringify(rest)}`, ...steps.map((step, i) => `  ${i}. ${JSON.stringify(step)}`), ...wrong, ...(happened?.events ?? []).map((event) => JSON.stringify(event)), `Again, with everything that happened: set \`from: ${c.seed}\` and \`count: 1\`${c.copies > 1 ? `, with \`copies: ${c.copies}\`,` : ''} in this test file.`].join('\n');
 };
 
 /** One file's cases: `count` of them from the seed `from`, and the variants of `guarantees`. */
@@ -144,10 +154,9 @@ export function guarantees({ from, count, copies = 1, variants, least = LEAST, l
     const verdict = judge(happened, c);
     return { c, happened, verdict };
   };
-  const only = process.env['MCPACK_GUARANTEES_SEED'];
-  if (only !== undefined) {
-    it(`seed ${only}`, { timeout: 60_000 }, async () => {
-      const { c, happened, verdict } = await one(Number(only));
+  if (count === 1) {
+    it(`seed ${from} alone`, { timeout: 60_000 }, async () => {
+      const { c, happened, verdict } = await one(from);
       process.stderr.write(`${story(c, verdict, happened)}\n`);
       expect(verdict.wrong).toEqual([]);
     });
