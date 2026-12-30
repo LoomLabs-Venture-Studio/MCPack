@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is calling, maps that caller to a role, and checks every call against the role; with a rulebook it also decides each call against the plan the agent declared, and holds the calls a person must approve. Discovery through `search_tools` stays the way in. This entry records the breaking changes and known limits of the first three 2.0 phases: the SDK 2.x port and identity foundation (Phase 17), the gate pipeline with declared plans, holds and approvals (Phase 18), and the sealed rulebook, the durable journal shared by every copy of a deployment, and evidence (Phase 19). Nothing here is published yet: `@llvs/mcpack` on npm is still 1.1.x. Coming from 1.1, start with the [migration guide](./docs/migration-v2.md). Upgrading is not a drop-in change: 2.0 needs Node.js 22.13 and the SDK 2.x packages, serves through new functions, and denies by default.
 
+### Several tool servers (Phase 21D, in progress)
+
+- **Server IDs MCPack keeps.** `local`, `wrap`, `prototype`, `constructor` and every ID that starts with `mcpack` are refused: in the configuration, by `manifestToolPins` and by `mcpack manifest pins`. `local` and `wrap` still name MCPack's own pin sources (`--tools … --upstream local`, build and wrap mode).
+- **No `*` in names.** A role name, tool name or role entry with a `*` refuses the start, in every mode and in `manifestToolPins`. Only the value `'*'` stays: all tools.
+- **A stdio server's tool list is read as strictly as an HTTP server's.** A repeated page cursor, or one name listed twice (also on a later page), now refuses the start and `mcpack manifest pins`, instead of dropping the rest without a word.
+
 ### Response hook and sessions (Phase 21C, in progress)
 
 - **A page for operators,** [sessions across a person's agents](./docs/sessions.md): a rulebook to start from, how to group agents, what a detector costs and the limits. An operator's run again that a session rule refuses is now described as it behaves (with the rule in `denyIf`, the agent's next call is refused too).

@@ -1581,10 +1581,9 @@ describe('BIN-8: manifest pins', () => {
     expect(Object.keys(JSON.parse(json.stdout) as object)).toEqual(['upstream', 'tools']);
   });
 
-  it('BIN-8: a paged upstream gives every tool, by proxy mode\'s rules (a name repeated on a later page and a repeated cursor); its pins start the proxy', CHILD, async () => {
+  it('BIN-8: a paged upstream gives every tool; its pins start the proxy', CHILD, async () => {
     const run = await pinsOf('paged', ['--upstream', 'tracker']);
     expect(run.code).toBe(MCPACK_EXIT.ok);
-    // Page 3 repeats echo with another description: skipped, as startup skips it.
     expect(JSON.parse(run.stdout)).toEqual(fixturePins('tracker'));
     await proxyStarts('tracker', 'paged', JSON.parse(run.stdout));
   });
@@ -1615,7 +1614,11 @@ describe('BIN-8: manifest pins', () => {
       'lone-surrogate',
       'the upstream\'s tools can\'t be pinned: tools[5].inputSchema has a key with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses, so the manifest can\'t pin it.',
     ],
-    ['duplicate-name', 'the upstream\'s tools can\'t be pinned: tools[5].name is also the name of tools[0]; each tool is listed once.'],
+    ['duplicate-name', 'upstream "tracker": tools/list gives one tool name two different definitions.'],
+    ['twice-across-pages', 'upstream "tracker": tools/list gives one tool name twice.'],
+    ['redefined-across-pages', 'upstream "tracker": tools/list gives one tool name two different definitions.'],
+    ['repeat-cursor', 'upstream "tracker": tools/list repeats a page cursor, so its list can\'t be read to the end.'],
+    ['star-name', 'the upstream\'s tools can\'t be pinned: tools[5].name has a "*", which no tool name may hold; rename the tool.'],
   ])('BIN-8: an upstream in mode %s can\'t be pinned: exit 3, and it is stopped', CHILD, async (mode, message) => {
     expect(await pinsOf(mode, ['--upstream', 'tracker'])).toEqual({ code: MCPACK_EXIT.invalid, stdout: '', stderr: `mcpack: ${message}\n` });
   });

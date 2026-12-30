@@ -2718,7 +2718,7 @@ mcpack manifest pins --tools <file> --upstream <local|wrap|id> [--json]
 mcpack manifest pins --upstream <id> --url <https-url> [--bearer <file>] [--secret-header <Name>[:<scheme>]=<file>]... [--header <Name>=<value>]... [--ca <file>] [--timeout-ms N] [--json]
 ```
 
-- **The first form** starts `<command>` as proxy mode starts an upstream (`PATH` plus each `--env` variable). It lists the command's tools through every page of `tools/list`, prints the manifest's `tools` array, and stops the command. `--timeout-ms` is a whole number from 1 to 600,000 (default 30,000).
+- **The first form** starts `<command>` as proxy mode starts an upstream (`PATH` plus each `--env` variable). It lists the command's tools through every page of `tools/list`. It refuses, as proxy mode's startup does, a repeated cursor and a name listed twice. It prints the manifest's `tools` array, and stops the command. `--timeout-ms` is a whole number from 1 to 600,000 (default 30,000).
 - **The second form** reads a JSON array of tools in their `tools/list` wire form: `{ name, description?, inputSchema? }`, other members ignored. It covers build mode (`local`) and wrap mode (`wrap`).
 - **The third form** is for a remote server over HTTPS. `--secret-header Authorization:Token=/path` sends `Authorization: Token <content>`; without `:<scheme>` the file's content is sent as it is; `--bearer <file>` is short for `Authorization:Bearer`. The URL, headers and files follow proxy mode's rules, and the connection and the list are read through the same code as the gate. No login test runs and no tool is called: it opens a session, lists every page and ends the session.
   - `--timeout-ms` limits the whole run, from the first connection through `initialize` to the last page of the list. The 10 s limit on each connection stays. In the first form it stays a limit per request.
@@ -2734,7 +2734,7 @@ mcpack manifest pins --upstream <id> --url <https-url> [--bearer <file>] [--secr
   |---|---|
   | 0 | Printed |
   | 2 | Usage error |
-  | 3 | Something can't be pinned: a schema that isn't JSON, a duplicate or invalid name, a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list. With `--url` also a repeated cursor, two definitions for one name, a list over its limits, or a repeated credential |
+  | 3 | Something can't be pinned: a schema that isn't JSON, a duplicate or invalid name, a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list. With a command or `--url` also a repeated cursor and two different definitions for one name; with a command also one name listed twice with the same definition; with `--url` also a list over its limits, or a repeated credential |
   | 4 | The command couldn't start or didn't answer within `--timeout-ms` (default 30,000), or the `--tools` file couldn't be read. With `--url`: a file that can't be read or trusted, or a connection, certificate, redirect, HTTP status or timeout problem (an HTTP status counts before the body is looked at) |
 
 **Code helper** (main entry):
