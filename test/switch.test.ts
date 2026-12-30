@@ -1413,7 +1413,7 @@ describe('21A-18: a switch whose carried list does not fit one journal batch is 
     await expect(runStartupSwitch(over.sw, { now: () => T0 })).rejects.toThrow(carriedTooLargeMessage(windows + 1, MAX_PAYLOAD_BYTES + 1));
     expect(readFileSync(join(over.h.dir, JOURNAL_FILE)).equals(bytes)).toBe(true);
     expect(carriedTooLargeMessage(100_000, 17_900_000)).toBe(
-      'MCPack: the key switch would carry 100,000 running limits and dead letters by name, more than one journal batch holds (17,900,000 bytes; the limit is 4,194,304, ' +
+      'MCPack: the content-key switch would carry 100,000 running limits and dead letters by name, more than one journal batch holds (17,900,000 bytes; the limit is 4,194,304, ' +
         'about 23,431 names of this length). The switch changed nothing. Keep the current key, and try again when fewer limits are running. See docs/journal.md ("Switching keys or the hash method").',
     );
     await over.sw.close();

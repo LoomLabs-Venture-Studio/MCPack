@@ -371,9 +371,9 @@ export function formatOneJournal(batches: readonly BuiltBatch[]): Uint8Array {
 
 /**
  * `b`'s journal followed by one more batch, correctly chained, whose header names `format` (a newer MCPack's batch
- * when above 2). The builder moves on, so the batch is its last.
+ * when above {@link FORMAT_VERSION}). The builder moves on, so the batch is its last.
  */
-export function withNewerBatch(b: JournalBuilder, format = 3): { readonly bytes: Uint8Array; readonly newer: BuiltBatch } {
+export function withNewerBatch(b: JournalBuilder, format = FORMAT_VERSION + 1): { readonly bytes: Uint8Array; readonly newer: BuiltBatch } {
   const before = b.bytes();
   const newer = b.add([stateRecord(`usage/${keyedTag('sha384', 'c1', 'ee')}`, { used: 1 })]);
   return { bytes: Buffer.concat([before, withHeader(newer.bytes, { format })]), newer };

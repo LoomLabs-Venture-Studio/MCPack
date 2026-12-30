@@ -223,7 +223,7 @@ function windowLive(value: unknown, now: number): boolean {
 export function carriedTooLargeMessage(count: number, bytes: number): string {
   const n = (value: number): string => value.toLocaleString('en-US');
   return (
-    `MCPack: the key switch would carry ${n(count)} running limits and dead letters by name, more than one journal batch holds ` +
+    `MCPack: the content-key switch would carry ${n(count)} running limits and dead letters by name, more than one journal batch holds ` +
     `(${n(bytes)} bytes; the limit is ${n(MAX_PAYLOAD_BYTES)}, about ${n(Math.floor((count * MAX_PAYLOAD_BYTES) / bytes))} names of this length). ` +
     'The switch changed nothing. Keep the current key, and try again when fewer limits are running. See docs/journal.md ("Switching keys or the hash method").'
   );
