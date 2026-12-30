@@ -330,7 +330,9 @@ export async function runLegacyPass(options: LegacyPassOptions): Promise<LegacyR
     const kind = kindOf(record);
     // A plan that a watch copy approved is used by no enforcing copy, under its own rulebook neither.
     if (isOpen(record, at) && underAnotherRulebook(record, policyHash) && !('watch' in record)) blocked = { ...blocked, [kind]: blocked[kind] + 1 };
-    if ('kind' in record && record.kind === 'call' && record.status === 'uncertain' && !deadLetterEnded(record, at) && deadLetterRoles(record.tool).length === 0) unsettleable += 1;
+    // A dead letter as the operator's list has it: uncertain, with a retention, which isn't over.
+    const letter = 'kind' in record && record.kind === 'call' && record.status === 'uncertain' && record.deadLetterUntil !== undefined && !deadLetterEnded(record, at);
+    if (letter && deadLetterRoles(record.tool).length === 0) unsettleable += 1;
   };
   for (const prefix of ['hold/', 'plan/']) {
     for await (const [key, entry] of store.scan(prefix, { fresh: true })) {
