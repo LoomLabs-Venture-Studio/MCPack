@@ -534,3 +534,32 @@ describe('GW-V1: one rulebook over all sources', () => {
     expect(d.crm.received.at(-1)!.headers.authorization).toBe(`Bearer ${d.crm.tokens[0]}`);
   });
 });
+
+// ─── What a start says, with own tools (21D PR 4's hint and counts) ────────────
+
+describe('what a start says about a gate with own tools', () => {
+  it("a proof verifier under a server's bare tool name: the refusal says the full name", async () => {
+    const d = await deployment();
+    await expect(d.start({}, { proofVerifiers: { flood: async () => true } })).rejects.toThrow(
+      `MCPack: config.proofVerifiers names "flood", which is not a tool; write "files.flood": a tool server's tools carry its ID in front.`,
+    );
+  });
+
+  it('an own tool that is removed: what waits for it ends, and its dead letter is counted as one nobody can settle', async () => {
+    const d = await deployment();
+    const g = await d.start({ timeoutMs: 500 });
+    const letter = await hold(g, 'work', { n: 200, how: 'abort' });
+    expect(await approve(g, letter)).toEqual({ ok: true, status: 'executing' });
+    expect(await settled(g, letter)).toBe('uncertain');
+    await hold(g, 'work', { n: 300 });
+    await g.surface.handle.destroy({ timeoutMs: 5_000 });
+
+    d.own.tools.splice(0, 1);
+    const kept = { 'files.crash': FREE, 'files.flood': FREE, note: FREE, 'files.work': RULE, 'crm.work': RULE };
+    const next = await d.start({ rulebook: { planCaps: { '*': { tools: {}, maxExpiresInSeconds: 86_400 } }, tools: kept } });
+    expect(next.lines.filter((line) => /^MCPack: (ended|1 dead letter)/.test(line))).toEqual([
+      expect.stringMatching(/^MCPack: ended 1 call hold: /),
+      expect.stringMatching(/^MCPack: 1 dead letter can't be settled: /),
+    ]);
+  });
+});
