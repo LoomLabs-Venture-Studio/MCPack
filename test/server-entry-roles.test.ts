@@ -20,6 +20,7 @@ import { PROXY_CONFIG_KEYS, assemble } from '../src/serve.js';
 import type { MCPackProxyConfig, MCPackServer, RoleConfig, ToolDefinition } from '../src/types.js';
 import { textOf } from './support/counting-upstream.js';
 import { HEALTHY_IO, PROXY_FIXTURES } from './support/enforce.js';
+import { journalHome, key, lockTable } from './support/journal-gate.js';
 import { createStdioPair } from './support/line-transport.js';
 
 // Real children: room for a runner several times slower than the machine this was written on.
@@ -100,6 +101,7 @@ describe("what '<id>.*' grants", () => {
     ['an entry beside a name it covers, and an own tool', { agent: { tools: ['file.*', 'file.work', 'note'] } }, [...FILE, 'note']],
     ['a v1 list', { agent: ['files.*'] }, FILES],
     ['inherited', { agent: { tools: ['note'], inherits: ['reader'] }, reader: { tools: ['file.*'] } }, [...FILE, 'note']],
+    ['an entry in a role that itself inherits', { agent: { tools: ['file.*'], inherits: ['reader'] }, reader: { tools: ['note'] } }, [...FILE, 'note']],
     ["'*' as it was", { agent: '*' }, ALL],
   ] as const)('%s', async (_label, roles, expected) => {
     const g = await gate({ roles: roles as unknown as RoleConfig });
@@ -226,6 +228,35 @@ describe('it is replaced by names when the roles are copied', () => {
   });
 });
 
+describe('the fingerprint of a start with keys and a journal', () => {
+  it('holds the entry as written: the same names written out are another configuration', async () => {
+    const h = await journalHome('mcpack-star-journal-');
+    cleanups.push(() => rmSync(h.root, { recursive: true, force: true }));
+    // One route for every start: `stdio()` names a new log file each time, which alone is another configuration.
+    const route = stdio('files');
+    const { backend, listed } = await createProxyBackend(readUpstreams([route]) as ProxyUpstream);
+    await backend.close?.();
+    const manifest = at('manifest.json');
+    writeFileSync(manifest, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'star', generation: 1 }, rulebook: null, tools: manifestToolPins(listed, 'files') }), { mode: 0o600 });
+    const keys = Object.fromEntries(['request', 'requestState', 'content', 'webhook', 'principal'].map((purpose) => [purpose, { active: key(purpose) }]));
+    const table = lockTable();
+    const start = async (tools: string[]) => {
+      const server = await startProxy(
+        {
+          ...NAME, upstreams: [route], roles: { agent: { tools } }, defaultRole: 'agent',
+          keys, manifest: { file: manifest, hash: loadManifest(manifest).hash }, journal: { dir: h.dir, fsyncProbe: 'off' },
+        } as unknown as MCPackProxyConfig,
+        { enforceIo: HEALTHY_IO, journalIo: { allowTmpfsForTests: true, locks: table.provider() }, evidenceIo: { log: () => undefined } },
+      );
+      cleanups.push(() => server.handle.destroy({ timeoutMs: 0 }));
+    };
+    await start(['files.*']);
+    await start(['files.*']);
+    // In the order the server lists them, the order the entry is replaced in: nothing but the form differs.
+    await expect(start(listed.map((tool) => `files.${tool.name}`))).rejects.toThrow('another configuration already runs as generation 1');
+  });
+});
+
 describe('the line for a name that nobody has', () => {
   const lineFor = (lines: readonly string[]) => lines.filter((line) => line.includes('names that no tool has'));
   it('names the role, the names and the full name to write, once per start, and refuses nothing', async () => {
@@ -243,11 +274,21 @@ describe('the line for a name that nobody has', () => {
     expect(lineFor(g.lines)).toEqual([`MCPack: role "agent" lists names that no tool has: ${shown} and 3 more.`]);
   });
 
-  it('is not written in build or wrap mode', async () => {
-    const warn = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const server = await createMCPackServer({ name: 's', version: '1.0.0', tools: [note], roles: { a: { tools: ['nope'] } } });
+  it.each([
+    ['build', () => createMCPackServer({ name: 's', version: '1.0.0', tools: [note], roles: { a: { tools: ['nope'] } } })],
+    [
+      'wrap',
+      () => {
+        const server = new Server({ name: 'w', version: '1.0.0' }, { capabilities: { tools: {} } });
+        server.setRequestHandler('tools/list', async () => ({ tools: [{ name: 'files.read', inputSchema: { type: 'object' } }] }));
+        return mcpack(server, { roles: { a: { tools: ['nope'] } } });
+      },
+    ],
+  ])('is not written in %s mode', async (_mode, start) => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    cleanups.push(() => error.mockRestore());
+    const server = await start();
     cleanups.push(() => server.handle.destroy());
-    expect(warn.mock.calls.flat().filter((line) => String(line).includes('names that no tool has'))).toEqual([]);
-    warn.mockRestore();
+    expect(error.mock.calls.flat().filter((line) => String(line).includes('names that no tool has'))).toEqual([]);
   });
 });
