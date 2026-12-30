@@ -176,6 +176,9 @@ describe('GW-N1: every place has the full name; the server and the pins have its
       expect(answer).not.toContain('"hold_id"');
     }, { timeout: 20_000, interval: 50 });
     const failed = textOf(await call('call_tool', { name: 'files.env_report', arguments: {} }));
+    // A plan above the rulebook's cap is held: what its approver signs.
+    const large = JSON.parse(textOf(await call('declare_intent', { goal: 'refund many', tools: ['files.issue_refund'], limits: { 'files.issue_refund': { max_calls: 6, max_measure: 900 } } }))) as { hold_id: string };
+    const planView = (await approvals.get(separateApprover(), large.hold_id))!;
 
     // The server was called by its own names, and nothing else was written there; so are its pins.
     expect(server.called()).toEqual(['issue_refund', 'env_report']);
@@ -189,13 +192,14 @@ describe('GW-N1: every place has the full name; the server and the pins have its
     expect(view.request).toMatchObject({ tool: 'files.issue_refund' });
     expect(view.requestDisplay).toContain('"tool":"files.issue_refund"');
     expect(view.statement).toMatchObject({ tool: 'files.issue_refund' });
+    expect(planView.statement).toMatchObject({ planScope: { tools: ['files.issue_refund'] } });
     const stored = async <T>(prefix: string): Promise<T[]> => {
       const all: T[] = [];
       for await (const [, entry] of store.scan(prefix)) all.push(entry.value as T);
       return all;
     };
-    const [record] = await stored<{ tools: string[]; limits: object; used: object }>('plan/');
-    expect([record!.tools, Object.keys(record!.limits), Object.keys(record!.used)]).toEqual(Array(3).fill(['files.issue_refund']));
+    const plans = await stored<{ tools: string[]; limits: object; used: object }>('plan/');
+    expect(plans.map(({ tools, limits, used }) => [tools, Object.keys(limits), Object.keys(used)])).toEqual(Array(2).fill(Array(3).fill(['files.issue_refund'])));
     expect(await stored('session/')).toMatchObject([{ tools: ['files.env_report', 'files.issue_refund'], classes: ['money'] }]);
     const evidence = (await stored<CallerEvidenceRecord>('evidence/')).filter((each) => 'principalKey' in each);
     const phases = (tool: string) => evidence.filter((each) => each.tool === tool && each.upstream === 'files').map(({ phase }) => phase);
@@ -214,7 +218,7 @@ describe('GW-N1: every place has the full name; the server and the pins have its
     expect(JSON.stringify(analytics)).toContain('files.issue_refund');
 
     // And nowhere the server's own name.
-    const everything = { found, plan, held, answer, failed, view, engineSaw, lines, analytics, metrics: surface.handle.metrics(), stored: await stored('') };
+    const everything = { found, plan, held, answer, failed, view, planView, engineSaw, lines, analytics, metrics: surface.handle.metrics(), stored: await stored('') };
     for (const [place, value] of Object.entries(everything)) expect(JSON.stringify(value), place).not.toMatch(BARE);
   });
 });
