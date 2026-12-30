@@ -1,5 +1,6 @@
-import { connectClientBackend, listAllTools, loadClientClass, ownKeysOnce, readOnce, stoppedFailure } from './backend.js';
+import { connectClientBackend, createBuildBackend, listAllTools, loadClientClass, ownKeysOnce, readOnce, stoppedFailure } from './backend.js';
 import type { ClientBackend, ToolBackend } from './backend.js';
+import { readConfiguredTools } from './build.js';
 import { hasLoneSurrogate } from './canonical.js';
 import { escapeForDisplay } from './display.js';
 import { has, isPlain, kindOf, readHttpUpstream, readHttpUpstreamFiles, readUpstreamId, secretValue } from './http-upstream.js';
@@ -9,16 +10,18 @@ import { remoteServerLine } from './http-login.js';
 import { modeOf, stdioServers } from './enforce/config.js';
 import { launchSensitive } from './enforce/names.js';
 import { stdioServerLine } from './enforce/report.js';
+import { assertNoReservedArguments, assertNoReservedToolNames } from './gate.js';
 import { checkedFileReason, readCheckedFile } from './keys/file-provider.js';
 import type { SecretFileInput } from './manifest/fingerprint.js';
 import { PROXY_CONFIG_KEYS, assemble, checkAtStartup, servingSurface, snapshotForStartup, startAssembled } from './serve.js';
 import type { AssembleInternals } from './serve.js';
 import { backendOf, readSources, startSources } from './sources.js';
-import type { Source } from './sources.js';
+import type { RunningSource, Source } from './sources.js';
 import { StdioMonitor } from './stdio-monitor.js';
 import { UpstreamStartError, UpstreamStdioTransport } from './transport/upstream-stdio.js';
 import type { UpstreamStdioOptions } from './transport/upstream-stdio.js';
-import type { MCPackProxyConfig, MCPackServer } from './types.js';
+import type { MCPackConfig, MCPackProxyConfig, MCPackServer } from './types.js';
+import { assertOwnToolNames } from './upstream-names.js';
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
 
@@ -65,8 +68,14 @@ const SECRET_PATH_MAX_BYTES = 4_096;
 
 const NUL = '\u0000';
 
-/** The most tool servers behind one gate (21D). The public entry takes exactly one until own tools are in too. */
+/** The most tool servers behind one gate (21D). */
 const SERVERS_MAX = 64;
+
+/** What `config.upstreams` must hold. */
+const WANTED = `1 to ${SERVERS_MAX} upstreams`;
+
+/** The end of a refusal of a proxy without a tool server. */
+const USE_BUILD_MODE = 'For your own tools alone, use createMCPackServer.';
 
 const entryLabel = (index: number): string => `config.upstreams[${index}]`;
 
@@ -179,22 +188,17 @@ function readSecretFileNames(value: unknown, id: string, env: readonly string[],
   return Object.freeze(entries);
 }
 
-/** How many entries `config.upstreams` holds: exactly one, or with `several` 1 to {@link SERVERS_MAX}. */
-function countUpstreams(value: unknown, several: boolean): number {
-  const wanted = several ? `1 to ${SERVERS_MAX} upstreams` : 'exactly one upstream';
+/** How many entries `config.upstreams` holds: 1 to {@link SERVERS_MAX}. */
+function countUpstreams(value: unknown): number {
   if (value === undefined) {
-    throw new Error(`MCPack: proxy mode needs config.upstreams, holding ${wanted}: [{ id, transport: 'stdio', command }].`);
+    throw new Error(`MCPack: proxy mode needs config.upstreams, holding ${WANTED}: [{ id, transport: 'stdio', command }]. ${USE_BUILD_MODE}`);
   }
   if (!Array.isArray(value)) {
-    throw new Error(`MCPack: config.upstreams must be an array holding ${wanted}, but it is ${kindOf(value)}.`);
+    throw new Error(`MCPack: config.upstreams must be an array holding ${WANTED}, but it is ${kindOf(value)}.`);
   }
   const length = readOnce(value, 'length', 'config.upstreams.length') as number;
-  if (length < 1 || length > (several ? SERVERS_MAX : 1)) {
-    throw new Error(
-      `MCPack: config.upstreams must hold ${wanted}, but it ${length === 0 ? 'is empty' : `holds ${length}`}` +
-        `${several ? '' : '; several upstreams arrive in v2.x'}.`,
-    );
-  }
+  if (length < 1) throw new Error(`MCPack: config.upstreams must hold ${WANTED}, but it is empty. ${USE_BUILD_MODE}`);
+  if (length > SERVERS_MAX) throw new Error(`MCPack: config.upstreams must hold ${WANTED}, but it holds ${length}.`);
   return length;
 }
 
@@ -204,11 +208,11 @@ function countUpstreams(value: unknown, several: boolean): number {
  *
  * @since v2.0 (Phase 21)
  */
-function readToolServers(value: unknown, several: boolean): readonly (ProxyUpstream | HttpUpstream)[] {
+function readToolServers(value: unknown): readonly (ProxyUpstream | HttpUpstream)[] {
   let at = entryLabel(0);
   try {
     const labels = new Map<string, string>();
-    return Array.from({ length: countUpstreams(value, several) }, (_, index) => {
+    return Array.from({ length: countUpstreams(value) }, (_, index) => {
       at = entryLabel(index);
       const upstream = readEntry(value as unknown[], index);
       const earlier = labels.get(upstream.id);
@@ -225,12 +229,12 @@ function readToolServers(value: unknown, several: boolean): readonly (ProxyUpstr
 }
 
 /**
- * The one entry of `config.upstreams`: {@link readEntry} for a list that must hold exactly one.
+ * The first entry of `config.upstreams` by itself, for MCPack's own tests of one tool server: {@link readEntry}.
  *
  * @since v2.0 (Phase 18)
  */
 export function readUpstreams(value: unknown): ProxyUpstream | HttpUpstream {
-  countUpstreams(value, false);
+  countUpstreams(value);
   return readEntry(value as unknown[], 0);
 }
 
@@ -514,12 +518,13 @@ export async function createProxyBackend(
 // ─── Entry Point ────────────────────────────────────────────────────────────────
 
 /**
- * Put MCPack in front of one MCP server: one that it starts itself, or a
- * remote one that it reaches over HTTPS. Proxy mode (D-18-09; ADR-002 §2).
+ * Put MCPack in front of 1 to 64 MCP servers: ones that it starts itself,
+ * remote ones that it reaches over HTTPS, and beside them tools you write
+ * yourself. Proxy mode (D-18-09; ADR-002 §2).
  * Async, like `createMCPackServer` (D-18-28).
  *
  * `config` is the shared configuration (roles, identity, rulebook, keys…)
- * plus `upstreams`, holding exactly one upstream. A stdio one:
+ * plus `upstreams`, the list of servers. A stdio one:
  *
  * ```ts
  * const proxy = await createMCPackProxy({
@@ -533,12 +538,15 @@ export async function createProxyBackend(
  * A remote one is `{ id, transport: 'http', url, headers?, secretHeaders?, caFile?, idleTimeoutMs? }`
  * (docs/proxy.md): MCPack connects in place of starting it, and steps 2 and the stopping below are a stdio upstream's.
  *
+ * `tools` are your own tools, as `createMCPackServer` takes them: your handlers run in the gate, under every rule of
+ * build mode. Their names have no dot, so a name alone says where a tool comes from. `name` and `version` are what
+ * the gate calls itself: required with more than one server or with `tools`; one server alone gives its own.
+ *
  * 1. The configuration's own keys are read once, and the top-level keys and
- *    the upstream entry are checked before anything is started: an unknown
- *    key (`name`, `version` and `tools` included: they come from the
- *    upstream), any number of upstreams but one ("several upstreams arrive
- *    in v2.x"), or a bad entry is refused with `MCPack: …`.
- * 2. The upstream is started without a shell, with `PATH` plus only the
+ *    the upstream entries are checked before anything is started, and so are
+ *    your own tools: an unknown key, no upstream or more than 64, an ID given
+ *    twice, a bad entry or a bad tool is refused with `MCPack: …`.
+ * 2. All upstreams are started at the same time, each without a shell, with `PATH` plus only the
  *    variables named in its `env` (D-18-30) and those its `secretFiles`
  *    give, read by MCPack after the separate-OS-user check (21A-13a), its
  *    stderr inherited. MCPack
@@ -563,10 +571,10 @@ export async function createProxyBackend(
  * watch mode every key it doesn't always strip), then MCPack's own
  * idempotency key and execution ID; a run on approval carries only MCPack's
  * two. Evidence records about the upstream's tools carry its `id` as
- * `upstream`. An upstream that exits after startup is not restarted:
+ * `upstream`; those about your own tools have none. An upstream that exits after startup is not restarted:
  * every later call then fails as never sent, until MCPack itself restarts.
  *
- * @param config - The shared settings plus `upstreams`: one `UpstreamConfig` or `HttpUpstreamConfig`
+ * @param config - The shared settings plus `upstreams`: 1 to 64 `UpstreamConfig` or `HttpUpstreamConfig` entries
  * @returns `{ handle, serveStdio, createHttpListener, createApproverListener }`
  * @since v2.0 (Phase 18)
  */
@@ -633,21 +641,45 @@ function httpSource(upstream: HttpUpstream, entry: string, enforce: boolean): So
   };
 }
 
-/** {@link AssembleInternals}, and what the public entry doesn't take yet. */
-export interface ProxyInternals extends AssembleInternals {
-  /**
-   * 1 to {@link SERVERS_MAX} tool servers in place of exactly one (21D), and the gate's name and version when there is more
-   * than one. Until the public entry takes several, only MCPack's own tests give it.
-   */
-  readonly several?: { readonly name: string; readonly version: string };
+/**
+ * The operator's own tools, checked as build mode checks its tools, and for a name that could be a server's: a source
+ * that is there from the outset. It has nothing to read, to start or to stop.
+ */
+function ownTools(listed: unknown, serverInfo: GateInfo): RunningSource {
+  const tools = readConfiguredTools(listed);
+  const names = tools.map((tool) => tool.name);
+  assertOwnToolNames(names);
+  assertNoReservedToolNames(names);
+  assertNoReservedArguments(tools);
+  const { backend, toolDefinitions } = createBuildBackend(tools);
+  return { backend, toolDefinitions, listed: toolDefinitions, serverInfo, server: { id: 'local' }, gone: () => false, serving: () => undefined };
+}
+
+interface GateInfo {
+  readonly name: string;
+  readonly version: string;
+}
+
+/** The gate's own name and version, or undefined for a gate with one source that gives none: then they are that server's. */
+function readGateInfo({ name, version }: Readonly<Record<string, unknown>>, sources: number): GateInfo | undefined {
+  if (sources === 1 && name === undefined && version === undefined) return undefined;
+  for (const [key, value] of Object.entries({ name, version })) {
+    if (typeof value === 'string' && value !== '') continue;
+    throw new Error(
+      `MCPack: config.${key} is required, a non-empty string: ` +
+        (sources === 1 ? 'config.name and config.version go together.' : 'with several tool servers, or tools of your own, the gate needs a name and a version.'),
+    );
+  }
+  return { name: name as string, version: version as string };
 }
 
 /**
- * Proxy mode with MCPack's own seams (`internal`: test stores and I/O, the check's seam, and several servers). The public
+ * Proxy mode with MCPack's own seams (`internal`: test stores and I/O, and the check's seam). The public
  * entry point is {@link createMCPackProxy}, which gives none. Not exported from the package.
  *
  * The startup order (draft §1.5; 21D): the configuration's deep snapshot and its unknown-key check; the shape of every
- * upstream entry; the separate-OS-user check; every credential file, once; and only then every server at the same time
+ * upstream entry, and the gate's name and version; the separate-OS-user check; the operator's own tools, as build mode
+ * checks them after it; every credential file, once; and only then every server at the same time
  * ({@link startSources}), each HTTP one's login test before its real credential. When all have started: the pins, roles,
  * rulebook, keys and journal. A refusal at any step before the start starts nothing; one after it stops every server and
  * waits until all have ended. The files' bytes are kept until the fingerprint and the binding are made, then zeroed,
@@ -656,13 +688,16 @@ export interface ProxyInternals extends AssembleInternals {
  * @internal
  * @since v2.0 (Phase 21)
  */
-export async function startProxy(config: MCPackProxyConfig, internal: ProxyInternals = {}): Promise<MCPackServer> {
-  const several = Object.hasOwn(internal, 'several') ? internal.several : undefined;
-  const snapshot = snapshotForStartup(config, PROXY_CONFIG_KEYS);
-  const upstreams = readToolServers((snapshot as { readonly upstreams?: unknown }).upstreams, several !== undefined);
+export async function startProxy(config: MCPackProxyConfig, internal: AssembleInternals = {}): Promise<MCPackServer> {
+  const snapshot = snapshotForStartup(config, PROXY_CONFIG_KEYS) as MCPackConfig & Record<string, unknown>;
+  const upstreams = readToolServers(snapshot.upstreams);
+  const { tools } = snapshot;
+  const info = readGateInfo(snapshot, upstreams.length + (tools === undefined ? 0 : 1));
   // Before anything starts or any credential is read: a server MCPack starts runs as the gate's user, with its credentials.
   // In enforce mode the check also refuses a stdio upstream the operator didn't confirm; in watch mode a line says it.
   checkAtStartup(snapshot, internal);
+  // Own tools come first: they are the gate's own code, and whatever is wrong with them is known before anything starts.
+  const own = tools === undefined ? [] : [ownTools(tools, info!)];
   // stderr by default: stdout is the protocol's.
   const log = internal.evidenceIo?.log ?? ((line: string) => console.error(line));
   const enforce = modeOf(snapshot) === 'enforce';
@@ -679,20 +714,20 @@ export async function startProxy(config: MCPackProxyConfig, internal: ProxyInter
     if (enforce) for (const upstream of upstreams) if (has(upstream, 'transport')) log(remoteServerLine(upstream.id));
     // Once for all, so that a missing package is one refusal and nothing has started.
     await loadClientClass(undefined, PROXY_PEER_MISSING);
-    const running = await startSources(sources, log);
+    const running = [...own, ...(await startSources(sources, log))];
     const backend = backendOf(running);
     try {
       const assembled = assemble(snapshot, {
         ...internal,
         backend,
         toolDefinitions: running.flatMap(({ toolDefinitions }) => toolDefinitions),
-        // One server gives the gate its own name and version.
-        serverInfo: running.length === 1 ? running[0]!.serverInfo : several!,
+        // One server gives the gate its own name and version, unless the configuration has them.
+        serverInfo: info ?? running[0]!.serverInfo,
         configKeys: PROXY_CONFIG_KEYS,
         // Each ID names evidence and the manifest's pins; each route is in the fingerprint and the binding (19-06, 21D).
         upstream: running.map(({ server, listed }) => ({ ...server, listed })),
       });
-      const metrics = running.map((source) => [source.server.id, source.metrics] as const);
+      const metrics = running.flatMap(({ server, metrics: read }) => (read === undefined ? [] : [[server.id, read] as const]));
       assembled.metrics.register('upstreams', () => Object.fromEntries(metrics.map(([id, read]) => [id, read()])));
       const surface = servingSurface(await startAssembled(assembled));
       for (const source of running) source.serving(() => assembled.gate.isClosing());

@@ -4,5 +4,5 @@
  */
 import { startProxy } from '../../src/proxy.js';
 
-await startProxy({ allowAll: true, upstreams: JSON.parse(process.argv[2]!) }, { several: { name: 'fleet', version: '1.0.0' } });
+await startProxy({ allowAll: true, name: 'fleet', version: '1.0.0', upstreams: JSON.parse(process.argv[2]!) });
 process.stdout.write('serving\n');

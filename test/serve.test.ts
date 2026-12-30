@@ -240,7 +240,7 @@ describe('W6-L1: an unknown top-level config key is refused, before the embeddin
     '"roles", "allowAll", "defaultRole", "enforce", "identity", "roleMapping", "stdio", "keys", "rulebook", "riskEngine", "callerStatus", ' +
     '"proofVerifiers", "developerApprover", "holdEvents", "holdPrompt", "index", "session", "embeddings", "manifest", "journal", "evidence", "name", "version", "tools"';
 
-  it('pins the accepted keys: MCPackConfig\'s, plus name, version and tools (build), tools (wrap) or upstreams (proxy)', () => {
+  it('pins the accepted keys: MCPackConfig\'s, plus name, version and tools (build), tools (wrap) or upstreams, name, version and tools (proxy)', () => {
     const declared = [
       'roles', 'allowAll', 'defaultRole', 'enforce', 'identity', 'roleMapping', 'stdio', 'keys', 'rulebook', 'riskEngine',
       'callerStatus', 'proofVerifiers', 'developerApprover', 'holdEvents', 'holdPrompt', 'index', 'session', 'embeddings',
@@ -248,7 +248,7 @@ describe('W6-L1: an unknown top-level config key is refused, before the embeddin
     ];
     expect(BUILD_CONFIG_KEYS).toEqual([...declared, 'name', 'version', 'tools']);
     expect(WRAP_CONFIG_KEYS).toEqual([...declared, 'tools']);
-    expect(PROXY_CONFIG_KEYS).toEqual([...declared, 'upstreams']);
+    expect(PROXY_CONFIG_KEYS).toEqual([...declared, 'upstreams', 'name', 'version', 'tools']);
     expect(Object.isFrozen(BUILD_CONFIG_KEYS) && Object.isFrozen(WRAP_CONFIG_KEYS) && Object.isFrozen(PROXY_CONFIG_KEYS)).toBe(true);
   });
 

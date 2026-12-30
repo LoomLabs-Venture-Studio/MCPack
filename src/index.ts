@@ -1,6 +1,6 @@
 export { mcpack } from './wrap.js';
 export { createMCPackServer } from './build.js';
-// Phase 18 — proxy mode with one stdio upstream (18-18; D-18-09, D-18-30)
+// Phase 18 — proxy mode (18-18; D-18-09, D-18-30); Phase 21D: 1 to 64 tool servers, and your own tools beside them
 export { createMCPackProxy } from './proxy.js';
 
 export type {

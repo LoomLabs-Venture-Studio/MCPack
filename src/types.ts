@@ -496,18 +496,36 @@ export interface HttpUpstreamConfig {
 
 /**
  * Configuration for proxy mode (`createMCPackProxy`): the shared settings plus
- * `upstreams`, which holds exactly one upstream in this release (several
- * upstreams arrive in v2.x). The server's name, version and tools come from
- * the upstream, so `name`, `version` and `tools` are refused.
+ * `upstreams`, 1 to 64 tool servers, each with an `id` of its own. Beside them
+ * the gate can serve tools you write yourself (docs/proxy.md, "Several tool
+ * servers, and your own tools").
  *
  * @since v2.0 (Phase 18)
  */
 export interface MCPackProxyConfig extends MCPackConfig {
   upstreams: readonly (UpstreamConfig | HttpUpstreamConfig)[];
+  /**
+   * What the gate calls itself towards its clients. Required, with `version`, when there is more than one tool server or
+   * `tools` is given. With one server and nothing else they can be left out: the gate then has that server's own.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  name?: string;
+  /** Goes with `name`. @since v2.0 (Phase 21) */
+  version?: string;
+  /**
+   * Your own tools, as `createMCPackServer` takes them, at least one when given. Every rule of build mode holds for them.
+   * Their names have no dot: one that has is refused, since `<id>.<name>` is a server's tool. A manifest pins them under
+   * `local`.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  tools?: readonly MCPackToolDefinition[];
 }
 
 /**
- * What a build-mode tool handler receives besides its arguments, frozen: the
+ * What the handler of a tool of your own (build mode, and `tools` in proxy
+ * mode) receives besides its arguments, frozen: the
  * caller's verified (or static) principal and its role, the tool's name, the
  * request's abort signal and, on operations MCPack named, the idempotency
  * key. Never a token, never a transport session ID (D-17-19, R-1).
@@ -606,7 +624,8 @@ export type MCPackToolDefinition = ToolDefinition & {
 /**
  * Role configuration: role names mapped to role entries.
  *
- * A role entry is `{ inherits, tools }` (v2), `'*'` (every tool), or a v1
+ * A role entry is `{ inherits, tools }` (v2), `'*'` (every tool: in proxy mode
+ * those of every tool server and your own, so it grows with each you add), or a v1
  * list that mixes tool names and the names of roles it inherits. A v1 list is
  * converted to `{ inherits, tools }` at startup, with a deprecation warning.
  */

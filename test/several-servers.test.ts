@@ -1,6 +1,6 @@
 /**
  * Several tool servers inside one gate (21D PR 5): GW-S1 to GW-S4, GW-C1, GW-N6 and GW-M1, and who owns a child while it
- * starts. The gates start through `startProxy` with its internal seam; the public entry takes one server. Every local
+ * starts. The gates start through `startProxy`, which the public entry calls, with the tests' own check and log. Every local
  * server is a real process that writes down what it got (test/support/fleet-upstream.mjs), every remote one a real HTTPS
  * server, and after each test no process of a server is left.
  */
@@ -17,7 +17,8 @@ import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import { createMCPackProxy } from '../src/index.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { createProxyBackend, readUpstreams, startProxy, upstreamEnv } from '../src/proxy.js';
-import type { ProxyInternals, ProxyUpstream } from '../src/proxy.js';
+import type { ProxyUpstream } from '../src/proxy.js';
+import type { AssembleInternals } from '../src/serve.js';
 import { backendOf, startSources } from '../src/sources.js';
 import type { RunningSource, Source } from '../src/sources.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
@@ -128,11 +129,10 @@ interface Entry {
   readonly entry: Record<string, unknown>;
 }
 let lines: string[] = [];
-const start = (servers: readonly Entry[], extra: object = {}, internal: ProxyInternals = {}): Promise<MCPackServer> => {
+const start = (servers: readonly Entry[], extra: object = {}, internal: AssembleInternals = {}): Promise<MCPackServer> => {
   lines = [];
   const kept = lines;
-  return startProxy({ allowAll: true, upstreams: servers.map(({ entry }) => entry), ...extra } as unknown as MCPackProxyConfig, {
-    several: NAME,
+  return startProxy({ allowAll: true, ...(servers.length > 1 ? NAME : {}), upstreams: servers.map(({ entry }) => entry), ...extra } as unknown as MCPackProxyConfig, {
     enforceIo: HEALTHY_IO,
     evidenceIo: { log: (line) => void kept.push(line) },
     ...internal,
@@ -227,16 +227,6 @@ describe('a close while the child starts leaves no process', () => {
 // ─── The configuration ─────────────────────────────────────────────────────────
 
 describe('the list of tool servers', () => {
-  it('the public entry still takes exactly one; the seam 1 to 64', async () => {
-    const [a, b] = [local('a'), local('b')];
-    expect(await refusal(createMCPackProxy({ allowAll: true, upstreams: [a.entry, b.entry] } as unknown as MCPackProxyConfig))).toBe(
-      'MCPack: config.upstreams must hold exactly one upstream, but it holds 2; several upstreams arrive in v2.x.',
-    );
-    expect(await refusal(start([]))).toBe('MCPack: config.upstreams must hold 1 to 64 upstreams, but it is empty.');
-    expect(await refusal(start(Array.from({ length: 65 }, () => a)))).toBe('MCPack: config.upstreams must hold 1 to 64 upstreams, but it holds 65.');
-    expect([a.events(), b.events()]).toEqual([[], []]);
-  });
-
   it('an ID given twice is refused by name, and each entry by its own place, before anything starts or a file is read', async () => {
     const [a, b] = [local('a', [], { secretFiles: { TOKEN: file('x') } }), local('a')];
     const third = (entry: object): Promise<string> => refusal(start([a, local('b'), { entry: { ...local('c').entry, ...entry } }]));
