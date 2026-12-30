@@ -703,7 +703,7 @@ describe('20-FIX-3: the connection to the tool is lost mid-call (the wrapped ser
         expect(retry).not.toContain('failed');
         expect(upstream.calls('echo')).toBe(1);
         // A later call never reaches the tool. Only proxy mode's own transport can say so (21D): test/upstream-gone.test.ts.
-        const [said, status] = mode === 'proxy' ? [stoppedText('echo'), 'failed'] : [QUOTA_TEXTS.uncertain, 'uncertain'];
+        const [said, status] = mode === 'proxy' ? [stoppedText('payments.echo'), 'failed'] : [QUOTA_TEXTS.uncertain, 'uncertain'];
         expect(plain(textOf(await f.call(ALICE, 'echo', { text: 'again' }, 'op-2')))).toBe(said);
         expect((await f.operation('op-2'))?.status).toBe(status);
         expect(upstream.calls('echo')).toBe(1);
