@@ -68,7 +68,7 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] Board merged PR #12 into `main` (2026-12-23); post-ship docs (CLAUDE.md, PLAYBOOK, STATE, ROADMAP; the README was already current)
 **Next after 21A:** Phase 21B, then 21C, then Phase 22.
 
-### Sprint 6: Phase 21B (remote tool servers) — CONTRACTS SIGNED, BUILDING
+### Sprint 6: Phases 21B (done), 21C (the freeze is left) and 21D (several tool servers behind one gate; design)
 **Priority:** P0
 **Decision (board, 2026-12-26):** the former 21B is split. 21B is HTTP upstreams and a separate OS user for the tool server; 21C is the response hook, sessions, cross-tool rules and the ADR-004 freeze. Both ship in 2.0.0.
 **Acceptance criteria for the draft (no product code in this step):**
@@ -152,7 +152,7 @@ Phase 22's pieces are under Sprint 7. #27 to #53, less #30, cost $261.29 in agen
 |---|---|---|
 | Tests that fail by chance or on a slow runner, 22-16 (#54) | Merged; also a test that no raw plan handle is left on disk (TM-13) | $7.57 (engineer) |
 | An approver's decision answered only from what is on disk (#57) | Merged. Opus QA: nothing serious; two rare wrong answers fixed (`expired` told too early; a good proof refused unasked) | $29.30 (engineer $11.29, QA $8.39, fixes $5.27 and $4.35) |
-| Evidence acknowledged only when it is on disk on both sides (#56) | Open on 2026-12-29, waiting for CI. Three QA passes on a real ext4. Two parts were redesigned: which files the sink may remove (the user decided to finish it, 2026-12-28), and the checkpoint file (a whole line is never cut) | about $84 |
+| Evidence acknowledged only when it is on disk on both sides (#56) | Merged 2026-12-29. Three QA passes on a real ext4. Two parts were redesigned: which files the sink may remove (the user decided to finish it, 2026-12-28), and the checkpoint file (a whole line is never cut) | about $84 |
 
 **After #56, one PR: what is told outside is on disk** (being built since 2026-12-29; Opus, $10 to $18 or a little more): the agent's check-back, another copy's batch that isn't flushed yet, hold events, and commits into a journal that compaction has just replaced.
 **Merged 2026-12-28 and 29** (each PR says what checked it; no human read the code):
@@ -170,7 +170,57 @@ Phase 22's pieces are under Sprint 7. #27 to #53, less #30, cost $261.29 in agen
 | 22-1: security policy, contributor guide, package fields | #63 | $0.75 |
 | 22-10: the threat list brought up to date | #68 | $1.89 |
 
-**Open on 2026-12-29:** 21B PR 12 (the tool server's own user, #73, fix round); 21C PR 6 (sessions over time, #71), PR 7 (the order for direct calls, #72), PR 10 (conformance suite 2, #74); 22-3 (the publishing job, #64); 22-4 (fuzzing, being built); 22-18 (agents with their own identity, #76); 22-23 (the handover between versions, #66); tests that fail on a slow runner (#75).
+**Merged from 2026-12-29 to 2026-12-30** (each PR says what checked it; no human read the code):
+
+| Work | PR | Agents' cost |
+|---|---|---|
+| Evidence acknowledged only when it is on disk on both sides | #56 | $84.00 |
+| 22-3: the publishing job, and the check that rebuilds each package | #64 | $26.40 |
+| 22-23: an older copy steps aside for a newer version | #66 | $34.00 |
+| 21C PR 6: sessions over time | #71 | $43.87 |
+| 21C PR 7: an answer is on disk before anybody gets it | #72 | $21.30 |
+| 21B PR 12: the tool server's own user | #73 | $35.50 |
+| 21C PR 10: conformance suite 2 | #74 | $4.50 |
+| Tests that fail on a slow runner (2) | #75 | $10.20 |
+| 22-18: agents with their own identity | #76 | $3.30 |
+| 22-4: random testing of raw input | #77 | $23.20 |
+| What is told about a hold is on disk, whichever copy wrote it | #78 | $49.07 |
+| 21C PR 8: the hook on direct calls | #80 | $21.80 |
+| 22-4: random testing of the approver API | #81 | $18.92 |
+| 22-17: strict addresses and header names for a remote tool server | #82 | $1.40 |
+| 22-3: five small gaps in the release check | #83 | $0.65 |
+| An approver client that is still sending gets its refusal | #84 | $1.98 |
+| What is kept for a request goes with its connection | #85 | $14.24 |
+| A dead letter's request is gone when its retention ends | #86 | $3.51 |
+| An older version started again doesn't hold up the newer one | #87 | $18.17 |
+| A dead letter can be settled after its retention and a key change | #88 | $23.76 |
+| 21C PR 9: runs on approval; **sessions switched on** | #89 | $37.75 |
+| Tests that fail on a slow runner (3) | #90 | $8.31 |
+| No run again starts after a dead letter's retention | #91 | $2.00 |
+| 21C PR 12: a speed test of answers the hook checks | #92 | $3.01 |
+| 21C PR 12: sessions across copies, `docs/sessions.md` | #93 | $4.66 |
+| 21C PR 12: the cross-agent part of the live test | #94 | $4.14 |
+| A content-key change carries up to about 22,000 running limits (journal format 3) | #95 | $30.60 |
+| 21C PR 11: the four guarantees | #96 | $45.72 |
+| The speed report reaches the log whole | #97 | $1.76 |
+| A clock reset starts after a content-key change | #98 | $8.47 |
+
+Together $586.19 at API prices, the agents only (#56, #64, #66, #71 to #78, #80, #81 and #91 are rounded in their PRs).
+
+**Where it stands (2026-12-30):** 21B is complete. Of 21C, PRs 1 to 12 are merged and sessions are switched on; PR 13, the freeze of `docs/contracts.md`, is left, then the judged speed run with the new cell on a quiet Mac.
+
+**Decisions (the user, 2026-12-29 and 30):**
+1. A run again's time limit is the earlier of the plan's expiry and the end of the dead letter's retention (#91). A replaced person key leaves a marked pseudonym on the record (#88). A mark on a session lasts 48 hours and up to one more minute (#89).
+2. The content key of a busy deployment can be changed in 2.0 (#95; question 3 of the Phase 22 plan).
+3. **Several tool servers behind one gate come in 2.0, not in 2.1** (Phase 21D in `ROADMAP.md`): one MCPack as the gateway for any number of MCP servers, and for tools written in code. The design comes first and the user signs it before any code. **The freeze waits for it.**
+4. A hosted gateway, an admin UI and the like aren't part of 2.0; the plans no longer rule them out for good.
+5. Clarified wording, each dated in the text: 21C §2.4 (two places) and §3.1, `docs/contracts.md` §3.6 and §9.2, 19-FORMAT-DRAFT §3.2, ADR-001 §4.7 item 13.
+6. One more required check in the conformance suite: a sink that skips records by number alone fails (its own PR). It joins the signed list of §14.4 before the freeze.
+7. When the tool server and the person key change at the same start, a waiting approval ends without an evidence record, as `docs/contracts.md` §6 says. It stays so in 2.0: nothing ran, and the start logs how many.
+
+**The lead's rulings, for the record:** the rule "ask again" in an earlier `docs/contracts.md` §3.6 was wrong and is corrected (#93). No older released version has a journal, so 2.0's format 3 was written without the take-over step (#95). Dated notes in 21A's draft (§2.3, B-21A-34) and in `22-PLAN.md` follow from decision 2.
+
+**Running (2026-12-30):** the design for several tool servers; random testing of calls and plans (22-5); the sink check (decision 6).
 
 **Decisions (the user, 2026-12-28 and 29):**
 1. GitHub's safety settings are on (private vulnerability reports, dependency alerts, secret scanning, no forced push or deletion of `main`).
@@ -222,14 +272,14 @@ Phase 22's pieces are under Sprint 7. #27 to #53, less #30, cost $261.29 in agen
 **Plan:** `.planning/phases/22-hardening-docs-and-release/22-PLAN.md`: 22 pieces of work, their acceptance criteria, what each waits for, the fuzzing, and the release in 13 steps. In this file they are 22-1 to 22-22, so as not to be taken for 21B's PRs.
 **Merged 2026-12-28:** the plan (#29, $6.27); 22-2, the release rehearsal (#33, $3.77); 22-7, Docker Desktop's shared folders refused (#40, $1.55); 22-10, the threat list and its check (#37, $13.83); 22-11, the migration guide (#31, $4.35); 22-12, the embeddings adapter 1.2.0 beside 1.1.x and 2.0 (#47, $2.14; not published); 22-14, a newer journal format stops a running copy (#41, $11.02); 22-15 (#49, in the table above).
 **1.1.2 is on npm since 2026-12-28** (22-13; branch `release/1.1.x`, tag `v1.1.2`; `main` records it in #39, $0.46). The user published it.
-**Next (2026-12-29):** 22-8 when the machine is quiet, then 22-9; 22-5 after 22-4 (which became two PRs); 22-17 after question 4 below; 22-6, 19, 20 and 21 after 21C.
+**Next (2026-12-30):** 22-5 runs. 22-8 when the machine is quiet, then 22-9. 22-6, 19, 20 and 21 after 21C and 21D.
 **What checked the plan:** the lead read all of it and checked against the code and GitHub: the cited lines for the two journal faults, the filesystem list and the key limit; the repository's settings; the docs address that answers 404; and that `c0c25d3`, the base of the 1.1.x branch, is the public repository's own first commit. The two journal faults aren't reproduced yet; 22-14 and 22-15 do that first.
 **Estimate:** $200 to $380, and $40 to $120 for what the fuzzing, the busy-server test and the audit find. It was made from 21B's costs before they were corrected, so it is probably high.
 **For the board (section 8 of the plan), open since 2026-12-27:**
 - [x] 1. Turn on GitHub's safety settings for the public repository (yes, 2026-12-28)
 - [x] 2. How to publish to npm (through GitHub, each release approved by the user; 2026-12-28)
-- [ ] 3. Release 2.0 with the limit on changing a busy deployment's content key, or lift it first
-- [ ] 4. Refuse sloppy addresses and headers for remote tool servers before 2.0 (22-17; it changes §1.2 of the signed 21B text)
+- [x] 3. Release 2.0 with the limit on changing a busy deployment's content key, or lift it first (lifted: #95, 2026-12-29)
+- [x] 4. Refuse sloppy addresses and headers for remote tool servers before 2.0 (22-17; it changes §1.2 of the signed 21B text) (yes: #82, 2026-12-29)
 
 ### Sprint 4: Phase 20 (Adapter conformance and end-to-end example) — DONE (merged 2026-12-12, PR #9)
 **Priority:** P0
@@ -383,7 +433,7 @@ A4.2, the design fix round for all 28 gaps, passed QA after two rounds.
 - [x] D7 (stay on TypeScript) and D9 (enforce mode refuses when evidence can't be written; watch-only records a gap) confirmed 2026-12-05.
 - [x] Standing merge approval (2026-12-06): a PR whose only changed file is PLAYBOOK.md may be merged by the CTO once CI passes and the private-names check finds nothing. Every other merge to main still needs the board's approval each time.
 - [x] SDK 2.x license (2026-12-06): the board accepted that `@modelcontextprotocol/server`, `node`, `client` and `core` 2.x are Apache-2.0 (the 2026-12-05 brief had said MIT). MCPack stays MIT and only declares them as peers.
-- [x] v2.1 headline (2026-12-06): support for several MCP servers behind one MCPack is the headline of v2.1, after 2.0.0 ships. That means one combined tool list, prefixes when names collide, each call routed to the right server, and role rules per server. The optional `@llvs/mcpack-gateway` package follows it. Two things in v2.0 keep this from being a breaking change:
+- [x] v2.1 headline (2026-12-06; **moved into 2.0 by the user on 2026-12-30**, Sprint 6): support for several MCP servers behind one MCPack is the headline of v2.1, after 2.0.0 ships. That means one combined tool list, prefixes when names collide, each call routed to the right server, and role rules per server. The optional `@llvs/mcpack-gateway` package follows it. Two things in v2.0 keep this from being a breaking change:
   - Phase 18 keeps the list-shaped `upstreams: [...]` setting (already planned as REQ-v2-proxy-upstreams; one entry works in v2.0).
   - Phase 19's evidence records name the upstream server for every forwarded call, even when there is only one, so the record format doesn't change in v2.1.
 

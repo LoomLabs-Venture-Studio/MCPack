@@ -229,8 +229,8 @@ No runtime behavior changes.
 - Publish `@llvs/mcpack@2.0.0` and the OSS adapter packages. Board checkpoint before publishing, same as Phase 10.
 
 ### v2.x — Later (not scheduled)
-- **One gate in front of many servers** (from v1.2 Phase 11): combined index, collision prefixes, routing, namespace wildcards. Scheduled when a real deployment needs it.
-- **Optional gateway package** (`@llvs/mcpack-gateway`): a CLI that reads a config file, runs several servers behind one endpoint, health-checks them and passes each its own credentials. **Never:** a hosted gateway service, an admin UI, our own OAuth server or a credential store.
+- **One gate in front of many servers** (from v1.2 Phase 11): combined index, collision prefixes, routing, namespace wildcards. Moved into 2.0 on 2026-12-30 (`ROADMAP.md`, Phase 21D).
+- **Optional gateway package** (`@llvs/mcpack-gateway`): a CLI that reads a config file, runs several servers behind one endpoint, health-checks them and passes each its own credentials.
 - **Shared `StateStore` adapter** for running several instances (D8).
 - **Personal data placeholders:** swap personal data for placeholders inside the gate before it reaches the model (from the code-execution article).
 - **Loop and runaway protection** beyond the per-principal caps in Phase 18.

@@ -639,9 +639,9 @@ export interface SessionView {
 
 For a tool with `sideEffects: 'none'`, from the second sentence on: `This tool changes nothing, so you can call it again later. (decision <id>)`
 
-**Runs on approval** are judged with the session as it is then, so an approval can end because the person's session got worse while it waited. An operator's run again (`redispatch`, §6) is judged the same way and counts what its own earlier run added, so a rule on a data class that the tool itself reaches can refuse it (`rules_changed`): settle the dead letter. The agent's next call meets the same rule: with the rule in `hold.when` it is held and runs once approved, with `denyIf` it is refused until the session ends.
+**Runs on approval** are judged with the session as it is then, so an approval can end because the person's session got worse while it waited. An operator's run again (`redispatch`, §6) is judged the same way and counts what its own earlier run added, so a rule on a data class that the tool itself reaches can refuse it (`rules_changed`): settle the dead letter. The agent's next call meets the same rule: with the rule in `hold.when` it is held and runs once approved, with `denyIf` it is refused until the session ends. Collecting a run's stored result adds the tool to the person's session again, also when that result is a text of MCPack's own (`Not run: …`, or that the tool did not answer): that only ever makes a rule stricter.
 
-**Calls at the same moment.** A direct call is judged before its tool joins. So two direct calls of one person at the same moment can both run, even when each tool's rule refuses it once the other has run; so can a direct call beside a run on approval. What a rule must keep apart for certain needs a hold on both tools that doesn't depend on the session, beside the session rule: a run on approval starts only while the session is as its checks read it.
+**Calls at the same moment.** A direct call is judged before its tool joins. So two direct calls of one person at the same moment can both run, even when each tool's rule refuses it once the other has run; so can a direct call beside a run on approval. What a rule must keep apart for certain needs a hold on both tools that doesn't depend on the session, beside the session rule: a run on approval starts only while the session is as its checks read it. A call can also be refused, or marked in watch mode, because of another call's tool whose record is still on its way to the disk and never gets there. It isn't judged again: that only ever makes a rule stricter.
 
 **Groups of agents [DOCUMENTED].** Give each agent its own identity, so each has its own role, and give the agents of one job or owner one `userKey` through a person resolver, so that what one reads and another sends is one session. The cost: one agent's unchecked answer or high score counts for the whole group. Agents with different `userKey`s share nothing.
 
@@ -694,7 +694,7 @@ interface HoldRule {
 
 - **A hit** in `denyIf` is `critical`, in `hold.when` `high`, as for argument conditions. A hold still needs an `effect`, and a session condition in `when` is enough for it. The limit of 16 conditions per list and unique IDs per tool apply.
 - **`reached`** holds when an earlier call reached the class, and also when the session's set of classes is full. **`unscreened`** holds while a mark hasn't ended; no `full` flag affects it.
-- **Both look at earlier calls only.** A call doesn't see its own tool's labels or its own answer.
+- **Both look at earlier calls only.** A call doesn't see its own tool's labels or its own answer. An operator's run again is a later run: it sees what the call's own earlier run added.
 - **A label counts from the configuration that has it,** and so does a hook. Labelling a tool today says nothing about its answers from yesterday, or from a copy still finishing under the old configuration.
 - **`dataClasses` is sorted** in the normalised rulebook and absent when not given, so a rulebook without the new keys has the same policy hash as before.
 
@@ -1410,7 +1410,7 @@ export interface MetaEvidence {
 /** A decision about someone's request. */
 export type CallerEvidenceRecord = EvidenceBase & {
   readonly phase: CallerEvidencePhase;
-  /** Pseudonymous: HMAC of the caller's quota key under the principal key, `hmac-sha384:<principal key ID>:<hex>`. When a hold's caller can't be named under the active principal key (its request was gone or unreadable when the key changed), `principalKey` is the HMAC under that key of the pseudonym stored with the hold, and `rulesFired` has `caller.pseudonym_replaced` (docs/contracts.md §9.2; changed on 2026-12-29 with the board's approval). */
+  /** Pseudonymous: HMAC of the caller's quota key under the principal key, `hmac-sha384:<principal key ID>:<hex>`. When a hold's caller can't be named under the active principal key (for example because its request was gone or unreadable when the key changed), `principalKey` is the HMAC under that key of the pseudonym stored with the hold, and `rulesFired` has `caller.pseudonym_replaced` (docs/contracts.md §9.2; changed on 2026-12-29 with the board's approval). */
   readonly principalKey: KeyedDigest;
   /** The caller's role when decided, at most `PERSISTED_LIMITS.roleBytes` (64) bytes; null = no role. On `approval` and `dead_letter` records, the role of the hold's caller as stored with the hold; the approver's is `approval.approverRole`. */
   readonly role: string | null;
@@ -1551,13 +1551,13 @@ The rules for those late results are §6.3.
 
 **A direct call with no answer.** A direct call of a tool with a rulebook entry that ends with no answer of the tool's own (§6.3, "What is no answer") is never recorded as answered. A tool with side effects gets an `uncertain` record, its usage stays reserved, and a retry of the operation gets the uncertain answer and runs nothing: `quota.uncertain_timeout` at its handler timeout, and `quota.uncertain_error` for a lost connection or a caller's cancellation the tool didn't answer (in wrap and proxy mode, or a build-mode handler rethrowing the abort). A `sideEffects: 'none'` tool's call is denied on its `completed` record and its usage released (`quota.failed_timeout`, `quota.failed_error`). A call an HTTP upstream answered with an HTTP status is recorded the same way. A cancellation before dispatch is recorded the same way, because MCPack can't tell it from a request in flight.
 
-**A call that was never sent** (HTTP upstreams; §6.3). `call.not_sent` among a record's rules is what says so, and MCPack writes it for no other reason. A run whose start landed too late (§6.3) has it on any upstream, with `journal.durable_timeout` as a third rule (2026-12-28; PR #52). None of these records has `toolError`.
+**A call that was never sent** (HTTP upstreams; §6.3). `call.not_sent` among a record's rules is what says so, and MCPack writes it for no other reason. A run whose start landed too late (§6.3) has it on any upstream, with `journal.durable_timeout` as one more rule, at no fixed place in the list (2026-12-28; PR #52). None of these records has `toolError`.
 - **A direct call with a rulebook entry:** `completed`, `deny`, with `quota.failed_not_sent` and `call.not_sent`. Its usage is released, whatever the tool's `sideEffects`.
 - **A later attempt of an uncertain operation:** `uncertain`, `allow`, with `quota.uncertain_error` and `call.not_sent`. An earlier attempt may have been sent, so the usage stays reserved.
 - **A run on approval:** `completed`, `allow`, with `hold.failed` and `call.not_sent`.
 - **A tool without a rulebook entry, and every tool in watch mode:** `completed`, `allow`, with `call.not_sent`.
 
-`principalKey` is the HMAC of the caller's quota key (§2.2) under the principal key. When a hold's caller can't be named under the active principal key (its request was gone or unreadable when the key changed), `principalKey` is the HMAC under that key of the pseudonym stored with the hold, and `rulesFired` has `caller.pseudonym_replaced`. (Changed on 2026-12-29 with the board's approval.)
+`principalKey` is the HMAC of the caller's quota key (§2.2) under the principal key. When a hold's caller can't be named under the active principal key (for example because its request was gone or unreadable when the key changed), `principalKey` is the HMAC under that key of the pseudonym stored with the hold, and `rulesFired` has `caller.pseudonym_replaced`. (Changed on 2026-12-29 with the board's approval.)
 
 ### 9.3 The `toolError` flag **[PROVISIONAL]**
 
