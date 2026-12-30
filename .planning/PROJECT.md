@@ -68,7 +68,7 @@ v2.0 Secure MCP Gate. The full list is in `REQUIREMENTS.md`: product requirement
 - **The approval screen:** built outside MCPack. MCPack ships the approver API, hold events and a developer command-line approver
 - **Several companies in one deployment:** v2.0 serves one company per deployment; multi-company is a future feature (board decision 2026-12-05)
 - **State shared across machines:** v2.0 shares state between server copies on one machine; a shared-store adapter for several machines comes later
-- **Hosted gateway service or admin UI:** never; an optional gateway package is a v2.x idea
+- **Hosted gateway service or admin UI:** not part of 2.0; an optional gateway package is a v2.x idea
 - **HTTP+SSE transport:** dropped, deprecated in protocol 2026-07-28
 - **Node below 22.13:** v2.0 requires Node 22.13 or later for every use; v1.1.x serves older Node
 - **Binary encoding or MessagePack:** no longer planned

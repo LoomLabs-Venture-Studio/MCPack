@@ -59,7 +59,8 @@ All ten met on 2026-12-09, pending the board's merge; test and doc references pe
 - [x] **REQ-v2-rolling-caps**: Per-person rolling caps (calls and amount per tool over a window) apply across plans, keyed by the person key, so many small plans can't add up past them.
 - [x] **REQ-v2-forward-canonical**: The payload forwarded upstream is exactly the validated canonical form, with reserved arguments and caller-sent `mcpack/*` metadata removed.
 - [x] **REQ-v2-direct-call-reconcile**: A direct call whose upstream outcome is uncertain (timeout, lost reply, cancellation) stays charged until an idempotent retry with the same operation ID or a recorded operator action resolves it; handlers have a timeout.
-- [x] **REQ-v2-proxy-upstreams**: Proxy mode's configuration takes a list of upstream servers (`upstreams: [...]`) from the start; one upstream works in v2.0, several are v2.x.
+- [x] **REQ-v2-proxy-upstreams**: Proxy mode's configuration takes a list of upstream servers (`upstreams: [...]`) from the start; one upstream works since Phase 18. Several in 2.0: REQ-v2-several-servers.
+- [ ] **REQ-v2-several-servers** (the user, 2026-12-30; it was the v2.1 headline): one MCPack is the gateway for any number of tool servers behind it, started as a command or reached over HTTPS, and for tools written in code beside them: one tool list, each call to the right server, one server's fault or credential change kept to its own tools. The design is signed before any code.
 - [x] **REQ-v2-mrtr-optional**: For 2026-07-28 clients that declare elicitation, a hold may also use the MRTR flow (multi-round-trip request, `InputRequiredResult` with elicitation). Its `requestState` carries only the hold ID, sealed and bound to the principal, and a retry with it behaves exactly as a check-back.
 - [x] **REQ-v2-dev-approver**: MCPack ships a developer command-line approver that calls the approver API like any outside service; with a static approver principal it works only over the local channel, only when explicitly enabled, and never for an HTTP deployment in enforce mode, and evidence marks such approvals `static`.
 - [x] **REQ-v2-latency-cpu-ci**: CI checks that the gate's non-durable decision path stays within ADR-002's line 1 (≤ 1 ms added p99 at 1 concurrent call, ≤ 2 ms at 32) on protocol 2026-07-28.
@@ -190,7 +191,7 @@ FU-17 is already done; it is listed so the spike report's list maps completely.
 
 Tracked, not in the v2.0 roadmap. From the roadmap draft §5 and the board's list of 2026-12-05.
 
-- **One gate in front of many servers** (from v1.2 Phase 11): combined index, collision prefixes, routing, namespace wildcards
+- **One gate in front of many servers** (from v1.2 Phase 11): moved into 2.0 on 2026-12-30 (REQ-v2-several-servers). What its design leaves out stays here
 - **Optional gateway package** (`@llvs/mcpack-gateway`): a CLI that runs several servers behind one endpoint
 - **Shared state store across machines** (the later adapter foreseen by decision D8, which governs where state lives)
 - **Several companies in one deployment** (cross-tenant deployments)
@@ -210,7 +211,7 @@ Tracked, not in the v2.0 roadmap. From the roadmap draft §5 and the board's lis
 |---------|--------|
 | Issuing identity, an OAuth server, a credential store or an agent registry | Decision D6: MCPack verifies callers and never issues identity |
 | The approval screen | Built outside MCPack; MCPack ships the approver API, events and a developer command-line approver |
-| A hosted gateway service or admin UI | MCPack is a library |
+| A hosted gateway service or admin UI | Not part of 2.0, which is a library |
 | HTTP+SSE transport | Deprecated in protocol 2026-07-28 |
 | Node below 22.13 and SDK 1.x in 2.0 | v1.1.x serves them, with 6 months of security fixes |
 | Enforce mode where the agent can act as the gate's OS user | Can't be made safe; the gate runs in watch mode there |

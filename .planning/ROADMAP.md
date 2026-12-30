@@ -59,8 +59,9 @@ Never started. The board decided on 2026-11-30 that v2.0 is a secure MCP gate an
 - [x] **Phase 19: Sealed policy, shared journal and evidence** - Sealed rulebook; the durable journal shared by every server copy; evidence records, sinks and checkpoints; the durable latency budget met (merged to `main` 2026-12-11, PR #4)
 - [x] **Phase 20: Adapter conformance and end-to-end example** - Anyone can prove their own engine and sink behave; a credential-free end-to-end example in CI; ADR-004 revised once (merged to `main` 2026-12-12, PR #9)
 - [x] **Phase 21A: Separate-user enforcement, watch mode and `_meta`** - Enforce mode only with a separate OS user (else watch, one mode per deployment); watch-only mode; `_meta` forwarded under rules (merged to `main` 2026-12-23, PR #12; the release guard's last switch waits for the judged latency runs)
-- [ ] **Phase 21B: Remote tool servers** - Proxy mode to a remote MCP server over HTTPS; a tool server that runs as its own OS user, without the gate's keys or journal
+- [x] **Phase 21B: Remote tool servers** - Proxy mode to a remote MCP server over HTTPS; a tool server that runs as its own OS user, without the gate's keys or journal
 - [ ] **Phase 21C: Response hook, sessions and cross-tool rules** - Responses can only raise risk; per-person sessions; data labels and rules on them; the four guarantees; ADR-004 frozen for 2.0.0
+- [ ] **Phase 21D: Several tool servers behind one gate** - One MCPack in front of any number of MCP servers and tools written in code; before the freeze of ADR-004
 - [ ] **Phase 22: Hardening, docs and the 2.0.0 release** - Threat-model audit and fuzzing, docs and migration guide, board checkpoint, publish 2.0.0
 
 ## Phase Details
@@ -352,11 +353,19 @@ Independent-review fixes (D-20-21), three rounds:
   1. Property tests pass for the four invariants: scores never decrease, floors hold, hard rules dominate, a session's reach never shrinks.
   2. The cross-agent data-flow tests pass: grouped agents are caught, the ungrouped gap is shown and documented.
   3. ADR-004 is final for 2.0.0.
-**Plans**: 13 PRs, `21C-CONTRACTS-DRAFT.md` §11
+**Plans**: 13 PRs, `21C-CONTRACTS-DRAFT.md` §11; PRs 1 to 12 are merged (2026-12-30). PR 13, the freeze, waits for Phase 21D's design, which changes what would be frozen
+
+### Phase 21D: Several tool servers behind one gate
+**Goal**: One MCPack is the gateway for any number of MCP servers, local and remote, and for tools the operator writes in code.
+**Depends on**: Phase 21B
+**Requirements**: REQ-v2-several-servers
+**Decision** (the user, 2026-12-30): in 2.0, not in 2.1. Not several MCPacks: every copy of a deployment stays on one machine. Built-in connections to web APIs and databases without an MCP server aren't part of 2.0; the design says how the package leaves room for them.
+**Success Criteria** (what must be TRUE): set with the design, which the user signs before any code.
+**Plans**: TBD
 
 ### Phase 22: Hardening, docs and the 2.0.0 release
 **Goal**: The release is audited, documented and published.
-**Depends on**: Phase 21C
+**Depends on**: Phases 21C and 21D
 **Requirements**: REQ-v2-threat-audit, REQ-v2-perf-verify, REQ-v2-docs, REQ-v2-migration-guide, REQ-v2-core-zero-deps, REQ-v2-v11-maintenance, REQ-v2-publish
 **Success Criteria** (what must be TRUE):
   1. The threat model is updated from Phases 17–21 and the `/gsd-secure-phase` audit passes; the gate's inputs (tool calls, `declare_intent`, the approver API, raw ingress) are fuzzed.
@@ -403,8 +412,8 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 
 ### v2.x — Later (not scheduled)
 
-- **One gate in front of many servers** (from v1.2 Phase 11): combined index, collision prefixes, routing, namespace wildcards. **The v2.1 headline** (board decision, 2026-12-06)
-- **Optional gateway package** (`@llvs/mcpack-gateway`). **Never:** a hosted gateway service, an admin UI, our own OAuth server or a credential store
+- **One gate in front of many servers** (from v1.2 Phase 11; the v2.1 headline by the board's decision of 2026-12-06): **moved into 2.0 on 2026-12-30**, see Phase 21D
+- **Optional gateway package** (`@llvs/mcpack-gateway`)
 - **Shared state store across machines** (D8's later adapter)
 - **Several companies in one deployment**
 - **Slack approval connector**, after the v2.0 core
@@ -430,8 +439,9 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 | 19. Sealed policy, shared journal and evidence | v2.0 | 18/18 | Complete; merged to `main` (PR #4) | 2026-12-11 |
 | 20. Adapter conformance and end-to-end example | v2.0 | 16/16 | Complete; merged to `main` (PR #9) | 2026-12-12 |
 | 21A. Separate-user enforcement, watch mode and `_meta` | v2.0 | 39/39 | Complete; merged to `main` (PR #12) | 2026-12-23 |
-| 21B. Remote tool servers | v2.0 | 5/14 | Contracts signed, building | - |
-| 21C. Response hook, sessions and cross-tool rules | v2.0 | 0/13 PRs | Contracts signed 2026-12-28; building | - |
+| 21B. Remote tool servers | v2.0 | 14/14 PRs | Complete; merged to `main` | 2026-12-29 |
+| 21C. Response hook, sessions and cross-tool rules | v2.0 | 12/13 PRs | Sessions are switched on; the freeze waits for 21D | - |
+| 21D. Several tool servers behind one gate | v2.0 | 0/TBD | Design started 2026-12-30 | - |
 | 22. Hardening, docs and the 2.0.0 release | v2.0 | 0/TBD | Not started | - |
 
 ## Backlog
