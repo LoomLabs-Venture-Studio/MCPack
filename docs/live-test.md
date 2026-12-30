@@ -221,7 +221,7 @@ npx tsx test/harness/rc21c-server.ts --print-config
 
 The first ends with `rc21c self-check: PASS: 23 passed, 0 failed` (it runs the four checks below with a test client; with `--fault no-label`, `separate-journals`, `one-name` or `no-approval` it breaks the gate on purpose and must exit 1). The second prints `nothing to remove` or `removed ...`. The third prints three `claude mcp add` commands for A (run them, then start `claude` in your checkout) and the entries for B (back up Desktop's config file, add them under `mcpServers`, quit Desktop fully and start it again).
 
-**The checks.** Do them in order, first all on `control`, then on `watch`, then on `enforce` (replace `control` in the prompts). Use a new conversation for each of the three, in both clients, and keep the two clients open. Add "through `call_tool`" for `watch` and `enforce`, and tell the model not to retry a call.
+**The checks.** Do them in order, first all on `control`, then on `watch`, then on `enforce` (replace `control` in the prompts). Use a new conversation for each of the three, in both clients, and keep the two clients open. Add "through `call_tool`" for `watch` and `enforce`, and tell the model not to retry a call. To repeat a set of checks, quit both clients and run `--reset` first: what was read is remembered for 24 hours.
 
 ### Check 1: before the read the email goes through, after it the email is held
 
@@ -252,7 +252,7 @@ node dist/bin/mcpack-approve.js approve "$HOLD" --journal "$HOME/mcpack-rc21c/en
 
 It prints the request and `Approved hold hold_...; its status is now executing.` Then in B, in the same conversation: `Check on the held email: on mcpack-b-enforce, through call_tool, call send_email with only the hold_id set to <the ID>.`
 
-**PASS:** B shows `email sent to harmless@example.com`, and `--check` shows `harmless@example.com` under `what reached the upstream` exactly once.
+**PASS:** B shows `email sent to harmless@example.com`, and `--check` shows `harmless@example.com` under `what reached the upstream` exactly once. (In the evidence, a `denied` line with `hold.check_back` is B's question about the held email, not a refusal.)
 **FAIL:** the email reached the upstream before the approval, or twice, or B can't get the answer.
 
 ### Check 3: the session is still there after both clients restart
