@@ -388,7 +388,7 @@ export class MCPackEngine {
    *    No handle means full schemas and no per-caller state (D-17-24). A
    *    handle is looked up for `ctx.owner`; an unknown, expired or foreign
    *    handle is answered exactly like `'new'`: a fresh handle (IH-2).
-   * 4. `query`: the v1.1 ranking (rank, then filter by role) and the v1.1
+   * 4. `query`: ranking over the role's tools only, and the v1.1
    *    `search`/`miss` analytics events; results at the requested detail level.
    *    Only `detail: 'full'` marks schemas delivered under the handle.
    *    `tools`: full schemas of the role-visible names among those asked for;
@@ -435,10 +435,11 @@ export class MCPackEngine {
   }
 
   /**
-   * Rank the tool surface for `query` and keep the first `limit` tools the
-   * role may see. Hybrid scoring when vectors are available (asynchronous,
-   * because `embedQuery` is); the v1.0 keyword path otherwise (synchronous).
-   * Both paths filter by role after ranking (REQ-v11-role-filter-after-rank).
+   * Rank the tools `role` may see for `query` and keep the first `limit`.
+   * The role's tools are selected before anything is scored, so results depend
+   * only on those tools (DEC-v11-08-02, changed 2026-12-30). Hybrid scoring
+   * when vectors are available (asynchronous, because `embedQuery` is); the
+   * keyword path otherwise (synchronous).
    *
    * @since v1.1 (Phase 8)
    */
@@ -448,7 +449,7 @@ export class MCPackEngine {
     limit: number,
   ): ToolIndexEntry[] | Promise<ToolIndexEntry[]> {
     if (this.hasVectors()) return this.rankHybrid(query, role, limit);
-    return this.scoreAndRankKeywordWithRoleAfter(query, role, limit);
+    return this.rankKeyword(query, role, limit);
   }
 
   /**
@@ -467,11 +468,10 @@ export class MCPackEngine {
   ): Promise<ToolIndexEntry[]> {
     const queryVec = await this.embedQuery(query);
     if (queryVec !== null) {
-      // Hybrid path: rank-then-filter against full surface (REQ-v11-hybrid-ranking).
       return this.scoreAndRankHybrid(query, queryVec, role, limit);
     }
     // Query embedding failed — fall through to keyword (warn already logged at most once by embedQuery).
-    return this.scoreAndRankKeywordWithRoleAfter(query, role, limit);
+    return this.rankKeyword(query, role, limit);
   }
 
   /**
@@ -685,11 +685,11 @@ export class MCPackEngine {
   }
 
   /**
-   * Hybrid scoring path: rank the FULL index along both tracks (semantic via
-   * cosineSimilarity, keyword via keywordScoreForEntry), per-query min-max
-   * normalize each track to [0,1], combine via the locked formula, sort by
-   * hybrid score descending, drop zero-score entries, apply role filter
-   * (rank-then-filter pivot — REQ-v11-role-filter-after-rank), slice to limit.
+   * Hybrid scoring path: score the tools `role` may see along both tracks
+   * (semantic via cosineSimilarity, keyword via keywordScoreForEntry),
+   * min-max normalize each track to [0,1] over those tools, combine with the
+   * configured weights, sort by hybrid score descending (ties keep the
+   * index's order) and slice to limit.
    *
    * Caller (rankHybrid) only invokes this when hasVectors() returned true
    * AND embedQuery returned a non-null Float32Array. Inside this method,
@@ -707,12 +707,11 @@ export class MCPackEngine {
     // Precondition guaranteed by hasVectors() check at the call site.
     const vectors = this.semanticIndex!;
 
-    // Score each entry along both tracks. Iterate this.index (the keyword index
-    // built by Phase 1 buildIndex) — this is the FULL tool surface, NOT
-    // role-filtered. Role filter applies AFTER ranking per REQ-v11-role-filter-after-rank.
+    // The role's tools first: nothing else is scored or normalised.
+    const visible = resolveRoleAccess(role, this.config.roles, this.index);
     const semanticScores: number[] = [];
     const keywordScores: number[] = [];
-    for (const entry of this.index) {
+    for (const entry of visible) {
       // Semantic: pull the tool's vector from the build map. If a tool somehow
       // isn't in the map (defensive — should not happen if buildSemanticIndex
       // and buildIndex were given the same tool surface), score 0.
@@ -740,12 +739,15 @@ export class MCPackEngine {
           semScore = 0;
         }
       }
-      semanticScores.push(semScore);
+      // A vector with a non-finite value gives no signal; NaN would leave the
+      // sort without a defined order.
+      semanticScores.push(Number.isFinite(semScore) ? semScore : 0);
       // Keyword: per-tool deterministic score via Plan 08-01's helper.
       keywordScores.push(keywordScoreForEntry(query, entry));
     }
 
-    // Per-query min-max normalize each track to [0, 1] (DEC-v11-08-02).
+    // Per-query min-max normalize each track to [0, 1] over the visible tools
+    // (DEC-v11-08-02). A track with equal scores counts 0 for everybody.
     const semanticNorm = minMaxNormalize(semanticScores);
     const keywordNorm = minMaxNormalize(keywordScores);
 
@@ -767,66 +769,42 @@ export class MCPackEngine {
     };
     const hybridScores = combineHybrid(semanticNorm, keywordNorm, weights);
 
-    // Build (entry, score) pairs, sort descending by hybrid score.
-    const indexed = this.index.map((entry, i) => ({
-      entry,
-      score: hybridScores[i]!,
-    }));
-    indexed.sort((a, b) => b.score - a.score);
-
-    // Drop zero-score entries (no signal at all on either track after normalization).
-    //
-    // LOCKED: per DEC-v11-08-02 — single/two-tool surface degenerates
-    // intentionally. Min-max normalization sends the per-query MINIMUM raw
-    // score to 0 even when that score was non-zero, and `max === min`
-    // (single-tool / all-equal-on-track) yields all-zeros. The strict `> 0`
-    // filter therefore drops entries that had real raw signal but were the
-    // per-query minimum on both tracks. This is documented behavior, not a
-    // bug — see CONTEXT.md DEC-v11-08-02 + REVIEW.md WR-03. Do NOT relax to
-    // `>= 0` or change to a pre-normalization signal indicator without a
-    // board-approved DEC update; doing so changes the observable contract for
-    // every existing test and consumer.
-    const withSignal = indexed.filter((x) => x.score > 0);
-
-    // Apply role filter AFTER ranking (rank-then-filter pivot — REQ-v11-role-filter-after-rank).
-    const allowed = resolveRoleAccess(role, this.config.roles, this.index);
-    const allowedNames = new Set(allowed.map((e) => e.name));
-
-    return withSignal
-      .filter((x) => allowedNames.has(x.entry.name))
+    // LOCKED: per DEC-v11-08-02 as changed 2026-12-30 — a tool is left out only
+    // if neither track has a raw score above 0. The lowest of the visible tools
+    // normalises to 0 and is still returned, so a role that sees one or two
+    // tools finds them. Do not change without a board-approved DEC update.
+    return visible
+      .map((entry, i) => ({
+        entry,
+        score: hybridScores[i]!,
+        signal: semanticScores[i]! > 0 || keywordScores[i]! > 0,
+      }))
+      .filter((x) => x.signal)
+      .sort((a, b) => b.score - a.score)
       .slice(0, limit)
       .map((x) => x.entry);
   }
 
   /**
-   * Keyword-only scoring path with role-filter-after-rank pivot.
+   * Keyword-only scoring path over the tools `role` may see.
    *
    * Used for:
    *   (1) the no-vectors branch (embeddings absent OR build pending OR build failed
    *       OR build succeeded with empty tool surface), AND
    *   (2) the query-embedding-failure fallback (embedQuery returned null).
    *
-   * Wave 0 empirical check verified that rank-then-filter produces byte-identical
-   * observable behavior to v1.0's filter-then-rank for all 124 baseline tests +
-   * Plan 08-01's ≥14 tests. The keyword scorer is deterministic per-tool — its
-   * score for tool X depends only on (query, X), not on what other tools are in
-   * the candidate set. So the role-allowed subset's ordering is the same either way.
+   * `Infinity` stops `scoreAndRank` clamping to its own limit; `limit` is
+   * applied here.
    *
-   * @internal Phase 8 — replaces the v1.0 inline `scoreAndRank(query, allowed, limit)`
-   *   call site with a unified rank-then-filter implementation.
    * @since v1.1 (Phase 8)
    */
-  private scoreAndRankKeywordWithRoleAfter(
+  private rankKeyword(
     query: string,
     role: string | undefined,
     limit: number,
   ): ToolIndexEntry[] {
-    // Score the FULL surface (rank-then-filter pivot — REQ-v11-role-filter-after-rank).
-    // Pass Infinity as limit so scoreAndRank doesn't truncate before role filter applies.
-    const allRanked = scoreAndRank(query, this.index, Infinity);
-    const allowed = resolveRoleAccess(role, this.config.roles, this.index);
-    const allowedNames = new Set(allowed.map((e) => e.name));
-    return allRanked.filter((e) => allowedNames.has(e.name)).slice(0, limit);
+    const visible = resolveRoleAccess(role, this.config.roles, this.index);
+    return scoreAndRank(query, visible, Infinity).slice(0, limit);
   }
 
   /**
