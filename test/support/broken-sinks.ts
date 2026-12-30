@@ -75,6 +75,8 @@ interface Variant {
   readonly onAborted?: () => unknown;
   /** Skips a number it holds without looking at the record (default false: it rejects another record, rule 3). */
   readonly skipsByNumber?: boolean;
+  /** Compares held records only in a batch that reaches the highest number held; a batch below it is skipped by number. */
+  readonly comparesOnlyAtTop?: boolean;
 }
 
 /** Per-instance state a variant may keep (a write-behind cache, a pending record). */
@@ -140,7 +142,8 @@ function harness(variant: Variant = {}): SinkHarness {
           return { ackedThroughSeq: answer };
         }
         await variant.before?.(storage, instance);
-        if (variant.skipsByNumber !== true && otherHeld(storage, instance, batch, top())) throw fail('another record is held under a number of the batch');
+        const compares = variant.skipsByNumber !== true && (variant.comparesOnlyAtTop !== true || batch.at(-1)!.evidenceSeq >= top());
+        if (compares && otherHeld(storage, instance, batch, top())) throw fail('another record is held under a number of the batch');
         const filtered = batch.filter((r) => r.evidenceSeq > top());
         const fresh = variant.onBatch?.(storage, batch, filtered) ?? filtered;
         await (variant.store ?? ((s, f) => append(s, f)))(storage, fresh, signal, instance);
@@ -182,6 +185,11 @@ export function memorySinks(): SinkHarness {
 /** Skips a record whose number it holds, whatever the record: I6. */
 export function numberAloneSinks(): SinkHarness {
   return harness({ skipsByNumber: true });
+}
+
+/** Compares hashes only when a batch reaches the highest number it holds; a batch wholly below it is skipped by number: I6. */
+export function topOnlySinks(): SinkHarness {
+  return harness({ comparesOnlyAtTop: true });
 }
 
 /** Writes each record over the one it holds under that number, and never rejects: I6. */

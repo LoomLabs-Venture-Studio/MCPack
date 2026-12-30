@@ -2097,7 +2097,7 @@ The suite checks a risk engine, an evidence sink or a checkpoint store against t
   - Checks run one after another, because D4 replaces `globalThis.Date` for the whole process while it runs.
   - The suite runs core's drain with fast timings of its own (no pacing, short backoff). They aren't options, so the drain's scheduling stays internal.
 - **One process.** Everything runs in the caller's process (§14.6).
-- **Versions.** `SUITE_VERSION` is `2` and `CONTRACTS` is `'adr004-v1'` in 2.0.0. Both are typed `number` and `string`, so a later suite can raise them without breaking typed callers. Phase 21A added no check. Phase 21C added the response-hook checks (RD1 to RF4) and O4, and raised it from 1 to 2.
+- **Versions.** `SUITE_VERSION` is `2` and `CONTRACTS` is `'adr004-v1'` in 2.0.0. Both are typed `number` and `string`, so a later suite can raise them without breaking typed callers. Phase 21A added no check. Phase 21C added the response-hook checks (RD1 to RF4), O4 and I6, and raised it from 1 to 2.
 
 ### 14.2 Exports
 
@@ -2482,7 +2482,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | I3 | idempotent_ack | A stale batch, all below what is held: the raw answer is the highest held, never lower. A sink that always answers a huge number fails here and in I5 |
 | I4 | idempotent_ack | A new instance over the same storage, given a replay, answers as I1–I3. So do two instances opened before either writes, with overlapping writes and replays interleaved between them and neither closed in between, and with writes of both started at the same moment (`Promise.all`). After the first two instances, and at the end, `readBack` holds each `evidenceSeq` once, unchanged, in order, and passes `verifyEvidenceChain` |
 | I5 | idempotent_ack | Every raw answer is a whole number, and none is above the highest record `readBack` shows with every record before it (an answer of n says 1..n are held) |
-| I6 | idempotent_ack | With `evidenceSeq` 1..n held, a batch with other records under held numbers, and one that starts with true replays, goes on with another record under a held number and then new numbers, each reject, through the instance that wrote and through a new one (§9.4 rule 3; any rejection counts). `readBack` is then what it was, and the true batch sent again is acknowledged as before |
+| I6 | idempotent_ack | With `evidenceSeq` 1..n held, a batch with other records under held numbers, one that starts with true replays, goes on with another record under a held number and then new numbers, and one with other records that ends below the highest number held, each reject, through the instance that wrote and through a new one (§9.4 rule 3; any rejection counts). `readBack` is then what it was, and the true batch sent again is acknowledged as before |
 | O1 | record_ordering | `readBack` is contiguous from 1, ascending, and passes `verifyEvidenceChain` |
 | O2 | record_ordering | With a clock reset in the records (`ts` going down), order still follows `evidenceSeq`, and O1 holds |
 | O3 | record_ordering | Records carrying an unknown optional field (`probeField`) are stored and read back unchanged, once each and in `evidenceSeq` order (`readBack` is not sorted before it is judged), and pass `verifyEvidenceChain` |

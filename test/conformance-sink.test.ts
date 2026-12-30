@@ -57,6 +57,7 @@ import {
   slowOnceSinks,
   tearingSinks,
   numberAloneSinks,
+  topOnlySinks,
   overwritingSinks,
   storingThenRejectingSinks,
   tooHighSinks,
@@ -446,6 +447,8 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
     ['holds all of a batch but its second record, and acknowledges the batch', gapSinks, ['I4', 'I5', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
     // §9.4 rule 3: a record is a replay only if it is the record held under its number.
     ['skips a held number without comparing the record', numberAloneSinks, ['I6']],
+    // After an accepted truncation or a restored backup, small batches arrive below the highest number held.
+    ['compares records only in a batch that reaches its highest number', topOnlySinks, ['I6']],
     ['replaces what it holds under a number with what it is sent', overwritingSinks, ['I6']],
     ['stores the new records of a batch, then rejects it for another record under a held number', storingThenRejectingSinks, ['I6']],
     ['drops a field it does not know', droppingSinks, ['O3', 'O4']],
@@ -487,9 +490,10 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
   it('I6 says what to do', async () => {
     const i6 = async (h: SinkHarness): Promise<string | undefined> => result(await checkEvidenceSink(h.open, hooks(h)), 'I6').message;
     const skips = await i6(numberAloneSinks());
-    expect(skips).toMatch(/^4 of 4 writes with another record under a held number resolved \(first: other records, by the instance that wrote\): compare each record's hash/);
+    expect(skips).toMatch(/^6 of 6 writes with another record under a held number resolved \(first: other records, by the instance that wrote\): compare each record's hash/);
     expect(skips).toMatch(/readBack changed \(16 values before, 24 after\): a batch with another record under a held number must store, replace and remove nothing$/);
-    expect(await i6(overwritingSinks())).toContain('4 of 4 writes with another record under a held number resolved');
+    expect(await i6(overwritingSinks())).toContain('6 of 6 writes with another record under a held number resolved');
+    expect(await i6(topOnlySinks())).toMatch(/^2 of 6 writes with another record under a held number resolved \(first: other records below the highest number held, by the instance that wrote\): /);
     expect(await i6(storingThenRejectingSinks())).toBe('readBack changed (16 values before, 24 after): a batch with another record under a held number must store, replace and remove nothing');
   }, SUITE_MS);
 
