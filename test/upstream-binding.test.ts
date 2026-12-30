@@ -264,7 +264,7 @@ describe('HU-R1: a start with another tool server or credential ends what was ma
     expect([await holdOf(g, ids.running), await holdOf(g, ids.uncertain)]).toEqual([before.running, before.uncertain]);
     expect([(await holdOf(g, expired)).status, (await planOf(g, brief)).status]).toEqual(['pending', 'approved']);
     expect(h.logs.filter((l) => l.includes('ended'))).toEqual([
-      "MCPack: ended 1 call hold, 1 plan hold, 2 plans: the tool server's address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.",
+      "MCPack: ended 1 call hold, 1 plan hold, 2 plans: a tool server's ID, address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.",
     ]);
 
     // What the agent and the approver see.

@@ -2361,7 +2361,7 @@ export function legacyPassLine(report: LegacyReport): string {
  * @since v2.0 (Phase 21)
  */
 export function upstreamChangedLine(ended: EndedCounts): string {
-  return `MCPack: ended ${endedCounts(ended)}: the tool server's address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.`;
+  return `MCPack: ended ${endedCounts(ended)}: a tool server's ID, address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.`;
 }
 
 /**
