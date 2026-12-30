@@ -13,7 +13,8 @@
  * - `--launcher`: starts the server as its own child, which has this one's input and output, and waits for it.
  * - `--tools=<n>`: how many more tools it lists.
  *
- * Its tool `work` answers `<--name> did <n>` after `ms`, and reports progress `n` first when asked to; `crash` exits.
+ * Its tool `work` answers `<--name> did <n>` after `ms`, and reports progress `n` first when asked to; `crash` exits;
+ * `flood` answers with more than the 10 MiB that one message may have.
  */
 import { spawn } from 'node:child_process';
 import { appendFileSync, readdirSync, writeFileSync } from 'node:fs';
@@ -25,7 +26,7 @@ const log = (entry) => appendFileSync(option('log'), `${JSON.stringify(entry)}\n
 const send = (message, then) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`, then);
 const [fail, barrier] = [option('fail'), option('barrier')];
 const inputSchema = { type: 'object', properties: { n: { type: 'integer' }, ms: { type: 'integer' } } };
-const TOOLS = ['work', 'crash', ...Array.from({ length: Number(option('tools') ?? 0) }, (_, i) => `make_thing_${i}`)].map((name) => ({ name, description: `${name} of ${option('name')}`, inputSchema }));
+const TOOLS = ['work', 'crash', 'flood', ...Array.from({ length: Number(option('tools') ?? 0) }, (_, i) => `make_thing_${i}`)].map((name) => ({ name, description: `${name} of ${option('name')}`, inputSchema }));
 
 function initialize(id, { protocolVersion }) {
   if (fail === 'exit') process.exit(4);
@@ -49,6 +50,7 @@ function list(id, cursor) {
 function call(id, { name, arguments: { n, ms = 0 } = {}, _meta }) {
   log({ event: 'call', name, n });
   if (name === 'crash') process.exit(5);
+  if (name === 'flood') return send({ id, result: { content: [{ type: 'text', text: 'x'.repeat(11 * 1024 * 1024) }] } });
   const { progressToken } = _meta ?? {};
   if (progressToken !== undefined) send({ method: 'notifications/progress', params: { progressToken, progress: n } });
   setTimeout(() => send({ id, result: { content: [{ type: 'text', text: `${option('name')} did ${n}` }] } }), ms);

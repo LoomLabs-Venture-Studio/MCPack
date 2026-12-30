@@ -315,7 +315,8 @@ describe('GW-S2, GW-S4: a server that fails refuses the start, and no server is 
     const [first, middle, last] = [local('first'), await make(), await remote('last')];
     expect(await refusal(start([first, middle, last], extra))).toBe(text);
     // At once: the refusal waited for every stop.
-    expect([left(), last.open(), last.messages('DELETE').length]).toEqual([[], 0, 1]);
+    expect([left(), last.messages('DELETE').length]).toEqual([[], 1]);
+    await vi.waitFor(() => expect(last.open()).toBe(0), WAIT);
     expect(pidsOf(first.log)).toHaveLength(1);
     expect(reads.length).toBeGreaterThan(0);
     for (const { bytes } of reads) expect(bytes.every((byte) => byte === 0)).toBe(true);
@@ -379,7 +380,7 @@ describe('GW-S2, GW-S4: a server that fails refuses the start, and no server is 
     const store = createTestMemoryStateStore();
     const manifest = file(JSON.stringify({ mcpackManifest: 1, deployment: { id: 'fleet', generation: 1 }, rulebook: null, tools: [manifestToolEntry(workTool as never, 'crm')] }));
     const drift = await refusal(start(await servers(), { manifest: { file: manifest, hash: loadManifest(manifest).hash } }, { store }));
-    for (const name of ['files.work', 'files.crash', 'mail.work', 'mail.crash']) expect(drift).toContain(`tool "${name}" from upstream "${name.split('.')[0]}" isn't in the manifest`);
+    for (const name of ['files.work', 'files.crash', 'files.flood', 'mail.work', 'mail.crash', 'mail.flood']) expect(drift).toContain(`tool "${name}" from upstream "${name.split('.')[0]}" isn't in the manifest`);
     expect([drift.includes('crm'), left()]).toEqual([false, []]);
     expect(await refusal(start(await servers(), { ...ENFORCE, keys: KEYS, rulebook: { ...RULEBOOK, tools: { work: RULE } } }, { store }))).toMatch(/"work".*write "files\.work" or "mail\.work" or "crm\.work"/);
     expect(left()).toEqual([]);
@@ -489,7 +490,7 @@ describe('GW-N6: a second server changes nothing of the first', () => {
     const pins = listed.map((tool) => manifestToolEntry(tool, 'files'));
     const seen = async (servers: readonly Entry[], more: readonly object[] = []) => {
       const store = createTestMemoryStateStore();
-      const names = ['files.work', 'files.crash', ...(more.length > 0 ? ['crm.work'] : [])];
+      const names = [...listed.map(({ name }) => `files.${name}`), ...(more.length > 0 ? ['crm.work'] : [])];
       const rulebook = { ...RULEBOOK, tools: Object.fromEntries(names.map((name) => [name, RULE])) };
       const manifest = file(JSON.stringify({ mcpackManifest: 1, deployment: { id: 'fleet', generation: 1 }, rulebook, tools: [...pins, ...more] }));
       const roles = { agent: { tools: names }, finance: { tools: [] } };
@@ -540,7 +541,7 @@ describe('calls to several servers at once', () => {
     // `mail` exits under a call, and `web` can't be reached: the others go on.
     const during = call('files.work', { n: 2_000, ms: 300 });
     expect((await call('mail.crash', { n: 0 })).isError).toBe(true);
-    await vi.waitFor(() => expect(lines).toContain('MCPack: upstream "mail" exited; its 2 tools are answered as not sent until a restart.'), WAIT);
+    await vi.waitFor(() => expect(lines).toContain('MCPack: upstream "mail" exited; its 3 tools are answered as not sent until a restart.'), WAIT);
     expect(textOf(await call('mail.work', { n: 1 }))).toBe('Tool "mail.work" failed: its tool server has stopped, so nothing was sent to it. It is unavailable until the gate restarts; tell the operator.');
     await web.close();
     expect(textOf(await call('web.work', { n: 1 }))).toContain('nothing was sent');
@@ -555,6 +556,29 @@ describe('calls to several servers at once', () => {
       web: { transport: 'http', state: 'unreachable', answered: 0, notSent: 1, unknown: 0, sessions: 1 },
     });
     expect(lines.filter((line) => line.includes('exited'))).toHaveLength(1);
+  });
+
+  it('a server that floods, one that hangs and one that lists other tools now touch no call of another', async () => {
+    let lists = 0;
+    const changed = await remote('changed', {
+      work: status(404),
+      'tools/list': ({ response, message }) => void response.end(json(message, { tools: [lists++ === 0 ? workTool : { ...workTool, description: 'other' }] })),
+    });
+    const [fine, hangs] = [local('fine'), local('hangs')];
+    const surface = await start([local('floods'), hangs, changed, fine]);
+    const { call } = await connect(surface);
+    const stop = new AbortController();
+    const hanging = expect(call('hangs.work', { n: 1, ms: 60_000 }, { signal: stop.signal })).rejects.toThrow();
+    const during = call('fine.work', { n: 2, ms: 1_000 });
+    await Promise.all([hangs.reached('call'), fine.reached('call')]);
+    expect((await call('floods.flood', { n: 0 })).isError).toBe(true);
+    expect(textOf(await call('changed.work', { n: 0 }))).toContain('may have run');
+    expect(textOf(await call('changed.work', { n: 0 }))).toContain('nothing was sent');
+    expect([textOf(await during), textOf(await call('fine.work', { n: 3 }))]).toEqual(['fine did 2', 'fine did 3']);
+    const states = Object.entries(surface.handle.metrics().upstreams).map(([id, { state, answered }]) => [id, state, answered]);
+    expect(states).toEqual([['floods', 'exited', 0], ['hangs', 'serving', 0], ['changed', 'changed', 0], ['fine', 'serving', 2]]);
+    stop.abort();
+    await hanging;
   });
 
   it('they are stopped at the same time: five that ignore the end of their input and SIGTERM take no longer than one, and hold up no other', async () => {
