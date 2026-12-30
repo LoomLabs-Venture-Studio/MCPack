@@ -14,16 +14,21 @@
  * - `toolsCannotActAsGateUser` (N5): no tool the gate serves lets an agent read or change the gate's files, or run
  *   code, as the gate's user (a proxy upstream and a build-mode handler run as that user);
  * - `approvalsFromElsewhere`: approvals come from another device, or an account no agent uses.
+ * - `stdioServersTrustedAsGate` (21D), required only when MCPack starts a tool server itself: the operator trusts each
+ *   like MCPack itself. It runs as the gate's user, and no setting of MCPack's keeps it from the keys, the journal or
+ *   the gate's memory. Without such a server it may be given, and says nothing.
  * `windowsSideTrusted` isn't required here: WSL requires it, and the `wsl` check judges it there (`declared`).
  *
  * @since v2.0 (Phase 21)
  */
 import type { EnforceCheckInput, EnforceCheckResult } from '../check.js';
-import { DECLARATION_NAMES } from '../config.js';
+import { DECLARATION_NAMES, stdioServers } from '../config.js';
 import type { DeclarationName } from '../config.js';
 
-/** The statements every enforce start needs `true`: all of §1.2's but the WSL-only `windowsSideTrusted`. */
-export const REQUIRED_STATEMENTS: readonly DeclarationName[] = Object.freeze(DECLARATION_NAMES.filter((name) => name !== 'windowsSideTrusted'));
+/** The statements every enforce start needs `true`: all but `stdioServersTrustedAsGate` and the WSL-only `windowsSideTrusted`. */
+export const REQUIRED_STATEMENTS: readonly DeclarationName[] = Object.freeze(
+  DECLARATION_NAMES.filter((name) => name !== 'stdioServersTrustedAsGate' && name !== 'windowsSideTrusted'),
+);
 
 /** §1.6's `<detail>` texts for `declaration`. */
 export const DECLARATION_DETAIL = Object.freeze({
@@ -31,12 +36,31 @@ export const DECLARATION_DETAIL = Object.freeze({
   notTrue: 'not every statement of config.enforce.declaration is true',
 });
 
-/** The `declaration` check: `config.enforce` given, and each required statement exactly `true`. */
+/** The detail when the gate would start `servers` (by ID) and the operator didn't confirm it: what it means, and the two ways out (21D). */
+export function notConfirmedDetail(servers: readonly string[]): string {
+  const one = servers.length === 1;
+  return (
+    `config.enforce.declaration.stdioServersTrustedAsGate isn't true, and MCPack would start tool server${one ? '' : 's'} ` +
+    `${servers.map((id) => JSON.stringify(id)).join(', ')} as its own user: ${one ? 'it' : 'each'} could read every key and credential, approve calls and change the record. ` +
+    `Give the server's HTTPS address instead, run it under its own user, or set the statement if you trust it like MCPack itself`
+  );
+}
+
+/**
+ * The `declaration` check: `config.enforce` given, each required statement exactly `true`, and
+ * `stdioServersTrustedAsGate` too when the gate starts a tool server itself.
+ */
 export function declarationCheck(input: EnforceCheckInput): EnforceCheckResult {
   if (input.enforce === undefined) return Object.freeze({ id: 'declaration', status: 'fail', detail: DECLARATION_DETAIL.notGiven });
   const statements = input.enforce.declaration;
-  if (statements === undefined || REQUIRED_STATEMENTS.some((name) => statements[name] !== true)) {
-    return Object.freeze({ id: 'declaration', status: 'fail', detail: DECLARATION_DETAIL.notTrue });
+  const confirmed = statements?.stdioServersTrustedAsGate;
+  const servers = stdioServers(input.config) ?? [];
+  const unconfirmed = servers.length > 0 && confirmed !== true;
+  const problems: string[] = [];
+  if (statements === undefined || REQUIRED_STATEMENTS.some((name) => statements[name] !== true) || (confirmed === false && !unconfirmed)) {
+    problems.push(DECLARATION_DETAIL.notTrue);
   }
+  if (unconfirmed) problems.push(notConfirmedDetail(servers));
+  if (problems.length > 0) return Object.freeze({ id: 'declaration', status: 'fail', detail: problems.join('; ') });
   return Object.freeze({ id: 'declaration', status: 'pass', detail: '' });
 }

@@ -423,10 +423,10 @@ export const CALLER_PHASES = ['authorized', 'completed', 'denied', 'held', 'unce
 export type CallerEvidencePhase = typeof CALLER_PHASES[number];
 
 /** Phases of a gate record: about the gate, with no caller. */
-export const GATE_PHASES = ['checkpoint', 'gap', 'alarm_gap', 'clock'] as const;
+export const GATE_PHASES = ['checkpoint', 'gap', 'alarm_gap', 'clock', 'start'] as const;
 export type GateEvidencePhase = typeof GATE_PHASES[number];
 
-/** Both lists, 13 values. `'clock'` was a Phase 18 addition. */
+/** Both lists, 14 values. `'clock'` was a Phase 18 addition, `'start'` a Phase 21 one. */
 export type EvidencePhase = CallerEvidencePhase | GateEvidencePhase;
 
 /**
@@ -450,6 +450,25 @@ export interface ClockEvidence {
   readonly expiredAtReset?: number;
 }
 
+/**
+ * What a `'start'` evidence record carries: a proxy gate's copy started, which tool servers MCPack started itself,
+ * and what the operator confirmed. It holds until the deployment's next `'start'` record. IDs and names only: no
+ * address, path or credential.
+ */
+export interface StartEvidence {
+  readonly mode: GateMode;
+  /** The manifest's `deployment.generation`; null without a manifest. */
+  readonly generation: number | null;
+  /** The IDs of the tool servers this copy started, which run as its own user, sorted; empty when it started none. */
+  readonly stdioServers: readonly string[];
+  /**
+   * The statements of `config.enforce.declaration` the operator gave as `true`, sorted; empty in watch mode.
+   * `stdioServersTrustedAsGate` is the confirmation for `stdioServers`. An open set: readers ignore a name they
+   * don't know.
+   */
+  readonly declaration: readonly string[];
+}
+
 /** Fields every evidence record has. */
 export interface EvidenceBase {
   readonly v: 0;
@@ -458,7 +477,7 @@ export interface EvidenceBase {
   /** The gate's time, whole ms since the epoch. */
   readonly ts: number;
   readonly phase: EvidencePhase;
-  /** `dec_…` for calls; a plan, hold, `clk_`, `gap_` or `cp_` ID for others. */
+  /** `dec_…` for calls; a plan, hold, `clk_`, `gap_`, `cp_` or `wr_` ID for others. */
   readonly decisionId: string;
   /** The rulebook in force. */
   readonly policyHash: Digest;
@@ -607,6 +626,11 @@ export type GateEvidenceRecord = EvidenceBase &
         /** The clock alarm changed, or an operator's reset. */
         readonly phase: 'clock';
         readonly clock: ClockEvidence;
+      }
+    | {
+        /** Proxy mode: a copy started. In one batch with the copy's `writer` record in the journal, whose `writerId` is the `decisionId`. */
+        readonly phase: 'start';
+        readonly start: StartEvidence;
       }
   );
 

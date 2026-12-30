@@ -50,6 +50,7 @@ export const DECLARATION_NAMES = [
   'startedOnlyThroughLauncher',
   'toolsCannotActAsGateUser',
   'approvalsFromElsewhere',
+  'stdioServersTrustedAsGate',
   'windowsSideTrusted',
 ] as const;
 export type DeclarationName = (typeof DECLARATION_NAMES)[number];
@@ -230,6 +231,27 @@ function member(value: unknown, key: string): unknown {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The IDs of the tool servers a proxy gate starts itself (its stdio upstreams), sorted; undefined without
+ * `config.upstreams` (build and wrap mode). `config` is the startup snapshot. The `declaration` check, the watch line
+ * and the `start` evidence record all read this one list. Only an entry whose own `transport` is `'http'` is left
+ * out: anything else counts as started.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function stdioServers(config: unknown): readonly string[] | undefined {
+  const upstreams = member(config, 'upstreams');
+  if (upstreams === undefined) return undefined;
+  const started = (Array.isArray(upstreams) ? upstreams : [upstreams]).filter((upstream) => member(upstream, 'transport') !== 'http');
+  const ids = started.map((upstream) => member(upstream, 'id'));
+  return Object.freeze(ids.map((id) => (typeof id === 'string' ? id : '')).sort());
+}
+
+/** The statements of `config.enforce.declaration` given as `true`, sorted; none in watch mode. @since v2.0 (Phase 21) */
+export function givenStatements(enforce: Pick<EnforceSnapshot, 'declaration'> | undefined): readonly DeclarationName[] {
+  return Object.freeze(DECLARATION_NAMES.filter((name) => enforce?.declaration?.[name] === true).sort());
 }
 
 /**

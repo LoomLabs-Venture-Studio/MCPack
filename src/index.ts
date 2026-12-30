@@ -80,6 +80,8 @@ export type {
   TruncatedFact,
   ApprovalEvidence,
   ClockEvidence,
+  // Phase 21 — what a proxy gate's `start` record says (21D)
+  StartEvidence,
   HashSetting,
   HashAlg,
   Digest,
