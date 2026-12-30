@@ -632,6 +632,48 @@ describe('each line at most once a minute, by a steady clock', () => {
     expect(() => call(broken, down)).not.toThrow();
   });
 
+  it('the state follows the newest request: an old end that comes late changes nothing, and lines stay as they were', () => {
+    const made = monitor();
+    const state = () => made.metrics().state;
+    const begin = () => made.onRequest('tools/call');
+    const unknown = { error: new UpstreamUnknownError(500) };
+
+    // Started before the failure was seen, delivered after it.
+    const older = begin();
+    const olderAnswered = begin();
+    call(made, down);
+    older(unknown);
+    expect(state()).toBe('unreachable');
+    olderAnswered({});
+    expect(state()).toBe('unreachable');
+    expect(lines.splice(0)).toEqual([DOWN_CODE]);
+
+    // Sent after it, no answer: serving, and no line until an answer.
+    call(made, unknown);
+    expect([state(), lines]).toEqual(['serving', []]);
+    call(made, {});
+    expect(lines.splice(0)).toEqual([AGAIN]);
+
+    // A failure that ends after a newer request got through: the line as before, the state stays.
+    for (const newer of [{}, unknown]) {
+      clock.at += UPSTREAM_LINE_MS;
+      const stuck = begin();
+      call(made, newer);
+      stuck(down);
+      expect(state()).toBe('serving');
+      expect(lines.splice(0)).toEqual([DOWN_CODE]);
+      call(made, {});
+      expect(lines.splice(0)).toEqual([AGAIN]);
+    }
+
+    // Never sent says nothing got through, so an older failure still counts.
+    clock.at += UPSTREAM_LINE_MS;
+    const stuck = begin();
+    call(made, { error: new UpstreamNotSentError('session') });
+    stuck(down);
+    expect(state()).toBe('unreachable');
+  });
+
   it('nothing is said before the start has succeeded', () => {
     const lines: string[] = [];
     const made = new UpstreamMonitor('remote', (line) => lines.push(line), () => 0);
@@ -639,6 +681,65 @@ describe('each line at most once a minute, by a steady clock', () => {
     made.sessionFailed(new UpstreamUnknownError(503));
     expect(lines).toEqual([]);
   });
+});
+
+describe('a server that is down and comes back is serving as soon as a call gets through', () => {
+  /** What the server does with the next calls of the tool "ok". */
+  type Mode = 'answers' | 'silent' | 'reset' | number;
+
+  async function downThenBack(mode: Mode) {
+    const now: { mode: Mode } = { mode };
+    const held: (() => void)[] = [];
+    const upstream = await server({
+      ok: ({ response, tcp, answer: right }) => {
+        if (now.mode === 'answers') response.end(right);
+        else if (now.mode === 'silent') held.push(() => response.end(right));
+        else if (now.mode === 'reset') tcp.resetAndDestroy();
+        else response.writeHead(now.mode).end();
+      },
+    });
+    const { proxy, call } = await gate(upstream.url);
+    const state = () => proxy.handle.metrics().upstreams['remote']!.state;
+    upstream.down.now = true;
+    await call('ok');
+    expect(state()).toBe('unreachable');
+    upstream.down.now = false;
+    printed = [];
+    return { now, held, call, state, lines: () => printed.filter((line) => line.startsWith(U)) };
+  }
+
+  it.each([500, 503, 429, 307, 202, 'reset'] as const)('%s for every call: serving, without a line until an answer', async (mode) => {
+    const { now, call, state, lines } = await downThenBack(mode);
+    for (let i = 0; i < 3; i++) await call('ok');
+    expect(state()).toBe('serving');
+    expect(lines()).toEqual([]);
+    now.mode = 'answers';
+    await call('ok');
+    expect(state()).toBe('serving');
+    expect(lines()).toEqual([AGAIN]);
+  }, 30_000);
+
+  it('a long call: unreachable while it runs, serving once it ends', async () => {
+    const { held, call, state, lines } = await downThenBack('silent');
+    const running = call('ok');
+    await vi.waitFor(() => expect(held).toHaveLength(1), { timeout: 10_000 });
+    expect(state()).toBe('unreachable');
+    held[0]!();
+    await running;
+    expect(state()).toBe('serving');
+    expect(lines()).toEqual([AGAIN]);
+  }, 30_000);
+
+  it('a delivered call that is cancelled: serving, without a line', async () => {
+    const { held, call, state, lines } = await downThenBack('silent');
+    const stop = new AbortController();
+    const running = call('ok', {}, { signal: stop.signal }).catch(() => undefined);
+    await vi.waitFor(() => expect(held).toHaveLength(1), { timeout: 10_000 });
+    stop.abort();
+    await running;
+    await vi.waitFor(() => expect(state()).toBe('serving'), { timeout: 10_000 });
+    expect(lines()).toEqual([]);
+  }, 30_000);
 });
 
 // ─── HU-O3 ─────────────────────────────────────────────────────────────────────

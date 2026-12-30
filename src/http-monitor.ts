@@ -33,6 +33,8 @@ export class UpstreamMonitor {
   /** Requests are numbered as they start; `#failedAt` is the last one that had started when a failure was last seen. */
   #started = 0;
   #failedAt = 0;
+  /** The newest request to have started among those the server got. */
+  #deliveredAt = 0;
   /** No line about the server's state until the start has succeeded: a failed start is a refusal. */
   #armed = false;
   readonly #name: string;
@@ -115,7 +117,7 @@ export class UpstreamMonitor {
       if (error.status === 401 || error.status === 403) return this.#refused(error.status);
       what = `HTTP ${error.status}`;
     }
-    this.#failed('no_session', ` could not open a new session (${what}); calls are answered as not sent until it can.`);
+    this.#failed('no_session', undefined, ` could not open a new session (${what}); calls are answered as not sent until it can.`);
   }
 
   /** Said once: the backend calls it once. */
@@ -135,13 +137,15 @@ export class UpstreamMonitor {
       else this.#counts.unknown++;
     }
     if (!this.#armed) return;
+    // A call that was sent got through, however it ended. The state follows without a line.
+    if (isCall && !(error instanceof UpstreamNotSentError)) this.#delivered(since);
     const code = error instanceof UpstreamNotSentError ? (error.code ?? 'error') : 'error';
     if (connection === 'address') {
-      this.#failed('address', ' now answers from this machine, where its login wasn\'t confirmed; calls are answered as not sent. See docs/enforce-mode.md.');
+      this.#failed('address', since, ' now answers from this machine, where its login wasn\'t confirmed; calls are answered as not sent. See docs/enforce-mode.md.');
     } else if (connection === 'untrusted') {
-      this.#failed('untrusted', ` has a certificate MCPack doesn't trust (${code}); calls are answered as not sent.`);
+      this.#failed('untrusted', since, ` has a certificate MCPack doesn't trust (${code}); calls are answered as not sent.`);
     } else if (connection === 'unreachable' && isCall) {
-      this.#failed('unreachable', ` can't be reached (${code}); calls are answered as not sent until it can.`);
+      this.#failed('unreachable', since, ` can't be reached (${code}); calls are answered as not sent until it can.`);
     } else if (status === 401 || status === 403) {
       this.#refused(status);
     } else if (error === undefined && isCall) {
@@ -149,23 +153,37 @@ export class UpstreamMonitor {
     }
   }
 
+  /** No `since`: `refused` reads as `serving` whenever it comes. */
   #refused(status: number): void {
     this.#failed(
       'refused',
+      undefined,
       this.#hasSecrets
         ? ` refuses MCPack's credential (HTTP ${status}).`
         : ` needs a credential (HTTP ${status}): name it in secretHeaders and restart.`,
     );
   }
 
-  /** Whether its line is printed or held back, nothing that started before now can say that the server answers again. */
-  #failed(state: State, line: string): void {
+  /**
+   * Whether its line is printed or held back, nothing that started before now can say that the server answers again.
+   * The line is said even for a request older than one that got through; `state` then stays.
+   */
+  #failed(state: State, since: number | undefined, line: string): void {
     this.#failedAt = this.#started;
+    const before = this.#state;
     this.#observe(state, line);
+    if (since !== undefined && since < this.#deliveredAt) this.#state = before;
+  }
+
+  /** What started before the last failure was seen says nothing about the server now. */
+  #delivered(since: number): void {
+    this.#deliveredAt = Math.max(this.#deliveredAt, since);
+    if (since > this.#failedAt) this.#state = 'up';
   }
 
   /** An answer to what was sent before the failure was seen says nothing about the server now. */
   #recovered(since: number): void {
+    this.#delivered(since);
     if (since > this.#failedAt) this.#observe('up', ' answers again.');
   }
 

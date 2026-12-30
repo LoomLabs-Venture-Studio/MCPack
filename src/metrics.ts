@@ -180,8 +180,10 @@ export interface MCPackMetrics {
         /**
          * An open union: readers ignore a value they don't know. `exited` (stdio): it exited or no longer takes calls, and
          * stays so until a restart. `unreachable` (HTTP): what MCPack last sent couldn't be delivered, or no session could
-         * be opened; the next call tries again. `changed` (HTTP): it lists other tools than at startup; no call is sent
-         * until a restart. A server that refuses MCPack's credential is `serving`: `refused` counts those calls.
+         * be opened; the next call tries again, and `state` can stay so until a call sent after that has ended. `changed`
+         * (HTTP): it lists other tools than at startup; no call is sent until a restart. A server that refuses MCPack's
+         * credential is `serving`, also while a session is opened: `refused` counts calls answered with a status from 400
+         * to 499, and calls that found no session are `notSent`.
          */
         readonly state: 'serving' | 'unreachable' | 'changed' | 'exited' | (string & {});
         /** Calls with the tool's own answer, an error or a withheld one included. */
