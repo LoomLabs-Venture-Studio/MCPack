@@ -101,7 +101,7 @@ import { callerStatusFor } from './caller-status.js';
 import type { CallerStatusCheck } from './caller-status.js';
 import { VIEW_READS_AGAIN, whetherOnDisk } from './on-disk.js';
 import { actorRules, approverKeyOf, attestationRefusal } from './rule-ar.js';
-import type { ApprovalRefusal } from './rule-ar.js';
+import type { ApprovalRefusal, KnownApprovalRefusal } from './rule-ar.js';
 import { finalRules, openStoredRequest } from './run.js';
 import type { Runner } from './run.js';
 import { actionDigestOf, holdStatement, signedAction, statementDigestOf } from './statement.js';
@@ -203,12 +203,17 @@ export interface DeadLetterAction {
   readonly attestation?: string;
 }
 
+/** The values of {@link DeadLetterRefusal} this version answers: MCPack's own code uses this closed list. */
+export type KnownDeadLetterRefusal = KnownApprovalRefusal | 'stale_execution' | 'request_deleted' | 'attempt_limit' | 'override_required';
+
 /**
- * Why a dead-letter action was not recorded (ADR-004 `DeadLetterRefusal`).
+ * Why a dead-letter action was not recorded (ADR-004 `DeadLetterRefusal`). An open union: a later version may add a value. A reader that meets one it
+ * doesn't know reads the hold again before deciding anything; an unknown value never means that the call did not run
+ * (docs/contracts.md §6).
  *
  * @since v2.0 (Phase 18)
  */
-export type DeadLetterRefusal = ApprovalRefusal | 'stale_execution' | 'request_deleted' | 'attempt_limit' | 'override_required';
+export type DeadLetterRefusal = ApprovalRefusal | KnownDeadLetterRefusal;
 
 /**
  * The answer to an action (ADR-004 `DeadLetterActionResponse`). `ok: true`:
@@ -668,7 +673,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     return committed?.ok === false && Object.keys(expect).some((key) => committed.conflict === `version:${key}`);
   };
 
-  const refused = async (reason: DeadLetterRefusal, rule: string, ctx: Context, extra: Partial<ApprovalEvidence> = {}): Promise<DeadLetterActionResponse> => {
+  const refused = async (reason: KnownDeadLetterRefusal, rule: string, ctx: Context, extra: Partial<ApprovalEvidence> = {}): Promise<DeadLetterActionResponse> => {
     await recordRefusal(rule, ctx, extra);
     return { ok: false, reason };
   };
@@ -679,7 +684,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
    * answered nor recorded, and the action is decided again from a fresh read (RD-7).
    */
   const refusedAsRead = async (
-    reason: DeadLetterRefusal,
+    reason: KnownDeadLetterRefusal,
     rule: string,
     ctx: Context & { readonly read: DeadHold },
     extra: Partial<ApprovalEvidence> = {},

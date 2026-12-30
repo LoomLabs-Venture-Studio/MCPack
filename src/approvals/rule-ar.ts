@@ -66,12 +66,8 @@ import type { CallerKeys, RecordedDecision } from '../holds/hold-store.js';
 import { isUsablePrincipal } from '../identity/resolver.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 
-/**
- * Why a decision was not recorded (ADR-004 `ApprovalRefusal`).
- *
- * @since v2.0 (Phase 18)
- */
-export type ApprovalRefusal =
+/** The values of {@link ApprovalRefusal} this version answers: MCPack's own code uses this closed list. */
+export type KnownApprovalRefusal =
   | 'not_found'
   | 'self_approval'
   | 'already_decided'
@@ -99,6 +95,15 @@ export type ApprovalRefusal =
    * `{"ok":false,"reason":"watch_mode"}`.
    */
   | 'watch_mode';
+
+/**
+ * Why a decision was not recorded (ADR-004 `ApprovalRefusal`). An open union: a later version may add a value. A reader that meets one it
+ * doesn't know reads the hold again before deciding anything; an unknown value never means that the call did not run
+ * (docs/contracts.md §6).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type ApprovalRefusal = KnownApprovalRefusal | (string & {});
 
 /**
  * An approver's decision on a hold (ADR-004 `ApprovalDecisionRequest`).
@@ -197,7 +202,7 @@ export interface DecidableHold {
  */
 export type RuleArVerdict =
   | { readonly ok: true; readonly selfApproval: boolean }
-  | { readonly ok: false; readonly reason: ApprovalRefusal; readonly rule: string }
+  | { readonly ok: false; readonly reason: KnownApprovalRefusal; readonly rule: string }
   | { readonly ok: 'repeat' };
 
 /**
@@ -276,7 +281,7 @@ export function ruleAR(input: {
   readonly selfApprovalRoles: ReadonlySet<string>;
 }): RuleArVerdict {
   const { approver, hold } = input;
-  const refuse = (reason: ApprovalRefusal, rule: string): RuleArVerdict => ({ ok: false, reason, rule });
+  const refuse = (reason: KnownApprovalRefusal, rule: string): RuleArVerdict => ({ ok: false, reason, rule });
 
   // 1 to 4: a verified approver, the same tenant, the hold's role, and no self-approval
   // (a denial of one's own call is accepted).

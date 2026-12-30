@@ -37,7 +37,7 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ApprovalDecisionResponse } from '../approvals/queue.js';
-import type { ApprovalRefusal } from '../approvals/rule-ar.js';
+import type { KnownApprovalRefusal } from '../approvals/rule-ar.js';
 import { verifyHoldWebhook } from '../events/verify.js';
 import type { HoldWebhookHeaders } from '../events/verify.js';
 import type { KeyRing } from '../keys/provider.js';
@@ -143,16 +143,31 @@ export interface ApprovalConnectorReceiver {
 export const DEFAULT_CONNECTOR_MAX_BODY_BYTES = 1024 * 1024;
 /** Holds presented, remembered for the receiver's lifetime up to this many (oldest forgotten first). */
 const PRESENTED_MAX = 10_000;
-/** Refusals that leave the hold pending until the gate can answer: the delivery is answered 500 and retried. */
-const RETRYABLE: ReadonlySet<ApprovalRefusal> = new Set<ApprovalRefusal>([
-  'request_key_unavailable',
-  'caller_check_unavailable',
-  'engine_unavailable',
+/**
+ * Whether each refusal leaves the hold pending until the gate can answer (the delivery is answered 500 and retried).
+ * A reason that isn't here is from a newer gate: it is retried too, so that the hold is read again, and the connector
+ * never takes it to mean that the call did not run.
+ */
+const RETRYABLE: Readonly<Record<KnownApprovalRefusal, boolean>> = Object.freeze({
+  not_found: false,
+  self_approval: false,
+  already_decided: false,
+  stale_statement: false,
+  expired: false,
+  attestation_invalid: false,
+  attestation_too_large: false,
+  record_too_large: false,
+  request_key_unavailable: true,
+  caller_check_unavailable: true,
+  engine_unavailable: true,
   // D-18-51: the gate's clock alarm; it decides again once the clock catches up.
-  'clock_unavailable',
+  clock_unavailable: true,
   // D9 (19-09): the gate's journal can't take a decision now (buffer at its limit, disk nearly full, journal failed).
-  'journal_unavailable',
-]);
+  journal_unavailable: true,
+  watch_mode: false,
+});
+
+const retried = (reason: string): boolean => !Object.hasOwn(RETRYABLE, reason) || RETRYABLE[reason as KnownApprovalRefusal];
 
 // ─── The helper ─────────────────────────────────────────────────────────────────
 
@@ -215,7 +230,7 @@ export function runApprovalConnector(options: RunApprovalConnectorOptions): Appr
       }
       const answer = await ctx.decide(decision);
       // Retried with the delivery, which presents the hold again only while it is pending.
-      if (!answer.ok && RETRYABLE.has(answer.reason)) throw new Error('MCPack: the decision can be retried later.');
+      if (!answer.ok && retried(answer.reason)) throw new Error('MCPack: the decision can be retried later.');
     } catch (error: unknown) {
       presented.delete(view.holdId);
       throw error;

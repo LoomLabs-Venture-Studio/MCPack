@@ -31,7 +31,7 @@
  * @since v2.0 (Phase 18)
  */
 import type { Principal } from '../contracts.js';
-import type { DeadLetterAction, DeadLetterRefusal } from '../approvals/dead-letter.js';
+import type { DeadLetterAction, DeadLetterRefusal, KnownDeadLetterRefusal } from '../approvals/dead-letter.js';
 import { HOLD_PAGE_MAX, HOLD_STATUSES } from '../approvals/queue.js';
 import type { ApprovalQueue } from '../approvals/queue.js';
 import type { ApprovalDecisionRequest } from '../approvals/rule-ar.js';
@@ -66,7 +66,7 @@ export type ApproverRoute =
  *
  * @since v2.0 (Phase 18)
  */
-export const REFUSAL_STATUS: Readonly<Record<DeadLetterRefusal, number>> = Object.freeze({
+export const REFUSAL_STATUS: Readonly<Record<KnownDeadLetterRefusal, number>> = Object.freeze({
   not_found: 404,
   self_approval: 403,
   override_required: 403,
@@ -220,7 +220,7 @@ function failure(error: unknown): ApproverAnswer {
 /** A decision's or action's answer: 200, a refusal at its status, or D9's fixed 503 (§11.2). */
 function refusalAnswer(answer: { readonly ok: true } | { readonly ok: false; readonly reason: DeadLetterRefusal }): ApproverAnswer {
   if (answer.ok) return jsonAnswer(200, answer);
-  return answer.reason === 'journal_unavailable' ? ANSWERS.journalUnavailable : jsonAnswer(REFUSAL_STATUS[answer.reason], answer);
+  return answer.reason === 'journal_unavailable' ? ANSWERS.journalUnavailable : jsonAnswer(REFUSAL_STATUS[answer.reason as KnownDeadLetterRefusal], answer);
 }
 
 /**
