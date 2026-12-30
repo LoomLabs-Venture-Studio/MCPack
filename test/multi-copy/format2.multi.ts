@@ -101,28 +101,28 @@ describe('21A-02: the pre-21A build helper', () => {
 });
 
 describe('21A-02: a copy built from Phase 20 over a 21A journal (§4, B-21A-5)', () => {
-  it(`startup: a journal whose first batch is format 2 is refused naming format 2, no truncation offered, the file untouched (${PHASE_20_COMMIT})`, async (ctx) => {
+  it(`startup: a journal whose first batch is format 3 is refused naming format 3, no truncation offered, the file untouched (${PHASE_20_COMMIT})`, async (ctx) => {
     if (prior === null) return ctx.skip();
     const d = copyDeployment(root());
     const a = await start(d);
     await writeSome(d, a);
     await a.close();
     const before = { bytes: readFileSync(d.journalPath), mtime: statSync(d.journalPath).mtimeMs };
-    expect(batchesOnDisk(d.journalPath).every((b) => b.format === 2)).toBe(true);
+    expect(batchesOnDisk(d.journalPath).every((b) => b.format === 3)).toBe(true);
     const error = await d.start({ dist: prior }).then(
       () => null,
       (e: unknown) => String((e as Error).message),
     );
     expect(error).not.toBeNull();
     expect(error).toContain('the journal is damaged');
-    expect(error).toMatch(/has format 2, which this version doesn't read/);
+    expect(error).toMatch(/has format 3, which this version doesn't read/);
     expect(error).toContain("Option 2, accepting a truncation, isn't available: the first batch is damaged");
     expect(error).not.toContain('accept-truncation');
     expect(readFileSync(d.journalPath)).toEqual(before.bytes);
     expect(statSync(d.journalPath).mtimeMs).toBe(before.mtime);
   });
 
-  it('startup: format 2 after format-1 batches is refused too, and its truncation has an empty discard list: it would cut every 21A batch, so it is never accepted', async (ctx) => {
+  it('startup: format 3 after format-1 batches is refused too, and its truncation has an empty discard list: it would cut every 21A batch, so it is never accepted', async (ctx) => {
     if (prior === null) return ctx.skip();
     const d = copyDeployment(root());
     const old = await start(d, { dist: prior });
@@ -135,14 +135,14 @@ describe('21A-02: a copy built from Phase 20 over a 21A journal (§4, B-21A-5)',
     await a.close();
     const formats = batchesOnDisk(d.journalPath).map((b) => b.format);
     expect(formats[0]).toBe(1);
-    expect(formats.at(-1)).toBe(2);
-    expect(formats.join('')).toMatch(/^1+2+$/);
+    expect(formats.at(-1)).toBe(3);
+    expect(formats.join('')).toMatch(/^1+3+$/);
     const before = readFileSync(d.journalPath);
     const error = await d.start({ dist: prior }).then(
       () => null,
       (e: unknown) => String((e as Error).message),
     );
-    expect(error).toMatch(/has format 2, which this version doesn't read/);
+    expect(error).toMatch(/has format 3, which this version doesn't read/);
     expect(error).toContain('discards no acknowledged batches:');
     expect(readFileSync(d.journalPath)).toEqual(before);
     // The 21A copy still reads the journal that has both formats.
@@ -152,12 +152,12 @@ describe('21A-02: a copy built from Phase 20 over a 21A journal (§4, B-21A-5)',
   });
 
   for (const how of ['writes', 'compacts'] as const) {
-    it(`paused while a 21A copy ${how}, then resumed: it fails at its first write and writes nothing after a format-2 batch; its call never reaches the upstream`, async (ctx) => {
+    it(`paused while a 21A copy ${how}, then resumed: it fails at its first write and writes nothing after a format-3 batch; its call never reaches the upstream`, async (ctx) => {
       if (prior === null) return ctx.skip();
       const d = copyDeployment(root(), { compactionTimers: false });
       const old = await start(d, { dist: prior });
       await writeSome(d, old, 2);
-      // Stopped before the 21A copy starts, which writes format 2 at once. The older copy writes on its own about a second
+      // Stopped before the 21A copy starts, which writes format 3 at once. The older copy writes on its own about a second
       // after a call (the drain's position): between that start and the stop, that would be its first write, it would keep
       // the write lock (below), and the stop would wait for that lock for ever.
       await stopOutsideWriteLock(old, d);
@@ -167,20 +167,20 @@ describe('21A-02: a copy built from Phase 20 over a 21A journal (§4, B-21A-5)',
       if (how === 'compacts') expect(await a.request('compact')).toMatchObject({ done: true });
       expect(await tip(a)).toMatchObject({ isError: false });
       const formatsBefore = batchesOnDisk(d.journalPath).map((b) => b.format);
-      expect(formatsBefore.at(-1)).toBe(2);
-      if (how === 'compacts') expect(new Set(formatsBefore)).toEqual(new Set([2]));
+      expect(formatsBefore.at(-1)).toBe(3);
+      if (how === 'compacts') expect(new Set(formatsBefore)).toEqual(new Set([3]));
       const bytesBefore = readFileSync(d.journalPath);
       const effectsBefore = d.effects('tip').filter((line) => line.pid === old.pid).length;
       old.signal('SIGCONT');
       const answer = await tip(old);
       expect(answer.isError).toBe(true);
       expect(await old.request<{ state: string }>('journalMetrics')).toMatchObject({ state: 'failed' });
-      expect(old.stderr).toMatch(/format 2, which this version doesn't read/);
-      // Nothing was written by the old copy after a format-2 batch: the journal is the bytes it was, and no batch of its writer follows.
+      expect(old.stderr).toMatch(/format 3, which this version doesn't read/);
+      // Nothing was written by the old copy after a format-3 batch: the journal is the bytes it was, and no batch of its writer follows.
       expect(readFileSync(d.journalPath)).toEqual(bytesBefore);
       const after = batchesOnDisk(d.journalPath);
-      const firstFormat2 = after.findIndex((b) => b.format === 2);
-      expect(after.slice(firstFormat2).filter((b) => b.writer === old.writer || b.format !== 2)).toEqual([]);
+      const firstNew = after.findIndex((b) => b.format === 3);
+      expect(after.slice(firstNew).filter((b) => b.writer === old.writer || b.format !== 3)).toEqual([]);
       expect(d.effects('tip').filter((line) => line.pid === old.pid)).toHaveLength(effectsBefore);
       // The failed copy keeps the write lock until it exits (Phase 19's fail-closed rule), so a 21A copy waits on it: stop it,
       // as the upgrade notes say, and the 21A copy serves again over a journal that verifies.

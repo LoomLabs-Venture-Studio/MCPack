@@ -178,7 +178,7 @@ import type { CompactionStatus, CompactOptions, CompactOutcome, KeptFileStanding
 import { createFileDurably, linkDurably, renameDurably } from './dir.js';
 import { JournalFailedError } from './fileops.js';
 import type { FileOps, JournalFailure } from './fileops.js';
-import { checkRecordShape, decodeHeader, decodePayload, HEADER_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, MAX_WRITER } from './format.js';
+import { checkRecordShape, decodeHeader, decodePayload, FRAME_PREFIX_BYTES, HEADER_BYTES, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, MAX_WRITER } from './format.js';
 import type { JournalRecord, WriterRecord } from './format.js';
 import type { LockProvider } from './locks.js';
 import { createRecordSizes } from './sizes.js';
@@ -501,6 +501,14 @@ export interface FileStateStore extends StateStore {
    * on disk; from then this copy writes under the configured setting.
    */
   announceSwitch(input: { readonly carried: Readonly<Record<string, HashSetting>> | null }): Promise<void>;
+  /**
+   * The payload bytes the announcement of `carried` needs at most, and with it
+   * the first batch of the compaction that restates the list later: the
+   * announcement's records and one more of a full frame, which is the
+   * `restatement` checkpoint there, or a repaired tail's `gap` record here.
+   * Over {@link MAX_PAYLOAD_BYTES}, one of them couldn't be written.
+   */
+  switchBytes(carried: Readonly<Record<string, HashSetting>>): number;
   /** The switch's last step: this copy's `writer` record, once the announcement is acknowledged. */
   writeWriterRecord(): Promise<void>;
 }
@@ -2364,6 +2372,9 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   // ─── The startup switch (19-15) ───────────────────────────────────────────
 
+  /** The most bytes one of MCPack's own records takes in a payload. */
+  const bodyBound = (p: PreparedRecord): number => frameBound(Buffer.byteLength(canonicalise(p.body, { undefinedMembers: 'omit' }), 'utf8') + 64);
+
   /** Writes MCPack's own records as one batch now (the switch's announcement, its writer record). */
   const writeOwn = (records: readonly UnchainedRecord[], observe: boolean): Promise<readonly JournalRecord[]> =>
     new Promise((resolve, reject) => {
@@ -2374,7 +2385,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         durable: true,
         decides: false,
         notAfter: undefined,
-        bytes: prepared.reduce((sum, p) => sum + frameBound(Buffer.byteLength(canonicalise(p.body, { undefinedMembers: 'omit' }), 'utf8') + 64), 0),
+        bytes: prepared.reduce((sum, p) => sum + bodyBound(p), 0),
         done: (written, at) => {
           written.forEach((record, i) => {
             applyRecorded(record, at.batchOffset, at.firstIndex + i, at.time);
@@ -2394,7 +2405,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   const retiredKeys = (): { readonly content: Set<string>; readonly principal: Set<string> } =>
     retiredKeyIds(cursor?.chain.history ?? [], readRetiredRecord(view.get(RETIRED_KEY)?.value));
 
-  const announceSwitch = async (input: { readonly carried: Readonly<Record<string, HashSetting>> | null }): Promise<void> => {
+  /** The announcing batch's records (ADR-004 decision 9, steps 1–2). */
+  const announcement = (carried: Readonly<Record<string, HashSetting>> | null): readonly UnchainedRecord[] => {
     ensureOpen();
     if (!switchPending || sameSetting(activeSetting, setting)) throw new Error("MCPack: internal: no startup switch is pending.");
     const old = activeSetting;
@@ -2403,14 +2415,21 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     if (old.principalKeyId !== setting.principalKeyId) retired.principal.add(old.principalKeyId);
     const records: UnchainedRecord[] = [];
     // State in key order (§2.3): mcpack/carried, then mcpack/retired; then the announcement, under the old setting.
-    if (input.carried !== null) records.push({ kind: 'state', key: CARRIED_KEY, value: { v: 0, items: input.carried } });
+    if (carried !== null) records.push({ kind: 'state', key: CARRIED_KEY, value: { v: 0, items: carried } });
     records.push({ kind: 'state', key: RETIRED_KEY, value: { v: 0, content: [...retired.content].sort(), principal: [...retired.principal].sort() } });
     records.push({
       kind: 'evidence',
       record: buildGateEvidence({ ts: clock.now(), phase: 'checkpoint', decisionId: `cp_${randomId()}`, policyHash: options.policyHash, reason: 'switch', nextHash: setting }),
     });
-    await writeOwn(records, true);
+    return records;
   };
+
+  const announceSwitch = async (input: { readonly carried: Readonly<Record<string, HashSetting>> | null }): Promise<void> => {
+    await writeOwn(announcement(input.carried), true);
+  };
+
+  const switchBytes = (carried: Readonly<Record<string, HashSetting>>): number =>
+    announcement(carried).reduce((sum, record) => sum + bodyBound(prepareRecord(record, activeSetting.alg)), MAX_FRAME_BYTES + FRAME_PREFIX_BYTES);
 
   const writeWriterRecord = async (): Promise<void> => {
     ensureOpen();
@@ -2631,6 +2650,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     },
     retiredKeys,
     announceSwitch,
+    switchBytes,
     writeWriterRecord,
   };
 }

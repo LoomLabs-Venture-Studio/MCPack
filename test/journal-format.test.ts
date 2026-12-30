@@ -177,8 +177,10 @@ describe('JR-1: every record kind round-trips; each limit is refused at its edge
     const payload = Buffer.alloc(4 + MAX_FRAME_BYTES + 1);
     payload.writeUInt32LE(MAX_FRAME_BYTES + 1, 0);
     const header = { writer: 1, firstSeq: 1, count: 1, payloadBytes: payload.length, time: T0, payloadCrc: 0, headerCrc: 0 };
-    const crc = decodePayload({ ...header, payloadCrc: crcOf(payload) }, payload);
-    expect(crc).toEqual({ ok: false, problem: 'framing' });
+    for (const format of READ_FORMATS) {
+      const crc = decodePayload({ ...header, format, payloadCrc: crcOf(payload) }, payload);
+      expect(crc).toEqual({ ok: false, problem: 'framing' });
+    }
   });
 
   it('JR-1: a payload of exactly 4 MiB is accepted and one byte more refused', () => {
@@ -230,7 +232,7 @@ describe('JR-1: every record kind round-trips; each limit is refused at its edge
       return b;
     };
     const check = (payload: Buffer, count: number) =>
-      decodePayload({ writer: 1, firstSeq: 1, count, payloadBytes: payload.length, time: T0, payloadCrc: crcOf(payload), headerCrc: 0 }, payload);
+      decodePayload({ format: FORMAT_VERSION, writer: 1, firstSeq: 1, count, payloadBytes: payload.length, time: T0, payloadCrc: crcOf(payload), headerCrc: 0 }, payload);
     expect(check(frame(3), 1).ok).toBe(true);
     expect(check(frame(3), 2)).toEqual({ ok: false, problem: 'framing' }); // count says 2, one frame
     expect(check(Buffer.concat([frame(3), Buffer.from([1])]), 1)).toEqual({ ok: false, problem: 'framing' }); // a byte over
@@ -385,22 +387,22 @@ describe('JR-2: a checksum mismatch makes the batch invalid; unknown flags are d
     expect(decodeHeader(withHeader(batch.bytes, { flags: 2 }))).toEqual({
       ok: false,
       problem: 'flags',
-      fields: { format: 2, flags: 2, writer: 1, firstSeq: batch.firstSeq, count: 4 },
+      fields: { format: 3, flags: 2, writer: 1, firstSeq: batch.firstSeq, count: 4 },
     });
-    expect(decodeHeader(withHeader(batch.bytes, { format: 3 }))).toMatchObject({ ok: false, problem: 'format', fields: { format: 3 } });
+    expect(decodeHeader(withHeader(batch.bytes, { format: 4 }))).toMatchObject({ ok: false, problem: 'format', fields: { format: 4 } });
     expect(decodeHeader(withHeader(batch.bytes, { format: 0 }))).toMatchObject({ ok: false, problem: 'format', fields: { format: 0 } });
   });
 });
 
 // ── JR-3 ─────────────────────────────────────────────────────────────────────
 
-describe('21A-02: journal format 2 is written, formats 1 and 2 are read (§4, A-26)', () => {
-  it('every batch the code writes carries format 2, and nothing else in the header or framing changed', () => {
-    expect(FORMAT_VERSION).toBe(2);
-    expect([...READ_FORMATS]).toEqual([1, 2]);
+describe('21A-02: journal format 3 is written, formats 1 to 3 are read (§4, A-26)', () => {
+  it('every batch the code writes carries format 3, and nothing else in the header or framing changed', () => {
+    expect(FORMAT_VERSION).toBe(3);
+    expect([...READ_FORMATS]).toEqual([1, 2, 3]);
     const b = smallJournal(2);
     for (const batch of b.batches) {
-      expect(formatOf(batch.bytes)).toBe(2);
+      expect(formatOf(batch.bytes)).toBe(3);
       expect([...batch.bytes.subarray(0, 4)]).toEqual([...BATCH_MAGIC]);
       expect(decodeHeader(batch.bytes).ok).toBe(true);
     }
@@ -413,12 +415,50 @@ describe('21A-02: journal format 2 is written, formats 1 and 2 are read (§4, A-
     expect(batchEqualAfterHeader(as1, first.bytes)).toBe(true);
   });
 
-  it('formats 1 and 2 decode; 0 and anything above 2 are refused with the fields as written', () => {
+  it('formats 1 to 3 decode; 0 and anything above 3 are refused with the fields as written', () => {
     const batch = smallJournal(1).batches[1] as BuiltBatch;
-    for (const format of [1, 2]) expect(decodeHeader(withHeader(batch.bytes, { format })).ok).toBe(true);
-    for (const format of [0, 3, 4, 65_535]) {
+    for (const format of [1, 2, 3]) expect(decodeHeader(withHeader(batch.bytes, { format })).ok).toBe(true);
+    for (const format of [0, 4, 5, 65_535]) {
       expect(decodeHeader(withHeader(batch.bytes, { format }))).toMatchObject({ ok: false, problem: 'format', fields: { format } });
     }
+  });
+});
+
+describe('format 3: only the carried list may be longer than 17,408 bytes, and only in a format 3 batch', () => {
+  const digest = `sha384:${'a'.repeat(96)}` as const;
+  const long = 'x'.repeat(MAX_FRAME_BYTES);
+  const chained = { v: 0, seq: 1, prev: digest, hash: digest } as const;
+  const text = '{"hash":"sha384:aa","key":"mcpack/carried","kind":"state",';
+  const others: Record<string, unknown> = {
+    'another state key': { ...chained, kind: 'state', key: 'usage/x', value: long },
+    'a state key that starts like it': { ...chained, kind: 'state', key: 'mcpack/carried2', value: long },
+    'a state value with its text': { ...chained, kind: 'state', key: 'k', value: `${text}${long}` },
+    'an event': { ...chained, kind: 'event', event: { seq: 1, goal: `${text}${long}` } },
+    'a writer record': { ...chained, kind: 'writer', writerId: long },
+    'an evidence record': { v: 0, kind: 'evidence', record: { ...chained, key: 'mcpack/carried', goal: `${text}${long}` } },
+  };
+  const carried = { ...chained, kind: 'state', key: 'mcpack/carried', value: { v: 0, items: { [long]: { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' } } } };
+  /** What a reader of `format` says of a batch that holds this one frame, its checksum right. */
+  const read = (frame: Uint8Array, format: number) => {
+    const payload = Buffer.concat([Buffer.alloc(4), frame]);
+    payload.writeUInt32LE(frame.length, 0);
+    return decodePayload({ format, writer: 1, firstSeq: 1, count: 1, payloadBytes: payload.length, time: T0, payloadCrc: crcOf(payload), headerCrc: 0 }, payload);
+  };
+
+  it('every other record that long is an error when written and damage when read, whatever text it holds', () => {
+    for (const [what, record] of Object.entries(others)) {
+      const frame = Buffer.from(canonicalise(record, { undefinedMembers: 'omit' }), 'utf8');
+      expect(() => encodeRecord(record as JournalRecord), what).toThrow(/the limit is 17408/);
+      expect(() => encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [frame] }), what).toThrow(/the limit is 17408/);
+      for (const format of READ_FORMATS) expect(read(frame, format), what).toEqual({ ok: false, problem: 'framing' });
+    }
+  });
+
+  it('the list is written and read in format 3, and is damage in formats 1 and 2', () => {
+    const frame = encodeRecord(carried as unknown as JournalRecord);
+    expect(frame.length).toBeGreaterThan(MAX_FRAME_BYTES);
+    expect(encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [frame] }).length).toBe(HEADER_BYTES + 4 + frame.length);
+    expect([1, 2, 3].map((format) => read(frame, format).ok)).toEqual([false, false, true]);
   });
 });
 

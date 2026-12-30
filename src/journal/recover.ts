@@ -329,7 +329,7 @@ export class JournalNewerFormatError extends Error {
  * @since v2.0 (Phase 21)
  */
 export function newerFormatMessage(format: number): string {
-  return `MCPack: the journal was written by a newer version of MCPack (format ${format}); this version reads formats ${READ_FORMATS.join(' and ')}. Upgrade this copy or stop it.`;
+  return `MCPack: the journal was written by a newer version of MCPack (format ${format}); this version reads formats ${andList(READ_FORMATS)}. Upgrade this copy or stop it.`;
 }
 
 /**

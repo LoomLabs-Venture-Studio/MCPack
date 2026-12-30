@@ -777,10 +777,10 @@ describe('BIN-2: journal restore', () => {
 // ── 21A-02: a newer format, everywhere the journal is opened ────────────────
 
 describe('21A-02: a journal of a newer format is refused by every command, with the startup text, and nothing is offered or written', () => {
-  const TEXT = 'MCPack: the journal was written by a newer version of MCPack (format 3); this version reads formats 1 and 2. Upgrade this copy or stop it.';
-  /** A journal of three format-2 batches and then a newer MCPack's. */
+  const TEXT = 'MCPack: the journal was written by a newer version of MCPack (format 4); this version reads formats 1, 2 and 3. Upgrade this copy or stop it.';
+  /** A journal of three format-3 batches and then a newer MCPack's. */
   function newerJournal(name = 'newer'): { dir: string; path: string; bytes: Uint8Array; newer: BuiltBatch } {
-    const { bytes, newer } = withNewerBatch(smallJournal(2), 3);
+    const { bytes, newer } = withNewerBatch(smallJournal(2), 4);
     return { ...journalDir(bytes, name), bytes, newer };
   }
   const OFFERS = /Accepting a truncation|Discard-list|digest|accept-truncation|Option [12]/;
@@ -809,7 +809,7 @@ describe('21A-02: a journal of a newer format is refused by every command, with 
     expect(json['tail']).toBeNull();
   });
 
-  it('journal verify reads formats 1 and 2 together: a Phase 20 journal, and one that continues in format 2, exit 0', async () => {
+  it('journal verify reads formats 1 and 3 together: a Phase 20 journal, and one that continues in format 3, exit 0', async () => {
     const b = smallJournal(3);
     const phase20 = journalDir(formatOneJournal(b.batches));
     expect((await cli(['journal', 'verify', phase20.dir])).code).toBe(MCPACK_EXIT.ok);
@@ -842,7 +842,7 @@ describe('21A-02: a journal of a newer format is refused by every command, with 
   it('a newer batch behind damage: verify exits 3 with no digest or accept-truncation line, accept-truncation exits 1 and leaves the file byte-identical', async () => {
     const b = smallJournal(3);
     const target = b.batches[2]!;
-    const { bytes } = withNewerBatch(b, 3);
+    const { bytes } = withNewerBatch(b, 4);
     const { dir, path } = journalDir(flipByte(bytes, target.offset + HEADER_BYTES + 9));
     const before = readFileSync(path);
     const run = await cli(['journal', 'verify', dir]);

@@ -125,14 +125,13 @@ import { SESSION_PREFIX } from '../session/store.js';
 import type { FileOps } from './fileops.js';
 import {
   BATCH_MAGIC,
+  checkFrameLength,
   decodeHeader,
   decodePayload,
   decodeRecord,
   encodeBatch,
   encodeRecord,
   HEADER_BYTES,
-  JournalLimitError,
-  MAX_FRAME_BYTES,
   MAX_PAYLOAD_BYTES,
   MAX_RECORDS,
   parseKeyedDigest,
@@ -388,15 +387,24 @@ export function switchStateTags(key: string, value: unknown): StateTags | null {
 /** The chain options every file store and reader of the journal uses (19-15). @since v2.0 (Phase 19) */
 export const JOURNAL_CHAIN_OPTIONS: ChainOptions = Object.freeze({ stateTags: switchStateTags });
 
+/** The IDs of each list read, for as long as the store keeps that value: a call asks for them, and a list can hold 22,000. */
+const IDS_OF_LIST = new WeakMap<object, ReadonlySet<string>>();
+
 /**
  * The IDs on the `carried` list (ADR-004 decision 9, board Q5 (a)): state
- * keys of holds and windows made under a setting no longer active.
+ * keys of holds and windows made under a setting no longer active. Made once
+ * for each value a store hands out: it is frozen, and a new list is a new value.
  *
  * @since v2.0 (Phase 19)
  */
 export function carriedIds(value: unknown): ReadonlySet<string> {
   if (!isObject(value) || !isObject(value['items'])) return new Set();
-  return new Set(Object.keys(value['items']));
+  const items = value['items'];
+  const known = IDS_OF_LIST.get(items);
+  if (known !== undefined) return known;
+  const ids = new Set(Object.keys(items));
+  if (Object.isFrozen(items)) IDS_OF_LIST.set(items, ids);
+  return ids;
 }
 
 /** Whether every tag `switchStateTags` finds in a state record fits `setting`. @since v2.0 (Phase 19) */
@@ -680,7 +688,7 @@ export async function draftSnapshot(entries: readonly (readonly [string, unknown
 function stateFrame(record: { readonly seq: number; readonly prev: string; readonly hash: string }, parts: PreparedState): Uint8Array {
   const text = `{"hash":${JSON.stringify(record.hash)},"key":${parts.keyJson},"kind":"state","prev":${JSON.stringify(record.prev)},"seq":${record.seq},"v":0,"value":${parts.valueJson}}`;
   const bytes = Buffer.from(text, 'utf8');
-  if (bytes.length > MAX_FRAME_BYTES) throw new JournalLimitError('frame', `a journal record is ${bytes.length} bytes; the limit is ${MAX_FRAME_BYTES}.`);
+  checkFrameLength(bytes);
   return bytes;
 }
 
@@ -698,6 +706,8 @@ function stateFrame(record: { readonly seq: number; readonly prev: string; reado
  * a later batch (over 4 MiB of holds and requests before it): then it goes
  * right after the restatement. Every other snapshot stays in key order, so one
  * an earlier build wrote is still rebuilt as it is ({@link checkBeforeJournal}).
+ * The list fits there: a switch measures it before it announces one
+ * (`FileStateStore.switchBytes`).
  *
  * @since v2.0 (Phase 19)
  */
@@ -749,7 +759,7 @@ export function sealSnapshot(
     }
     const bytes = frameBound(bodyBytes + 64);
     if (group.length > 0 && (group.length + 1 > MAX_RECORDS || groupBytes + bytes > MAX_PAYLOAD_BYTES)) {
-      if (batches.length === 0 && carriedAt >= i) {
+      if (batches.length === 0 && carriedAt >= i && carriedAt > 1) {
         const moved = [records[0]!, records[carriedAt]!, ...records.slice(1, carriedAt), ...records.slice(carriedAt + 1)];
         return sealSnapshot(moved, head, setting, time, writer, draft);
       }

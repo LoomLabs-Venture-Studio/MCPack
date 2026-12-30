@@ -279,7 +279,7 @@ describe('compaction: the snapshot', () => {
     await expect(lower.open()).rejects.toThrow(/generation is 0, but the journal's is 1/);
   });
 
-  it('21A-02: the compaction output, the snapshot and the batches written after it are journal format 2, over a journal of format-1 batches too', async () => {
+  it('21A-02: the compaction output, the snapshot and the batches written after it are journal format 3, over a journal of format-1 batches too', async () => {
     const h = await home();
     const store = storeOf(h);
     await store.open();
@@ -305,15 +305,15 @@ describe('compaction: the snapshot', () => {
     const store2 = storeOf(h);
     await store2.open();
     expect(await store2.commit({ put: { k: 5 } })).toEqual({ ok: true });
-    expect(new Set(formatsOf())).toEqual(new Set([1, 2]));
+    expect(new Set(formatsOf())).toEqual(new Set([1, 3]));
     dayLater(h);
     const duty = dutyOf(store2, h);
     await duty.tick();
     expect(store2.journalMetrics()).toMatchObject({ compactions: 1 });
-    // The snapshot replaced every batch: all format 2.
-    expect(new Set(formatsOf())).toEqual(new Set([2]));
+    // The snapshot replaced every batch: all format 3.
+    expect(new Set(formatsOf())).toEqual(new Set([3]));
     expect(await store2.commit({ put: { k: 6 } })).toEqual({ ok: true });
-    expect(new Set(formatsOf())).toEqual(new Set([2]));
+    expect(new Set(formatsOf())).toEqual(new Set([3]));
     await store2.close();
     expect((await inspectJournal(path, createFileOps())).damage).toBeNull();
   });
@@ -1080,11 +1080,11 @@ describe('T-C4 (d): compaction against the checkpoint store', () => {
     const snapshot = { restatement: r.record as never, records: records.filter((x) => (x.kind === 'evidence' ? x.record.seq : x.seq) <= compaction.throughSeq), compaction, alarmGaps: [] };
     const kept = readFileSync(keptPath(h));
     const newer = Buffer.from(kept.subarray(0, 44 + kept.readUInt32LE(24)));
-    newer.writeUInt16LE(3, 4);
+    newer.writeUInt16LE(4, 4);
     newer.writeUInt32LE(batchChecksum(newer.subarray(0, 40)), 40);
     writeFileSync(keptPath(h), Buffer.concat([kept, newer]));
     await expect(checkBeforeJournal({ dir: h.dir, fileOps: createFileOps(), latest, snapshot })).rejects.toThrow(
-      'MCPack: the journal was written by a newer version of MCPack (format 3); this version reads formats 1 and 2. Upgrade this copy or stop it.',
+      'MCPack: the journal was written by a newer version of MCPack (format 4); this version reads formats 1, 2 and 3. Upgrade this copy or stop it.',
     );
   });
 });
