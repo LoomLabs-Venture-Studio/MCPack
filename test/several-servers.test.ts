@@ -217,9 +217,10 @@ describe('a close while the child starts leaves no process', () => {
     const server = local('files', ['--fail=cursor', '--stubborn']);
     expect(await refusal(createMCPackProxy({ allowAll: true, upstreams: [server.entry] } as unknown as MCPackProxyConfig))).toBe(CURSOR('files'));
     expect(left()).toEqual([]);
-    // A later page's failure still has the server's own words here, as before several servers.
-    const later = local('files', ['--fail=page-2']);
-    expect(await refusal(start([later]))).toMatch(/^MCPack: tools\/list page 2 failed: .*refused undefined/);
+    // A later page's failure names the server and has none of its words, through the public entry too.
+    const later = local('files', ['--fail=page-2'], { secretFiles: { TOKEN: file('sk-in-the-words') } });
+    const run = createMCPackProxy({ allowAll: true, upstreams: [later.entry] } as unknown as MCPackProxyConfig);
+    expect(await refusal(run)).toBe('MCPack: upstream "files": tools/list page 2 failed (JSON-RPC error -32011).');
     expect(left()).toEqual([]);
   });
 });

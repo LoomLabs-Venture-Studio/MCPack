@@ -56,9 +56,12 @@ function failureText({ id, error }: Failure): string {
   return message.startsWith('MCPack: ') && message.includes(upstream) ? message : `MCPack: ${upstream} could not be used.`;
 }
 
-/** The one refusal for all `failures`, which are in the list's order. A gate with a single source refuses with that one's own error. */
+/**
+ * The one refusal for all `failures`, which are in the list's order. A gate with a single source refuses with that one's
+ * own error, but for a later page of its tool list: that error repeats the server's words.
+ */
 function refusal(failures: readonly Failure[], sources: number): unknown {
-  if (sources === 1) return failures[0]!.error;
+  if (sources === 1 && !(failures[0]!.error instanceof ToolListPageError)) return failures[0]!.error;
   const texts = failures.map(failureText);
   return new Error(texts.length === 1 ? texts[0] : [`MCPack: ${texts.length} of ${sources} tool servers can't be used:`, ...texts].join('\n'));
 }

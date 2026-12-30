@@ -666,8 +666,8 @@ export const LISTED_TWICE_TEXT = ': tools/list gives one tool name twice.';
 export const TOO_MANY_PAGES_TEXT = `: tools/list has more than ${MAX_TOOL_LIST_PAGES.toLocaleString('en-US')} pages.`;
 
 /**
- * A page of `tools/list` after the first that failed. The message repeats the server's words; `page` and `cause` are for
- * a refusal that doesn't (a gate with several tool servers).
+ * A page of `tools/list` after the first that failed. The message repeats the server's words, which wrap mode shows;
+ * `page` and `cause` are for a refusal that doesn't (proxy mode's).
  */
 export class ToolListPageError extends Error {
   constructor(
