@@ -1260,7 +1260,7 @@ describe('decision edge cases', () => {
 
 describe('plan holds are cleaned up (review round 1)', () => {
   const sweeper = (f: ReturnType<typeof fixture>) =>
-    createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.request, now: () => f.now() });
+    createHoldStore({ store: f.memory, contentKey: () => f.content, principalKey: () => f.principal, requestKey: () => f.request, now: () => f.now() });
   const capped = (n: number, extra: Json = {}) => ({ limits: { issue_refund: { max_calls: n } }, ...extra });
 
   it('R1-1: a plan hold approved, denied, or expired by a decision or by the sweep loses its sealed request in the batch that ends it', async () => {

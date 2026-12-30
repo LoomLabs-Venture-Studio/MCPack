@@ -673,6 +673,9 @@ describe('LD-3: the two-copy cell (reported, D-19-45)', () => {
       expect(cells[n]!.tm9.lockWaitP99).toMatchObject({ hl_ci: expect.stringMatching(/^[\d.]+ \[/) });
       expect(cells[n]!.tm9.handoffP99).toMatchObject({ hl_ci: expect.any(String) });
     }
+    // 21C: under board the checked cell is judged like the others.
+    expect(quickRun.stdout).toMatch(/^checked answers G0′h N=1 − B1′: .*; limit [\d.]+ ms, /m);
+    expect(quickRun.stdout).toMatch(/^checked answers G0′h N=32 − B1′: .*; limit [\d.]+ ms, /m);
     expect(quickRun.stdout).toMatch(/^T-M9 \(CI confirmation, reported; wait strategy I-worker, line ½ fsync_p99 = [\d.]+ ms\): N=1: lock-wait p99 HL [\d.]+ .*N=32: lock-wait p99 HL /m);
   });
 });
@@ -685,6 +688,8 @@ describe('LD-1: the ci run of the harness', () => {
     expect(run.status, diagnosis(run)).toBe(0);
     const lines = run.stdout.split('\n').filter((l) => l.startsWith('cell '));
     expect(lines.map((l) => l.slice(5, l.indexOf(' (limit')))).toEqual(['G0′d N=1', 'G0′d N=32', 'Gp′d N=1', 'Gp′d N=32']);
+    // 21C: the checked cell is reported under ci, one line per N, never judged.
+    expect(run.stdout.match(/^checked answers G0′h N=\d+ .*; reported, not judged; .*flushes a call .*fsyncs a call .*$/gm)).toHaveLength(2);
     const figure = (line: string, name: string) => new RegExp(`\\| ${name} ([\\d. ]+?)( \\||$)`).exec(line)?.[1];
     for (const line of lines) expect(figure(line, 'disk fsync p99'), line).toBeDefined();
     // One caller at a time: every call needs a flush of its own, and every flush an fsync.
