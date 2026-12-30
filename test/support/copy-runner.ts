@@ -947,6 +947,21 @@ export function journalVerify(journalDir: string, checkpoints?: string): Promise
 }
 
 /**
+ * The batches a journal has gained since it was `before`, by their headers; throws when it no longer begins with those
+ * bytes. While a copy lives, a test can't ask for the same file: the copy writes on its own (the drain's position, about
+ * a second after a call). It can ask who wrote what came after.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function writtenSince(path: string, before: Uint8Array): { readonly format: number; readonly writer: number }[] {
+  const raw = readFileSync(path);
+  if (!raw.subarray(0, before.length).equals(before)) throw new Error(`copy-runner: the journal's first ${before.length} bytes have changed`);
+  const out: { format: number; writer: number }[] = [];
+  for (let at = before.length; at < raw.length; at += 44 + raw.readUInt32LE(at + 24)) out.push({ format: raw.readUInt16LE(at + 4), writer: raw.readUInt32LE(at + 8) });
+  return out;
+}
+
+/**
  * A lock helper process (module comment), with `dist` as the built package.
  *
  * @since v2.0 (Phase 19)

@@ -26,7 +26,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createFileOps } from '../../src/journal/fileops.js';
 import { decodeHeader, HEADER_BYTES } from '../../src/journal/format.js';
 import { inspectJournal } from '../../src/journal/recover.js';
-import { copyDeployment, stopOutsideWriteLock } from '../support/copy-runner.js';
+import { copyDeployment, stopOutsideWriteLock, writtenSince } from '../support/copy-runner.js';
 import type { CopyDeployment, CopyProcess, StartOptions } from '../support/copy-runner.js';
 import { PHASE_20_COMMIT, priorBuildDist, PRIOR_BUILD_MISSING } from '../support/prior-build.js';
 
@@ -176,8 +176,9 @@ describe('21A-02: a copy built from Phase 20 over a 21A journal (§4, B-21A-5)',
       expect(answer.isError).toBe(true);
       expect(await old.request<{ state: string }>('journalMetrics')).toMatchObject({ state: 'failed' });
       expect(old.stderr).toMatch(/format 3, which this version doesn't read/);
-      // Nothing was written by the old copy after a format-3 batch: the journal is the bytes it was, and no batch of its writer follows.
-      expect(readFileSync(d.journalPath)).toEqual(bytesBefore);
+      // Nothing was written by the old copy after a format-3 batch: the journal still begins with the bytes it was, what
+      // follows is the 21A copy's own, and no batch of the old writer is there.
+      expect(writtenSince(d.journalPath, bytesBefore).filter((b) => b.writer !== a.writer || b.format !== 3)).toEqual([]);
       const after = batchesOnDisk(d.journalPath);
       const firstNew = after.findIndex((b) => b.format === 3);
       expect(after.slice(firstNew).filter((b) => b.writer === old.writer || b.format !== 3)).toEqual([]);

@@ -26,7 +26,7 @@ import { JOURNAL_CHAIN_OPTIONS } from '../../src/journal/compaction.js';
 import { createFileOps } from '../../src/journal/fileops.js';
 import { HEADER_BYTES } from '../../src/journal/format.js';
 import { inspectJournal, newerFormatMessage } from '../../src/journal/recover.js';
-import { copyDeployment, CopyProcess, DIST, stopOutsideWriteLock } from '../support/copy-runner.js';
+import { copyDeployment, CopyProcess, DIST, stopOutsideWriteLock, writtenSince } from '../support/copy-runner.js';
 import type { CopyDeployment, StartOptions } from '../support/copy-runner.js';
 import { newerBuildDist, NEWER_FORMAT } from '../support/newer-build.js';
 
@@ -122,7 +122,7 @@ describe('22-14: a newer copy started beside an older one', () => {
       await sleep(5_500);
       expect(linesWith(old, 'stopped writing the journal')).toEqual([stopLine]);
       expect(linesWith(old, 'duty')).toEqual([]);
-      expect(readFileSync(d.journalPath)).toEqual(bytes);
+      expect(writtenSince(d.journalPath, bytes).filter((b) => b.writer !== newer.writer || b.format !== NEWER_FORMAT)).toEqual([]);
 
       // The operator stops the older copy: the newer one serves again. An older one can't start any more.
       await old.kill();

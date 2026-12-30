@@ -25,7 +25,7 @@ import { HEADER_BYTES, MAX_FRAME_BYTES } from '../../src/journal/format.js';
 import { inspectJournal } from '../../src/journal/recover.js';
 import { readJournalSetting } from '../../src/journal/switch.js';
 import { MCPACK_EXIT, runMcpackCli } from '../../src/journal/tool.js';
-import { copyDeployment, journalVerify, stopOutsideWriteLock } from '../support/copy-runner.js';
+import { copyDeployment, journalVerify, stopOutsideWriteLock, writtenSince } from '../support/copy-runner.js';
 import type { CallAnswer, CopyDeployment, CopyOptions, CopyProcess, CopyTweak, StartOptions } from '../support/copy-runner.js';
 import { priorBuildDist } from '../support/prior-build.js';
 
@@ -305,7 +305,7 @@ describe('several copies, a clock reset and the build before, with such a list',
       expect(await tip(old)).toBe(false);
       expect(d.effects('tip')).toHaveLength(USED + 1);
       await old.kill();
-      expect(readFileSync(d.journalPath).subarray(0, bytes.length).equals(bytes)).toBe(true);
+      expect(writtenSince(d.journalPath, bytes).filter((b) => b.writer !== next.writer || b.format !== 3)).toEqual([]);
       expect((await inspectJournal(d.journalPath, createFileOps())).damage).toBeNull();
       const formats = batchesOnDisk(d.journalPath).map((b) => b.format).join('');
       expect(formats).toMatch(/^2+3+$/);
