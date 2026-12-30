@@ -480,7 +480,7 @@ describe('nothing on Object.prototype reaches an upstream', () => {
   it('a public stdio start behaves as without it and opens no file', async () => {
     const trap = await file(TOKEN);
     const fixture = fileURLToPath(new URL('./support/proxy-upstream.mjs', import.meta.url));
-    const upstreams = [{ id: 'local', transport: 'stdio' as const, command: process.execPath, args: [fixture, `--log=${join(dir, 'up.log')}`] }];
+    const upstreams = [{ id: 'files', transport: 'stdio' as const, command: process.execPath, args: [fixture, `--log=${join(dir, 'up.log')}`] }];
     const inherited = { transport: 'http', secretHeaders: [{ name: 'A', path: trap }], caFile: trap, scheme: 'Bearer' };
     await polluted(inherited, async () => {
       const server = await createMCPackProxy({ allowAll: true, upstreams });

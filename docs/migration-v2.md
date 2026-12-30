@@ -199,6 +199,8 @@ roles: {
 
 In TypeScript, the type of one role changed: code that treats a role's entry as `string[] | '*'` no longer compiles.
 
+No role name, tool name or role entry may contain `*`, except the value `'*'` (a whole role, or its `tools`), which means all tools. 1.1 accepted a name such as `mail.*`, which granted nothing; 2.0 refuses to start.
+
 ### Role and tool setups that 2.0 refuses
 
 1.1 accepted each of these, or only warned.

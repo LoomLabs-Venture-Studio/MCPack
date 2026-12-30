@@ -12,7 +12,13 @@ import { isDeepStrictEqual } from 'node:util';
 import { ProtocolError, SdkError, SdkErrorCode } from '@modelcontextprotocol/server';
 // Types only: erased at run time. The client package is an optional peer.
 import type { Client } from '@modelcontextprotocol/client';
-import { MAX_TOOL_LIST_PAGES, connectClientBackend, loadClientClass } from './backend.js';
+import {
+  MAX_TOOL_LIST_PAGES,
+  REPEATED_CURSOR_TEXT,
+  TWO_DEFINITIONS_TEXT,
+  connectClientBackend,
+  loadClientClass,
+} from './backend.js';
 import type { ClientBackend } from './backend.js';
 import { LoginGuard } from './http-login.js';
 import { UpstreamMonitor } from './http-monitor.js';
@@ -139,12 +145,12 @@ async function strictToolList(
     for (const tool of result.tools) {
       const seen = tools.get(tool.name);
       if (seen === undefined) tools.set(tool.name, tool);
-      else if (!isDeepStrictEqual(seen, tool)) throw refusal(id, ': tools/list gives one tool name two different definitions.');
+      else if (!isDeepStrictEqual(seen, tool)) throw refusal(id, TWO_DEFINITIONS_TEXT);
     }
     if (tools.size > HTTP_LIST_MAX_TOOLS) throw overLimits(id);
     const next: unknown = result.nextCursor;
     if (typeof next !== 'string' || next === '') return [...tools.values()];
-    if (cursors.has(next)) throw refusal(id, ": tools/list repeats a page cursor, so its list can't be read to the end.");
+    if (cursors.has(next)) throw refusal(id, REPEATED_CURSOR_TEXT);
     if (page === MAX_TOOL_LIST_PAGES) throw overLimits(id);
     cursors.add(next);
     cursor = next;

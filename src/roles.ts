@@ -194,7 +194,7 @@ function snapshotRoleConfigV2(
   }
   Object.freeze(copy);
 
-  // Tool names (RR-2), role/tool overlap (RR-1), what each entry names
+  // Tool names (RR-2, no "*"), role/tool overlap (RR-1), what each entry names
   // (RR-1, RR-2, RR-4 unknown parent), then cycles (RR-4).
   refusePrototypeToolNames(toolNames);
   refuseOverlap(copy, toolNames);
@@ -221,13 +221,33 @@ function allowEveryTool(toolNames: readonly string[]): undefined {
   return undefined;
 }
 
-/** RR-2 for the tool names the server serves. */
+/** RR-2 and no `*`, for the tool names the server serves. */
 function refusePrototypeToolNames(toolNames: readonly string[]): void {
   for (const tool of new Set(toolNames)) {
     if (typeof tool === 'string' && isPrototypeMemberName(tool)) {
       throw prototypeNameError(tool, 'a tool name', 'tool');
     }
+    if (hasStar(tool)) {
+      throw new Error(
+        `MCPack: tool name ${JSON.stringify(tool)} contains "*", which no name can. ` +
+          "In a role, '*' alone means all tools. Rename the tool.",
+      );
+    }
   }
+}
+
+/**
+ * No name holds `*`: the value `'*'` (a whole role, or its `tools`) is the only one, and it means all tools. A name such
+ * as `mail.*` would grant nothing today, and must not come to grant something later.
+ */
+const hasStar = (name: unknown): boolean => typeof name === 'string' && name.includes('*');
+
+/** The refusal of a role entry that holds `*`, naming the role and the entry. */
+function starEntryError(role: string, field: 'tools' | 'inherits', entry: string): Error {
+  return new Error(
+    `MCPack: role ${JSON.stringify(role)} lists ${JSON.stringify(entry)} in ${field}, but a name can't contain "*". ` +
+      "Only '*' alone, as a whole role or as its tools, means all tools.",
+  );
 }
 
 /**
@@ -243,6 +263,12 @@ function loneSurrogateError(where: string, advice = ''): Error {
 function refuseBadRoleName(name: string): void {
   if (hasLoneSurrogate(name)) throw loneSurrogateError('a role name in config.roles', ' Rename the role.');
   if (isPrototypeMemberName(name)) throw prototypeNameError(name, 'a role name', 'role');
+  if (hasStar(name)) {
+    throw new Error(
+      `MCPack: role name ${JSON.stringify(name)} contains "*", which no name can. ` +
+        "'*' alone, as a whole role or as its tools, means all tools. Rename the role.",
+    );
+  }
   const bytes = Buffer.byteLength(name, 'utf8');
   if (bytes > PERSISTED_LIMITS.roleBytes) {
     throw new Error(
@@ -346,6 +372,7 @@ function refuseBadReferences(name: string, entry: RoleEntryV2, roles: Readonly<R
     if (isPrototypeMemberName(parent)) {
       throw prototypeNameError(parent, `an inherits entry of role ${JSON.stringify(name)}`, 'role');
     }
+    if (hasStar(parent)) throw starEntryError(name, 'inherits', parent);
     if (!Object.hasOwn(roles, parent)) {
       throw new Error(
         `MCPack: role ${JSON.stringify(name)} inherits ${JSON.stringify(parent)}, which is not a role. ` +
@@ -358,6 +385,7 @@ function refuseBadReferences(name: string, entry: RoleEntryV2, roles: Readonly<R
     if (isPrototypeMemberName(tool)) {
       throw prototypeNameError(tool, `a tools entry of role ${JSON.stringify(name)}`, 'tool');
     }
+    if (hasStar(tool)) throw starEntryError(name, 'tools', tool);
     if (Object.hasOwn(roles, tool)) {
       throw new Error(
         `MCPack: role ${JSON.stringify(name)} lists ${JSON.stringify(tool)} in tools, but ${JSON.stringify(tool)} is a role. ` +
