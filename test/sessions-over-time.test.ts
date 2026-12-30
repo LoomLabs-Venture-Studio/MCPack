@@ -826,15 +826,21 @@ describe('served starts', () => {
     copy.time.t = T0;
     // Ten batches, each on disk 100 ms after it was answered `durable_timeout`; the reset waits 500 ms in all.
     const commit = copy.store.commit.bind(copy.store);
+    let slowed = 0;
     const late = vi.spyOn(copy.store, 'commit').mockImplementation(async (batch, options) => {
+      const { onLate, onLost } = options ?? {};
+      // The copy commits in the background too (a duty, the drain's position): only the reset's batches are asked how they end.
+      if (onLate === undefined || onLost === undefined) return commit(batch, options);
+      slowed += 1;
       const done = await commit(batch);
-      setTimeout(() => (done.ok ? options!.onLate!() : options!.onLost!(done.conflict)), 100);
+      setTimeout(() => (done.ok ? onLate() : onLost(done.conflict)), 100);
       return { ok: false, conflict: 'durable_timeout' };
     });
     const journal = copy.assembled.journal!;
     const reset = (ms: number) => applyClockReset(copy.assembled, { ...journal, io: { ...journal.io, clockResetWaitMs: ms } }, { store: journal.store()! });
     await expect(reset(500)).rejects.toThrow("the journal didn't confirm a batch of sessions or stored answers in time");
-    expect(late.mock.calls.length).toBeLessThan(10);
+    expect(slowed).toBeGreaterThan(0);
+    expect(slowed).toBeLessThan(10);
     late.mockRestore();
     await reset(60_000);
     for await (const [, { value }] of copy.store.scan(SESSION_PREFIX)) expect(value).toMatchObject({ lastActivity: T0, reset: mark });
