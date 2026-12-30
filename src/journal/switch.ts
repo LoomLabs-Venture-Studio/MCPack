@@ -446,6 +446,8 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
     for await (const entry of store.scan(prefix)) out.push(entry);
     return out;
   };
+  // What any change announces, measured before anything is written; a content-key or method change's list comes below.
+  store.switchBytes(null);
   const now = options.now();
   const items = options.batchItems ?? CLOSE_BATCH_ITEMS;
   // Only a method or content-key change closes and carries (a principal-key change alone doesn't).
@@ -463,9 +465,10 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
     const commitTo = options.records ?? store;
     // The carried list this switch will write, measured before the first closing batch (21A-18): a list that the
     // announcing batch, or a later compaction's first one, can't hold stops the start with nothing closed, where the
-    // writer would refuse it at every start after the closing batches had closed the old key's holds and plans. The closing batches change two records the list names: a running call's
-    // hold, which becomes a dead letter (`uncertain`), so it is counted as one now, and the admission record an ended
-    // item's limits go back to, which can only drop off the list.
+    // writer would refuse it at every start after the closing batches had closed the old key's holds and plans. The
+    // closing batches change two records the list names: a running call's hold, which becomes a dead letter
+    // (`uncertain`), so it is counted as one now, and the admission record an ended item's limits go back to, which can
+    // only drop off the list.
     const holdEntries = await scan('hold/');
     const willCarry: Record<string, HashSetting> = { ...carried };
     for (const [key, entry] of holdEntries) {

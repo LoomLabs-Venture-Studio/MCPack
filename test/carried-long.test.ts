@@ -16,8 +16,9 @@ import { MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES } from '../src/journal/format.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import { inspectJournal } from '../src/journal/recover.js';
 import { runMcpackCli } from '../src/journal/tool.js';
-import { ALICE, journalHome, json, key as newKey, ring, RULEBOOK, startGate } from './support/journal-gate.js';
-import type { GateKeys, JournalGate, JournalHome, Json } from './support/journal-gate.js';
+import { holdKeyOf } from '../src/holds/hold-store.js';
+import { ALICE, journalHome, json, key as newKey, OPS, ring, RULEBOOK, startGate } from './support/journal-gate.js';
+import type { GateKeys, JournalGate, JournalHome, Json, StartGateOptions } from './support/journal-gate.js';
 import { withHeader } from './support/journal-builder.js';
 
 const roots: string[] = [];
@@ -27,7 +28,7 @@ afterEach(async () => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-const [p1, r1, c1, c2, c3] = [newKey('p1'), newKey('r1'), newKey('c1'), newKey('c2'), newKey('c3')];
+const [p1, p2, r1, c1, c2, c3] = [newKey('p1'), newKey('p2'), newKey('r1'), newKey('c1'), newKey('c2'), newKey('c3')];
 const C1 = ring(c1);
 const C2 = ring(c2, [c1]);
 const C3 = ring(c3, [c2, c1]);
@@ -40,8 +41,8 @@ async function home(): Promise<JournalHome> {
   roots.push(h.root);
   return h;
 }
-async function start(h: JournalHome, content: GateKeys['content']): Promise<JournalGate> {
-  const g = await startGate(h, { keys: keys(content), rulebook });
+async function start(h: JournalHome, content: GateKeys['content'], more: Partial<StartGateOptions> = {}): Promise<JournalGate> {
+  const g = await startGate(h, { keys: keys(content), rulebook, ...more });
   open.push(g);
   return g;
 }
@@ -54,6 +55,15 @@ async function windows(g: JournalGate, keyId: string, n: number, from = 0): Prom
   const value = { v: 1, buckets: [[g.home.clock.t, 1, 5]], windowSeconds: 86_400 };
   for (let i = 0; i < n; i += 4_000) {
     expect(await g.store.commit({ put: Object.fromEntries(names.slice(i, i + 4_000).map((name) => [name, value])) })).toEqual({ ok: true });
+  }
+  return names;
+}
+/** `n` more dead letters under the active key: the record of a real one, under other names. */
+async function letters(g: JournalGate, keyId: string, real: string, n: number): Promise<string[]> {
+  const record = await g.record(real);
+  const names = Array.from({ length: n }, (_, i) => `hold/hmac-sha384:${keyId}:${i.toString(16).padStart(96, '0')}`);
+  for (let i = 0; i < n; i += 500) {
+    expect(await g.store.commit({ put: Object.fromEntries(names.slice(i, i + 500).map((name) => [name, record])) })).toEqual({ ok: true });
   }
   return names;
 }
@@ -194,6 +204,102 @@ describe('a content-key change with a long list', () => {
     expect((await listed(third)).has(`usage/hmac-sha384:c2:${'0'.repeat(96)}`)).toBe(true);
     expect((await listed(third)).has(`usage/hmac-sha384:c1:${'0'.repeat(96)}`)).toBe(false);
   }, 240_000);
+
+  it('3,000 dead letters beside 17,000 windows are carried by name through two changes and a compaction, and one is settled between them', async () => {
+    const h = await home();
+    const old = await start(h, C1);
+    await usedUp(old);
+    const real = await old.deadLetter({ invoice_id: 'inv-2', amount: 12_000 });
+    const names = [...(await letters(old, 'c1', real, 3_000)), ...(await windows(old, 'c1', 17_000)), holdKeyOf(C1, real)];
+    await old.close();
+    const a = await start(h, C2);
+    const list = await listed(a);
+    expect(names.filter((name) => !list.has(name))).toEqual([]);
+    expect(await a.act(OPS, real, { action: 'settle_done', resultRef: 'ref-1' }, C1)).toMatchObject({ ok: true });
+    expect(await compact(a)).toMatchObject({ done: true });
+    await stillCounts(a);
+    await a.close();
+    const third = await start(h, C3);
+    const left = await listed(third);
+    expect(names.filter((name) => !left.has(name))).toEqual([]);
+    expect(await third.record(real, C1)).toMatchObject({ status: 'completed' });
+    await stillCounts(third);
+    await third.close();
+    await verifies(h);
+  }, 240_000);
+
+  it('with a nearly full list, a change of the principal key alone closes nothing and keeps it; one of the hash method writes it whole, or is refused with nothing changed when its dead letters no longer fit', async () => {
+    const h = await home();
+    const old = await start(h, C1);
+    await usedUp(old);
+    await windows(old, 'c1', 22_000);
+    await old.close();
+    await (await start(h, C2)).close();
+    // The method alone, which only the store knows in 2.0 (no gate makes its hashes).
+    const changed = journalOf(h);
+    const method = await start(h, C2, { alg: 'sha512' });
+    const list = await listed(method);
+    expect(list.size).toBeGreaterThan(22_000);
+    expect(await compact(method)).toMatchObject({ done: true });
+    expect(await listed(method)).toEqual(list);
+    await method.close();
+    await verifies(h);
+    writeFileSync(join(h.dir, 'journal'), changed);
+
+    const a = await start(h, C2);
+    const real = await a.deadLetter({ invoice_id: 'inv-2', amount: 12_000 });
+    await letters(a, 'c2', real, 1_500);
+    const plan = await a.planHandle();
+    await a.close();
+    const before = journalOf(h);
+    await expect(start(h, C2, { alg: 'sha512' })).rejects.toThrow(/would carry 23,5\d\d running limits and dead letters .* The switch changed nothing/);
+    expect(journalOf(h).equals(before)).toBe(true);
+
+    const b = await start(h, C2, { keys: { ...keys(C2), principal: ring(p2, [p1]) } });
+    expect(b.switched).toMatchObject({ closed: 0 });
+    expect(await listed(b)).toEqual(list);
+    expect(await refund(b, plan, 'inv-3', 5)).toEqual({ ran: true });
+    await stillCounts(b);
+    expect(await compact(b)).toMatchObject({ done: true });
+    expect(await listed(b)).toEqual(list);
+    await b.close();
+    await verifies(h);
+  }, 240_000);
+
+  it('retired key IDs that no longer fit their own record refuse the next change with nothing closed, a principal-key change too', async () => {
+    const h = await home();
+    const id = (purpose: string, i: number): string => `${purpose}-${String(i).padStart(30, '0')}`;
+    const person = newKey(id('p', 0));
+    const under = (c: GateKeys['content']) => ({ keys: { ...keys(c), principal: ring(person) } });
+    const g = await start(h, C1, under(C1));
+    // About 460 changes ago the deployment began: their IDs, as the changes since would have listed them.
+    const ids = Array.from({ length: 460 }, (_, i) => id('c', i));
+    expect(await g.store.commit({ put: { 'mcpack/retired': { v: 0, content: ids, principal: [] } } })).toEqual({ ok: true });
+    await g.close();
+    let content = C1;
+    for (let i = 1_000; ; i += 1) {
+      const last = await start(h, content, under(content));
+      const plan = await last.planHandle();
+      await last.close();
+      const before = journalOf(h);
+      const next = ring(newKey(id('c', i)), [content.active, ...content.retired]);
+      const started = await start(h, next, under(next)).then((n) => n.close(), (error: Error) => error.message);
+      if (started === undefined) {
+        content = next;
+        expect(i).toBeLessThan(1_100);
+        continue;
+      }
+      const text = /^MCPack: the key switch would add to a list of retired key IDs that is full \(17,4\d\d bytes; the limit is 17,408\)\. The switch changed nothing\. Keep the current keys\. See docs\/journal\.md \("Switching keys or the hash method"\)\.$/;
+      expect(started).toMatch(text);
+      const principal = { keys: { ...keys(content), principal: ring(p2, [person]) } };
+      await expect(start(h, content, principal)).rejects.toThrow(/a list of retired key IDs that is full/);
+      expect(journalOf(h).equals(before)).toBe(true);
+      const again = await start(h, content, under(content));
+      expect(await refund(again, plan, 'inv-3', 5)).toEqual({ ran: true });
+      expect(i).toBeGreaterThan(1_002);
+      break;
+    }
+  }, 120_000);
 
   it('a journal from before, every batch format 2 with a short list, is read; its next change makes one long list of both', async () => {
     const h = await home();

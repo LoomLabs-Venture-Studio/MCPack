@@ -506,9 +506,10 @@ export interface FileStateStore extends StateStore {
    * the first batch of the compaction that restates the list later: the
    * announcement's records and one more of a full frame, which is the
    * `restatement` checkpoint there, or a repaired tail's `gap` record here.
-   * Over {@link MAX_PAYLOAD_BYTES}, one of them couldn't be written.
+   * Over {@link MAX_PAYLOAD_BYTES}, one of them couldn't be written. Throws
+   * when the retired key IDs don't fit their record: that one has no longer frame.
    */
-  switchBytes(carried: Readonly<Record<string, HashSetting>>): number;
+  switchBytes(carried: Readonly<Record<string, HashSetting>> | null): number;
   /** The switch's last step: this copy's `writer` record, once the announcement is acknowledged. */
   writeWriterRecord(): Promise<void>;
 }
@@ -553,6 +554,11 @@ export function settingMismatchRefusal(journal: HashSetting, mine: HashSetting):
  */
 export const SWITCH_NEEDS_ALONE =
   'MCPack: a hash or key switch needs every other copy of this deployment stopped. Stop them (for a desktop client, quit it) and start again.';
+
+/** A switch refused because the key IDs ever retired, never forgotten, don't fit their one record **[DOCUMENTED]**. */
+const retiredTooLargeMessage = (bytes: number): string =>
+  `MCPack: the key switch would add to a list of retired key IDs that is full (${bytes.toLocaleString('en-US')} bytes; the limit is ` +
+  `${MAX_FRAME_BYTES.toLocaleString('en-US')}). The switch changed nothing. Keep the current keys. See docs/journal.md ("Switching keys or the hash method").`;
 
 /**
  * A switch to a weaker method (ADR-004 decision 9, one-way; CP-4) **[DOCUMENTED]**.
@@ -2428,8 +2434,12 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     await writeOwn(announcement(input.carried), true);
   };
 
-  const switchBytes = (carried: Readonly<Record<string, HashSetting>>): number =>
-    announcement(carried).reduce((sum, record) => sum + bodyBound(prepareRecord(record, activeSetting.alg)), MAX_FRAME_BYTES + FRAME_PREFIX_BYTES);
+  const switchBytes = (carried: Readonly<Record<string, HashSetting>> | null): number =>
+    announcement(carried).reduce((sum, record) => {
+      const bytes = bodyBound(prepareRecord(record, activeSetting.alg));
+      if (record.kind === 'state' && record.key === RETIRED_KEY && bytes > MAX_FRAME_BYTES) throw new Error(retiredTooLargeMessage(bytes));
+      return sum + bytes;
+    }, MAX_FRAME_BYTES + FRAME_PREFIX_BYTES);
 
   const writeWriterRecord = async (): Promise<void> => {
     ensureOpen();
