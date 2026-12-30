@@ -19,7 +19,7 @@ import { canonicalise } from '../src/canonical.js';
 import { catchUpFresh, catchUpLocked, type JournalCursor } from '../src/journal/catch-up.js';
 import { JournalChain, type UnchainedRecord } from '../src/journal/chain.js';
 import { createFileOps, type FileOps } from '../src/journal/fileops.js';
-import { encodeRecord, HEADER_BYTES } from '../src/journal/format.js';
+import { encodeRecord, FORMAT_VERSION, HEADER_BYTES, READ_FORMATS } from '../src/journal/format.js';
 import { discardListAfter, inspectJournal, JournalDamagedError, JournalNewerFormatError, lookForNewerFormat, recover, type JournalReport } from '../src/journal/recover.js';
 import { MCPACK_EXIT, runMcpackCli } from '../src/journal/tool.js';
 import { faultFs } from './support/fault-fs.js';
@@ -59,10 +59,11 @@ const FIELDS: readonly (readonly [name: string, record: (text: string) => Unchai
 ];
 
 /** A two-batch journal and, last, one batch holding `text` in `field`, between two other records. */
-function journalWithText(record: (text: string) => UnchainedRecord, text: string): { readonly bytes: Uint8Array; readonly last: BuiltBatch } {
+function journalWithText(record: (text: string) => UnchainedRecord, text: string, format = FORMAT_VERSION): { readonly bytes: Uint8Array; readonly last: BuiltBatch } {
   const b = smallJournal(1);
   const last = b.add([stateRecord('usage/before', { used: 1 }), record(text), stateRecord('usage/after', { used: 2 })]);
-  return { bytes: b.bytes(), last };
+  // Another format's journal of the same records: only the headers name it.
+  return { bytes: format === FORMAT_VERSION ? b.bytes() : Buffer.concat(b.batches.map((batch) => withHeader(batch.bytes, { format }))), last };
 }
 
 /** Read-only file operations over `bytes`; `reads` counts `readAt`s. */
@@ -133,8 +134,18 @@ describe("a torn batch is a torn tail whatever a caller's text in it says", () =
     expect(await inspect(bytes)).toMatchObject({ damage: null, tornTail: null });
     expect(await lookForNewerFormat('journal', memory(bytes).ops)).toBeNull();
     // The look does read these files: a newer batch behind the same text is found.
-    expect(await lookForNewerFormat('journal', memory(Buffer.concat([bytes, withHeader(last.bytes, { format: 3 })])).ops)).toMatchObject({ offset: bytes.length });
+    expect(await lookForNewerFormat('journal', memory(Buffer.concat([bytes, withHeader(last.bytes, { format: FORMAT_VERSION + 1 })])).ops)).toMatchObject({ offset: bytes.length });
     expect(await misjudged(last.offset, tornWays(bytes, last))).toEqual([]);
+  });
+
+  it.each(READ_FORMATS.filter((format) => format !== FORMAT_VERSION))('in a journal of format %i too, which this version still reads', { timeout: 60_000 }, async (format) => {
+    for (const [name, record] of FIELDS.filter(([name]) => ['a state value', "an event's fields", 'arguments and their names'].includes(name))) {
+      const { bytes, last } = journalWithText(record, LIKE_A_HEADER, format);
+      expect(Buffer.from(bytes).readUInt16LE(last.offset + 4), name).toBe(format);
+      expect(await inspect(bytes), name).toMatchObject({ damage: null, tornTail: null });
+      expect(await lookForNewerFormat('journal', memory(Buffer.concat([bytes, withHeader(last.bytes, { format: FORMAT_VERSION + 1 })])).ops), name).toMatchObject({ offset: bytes.length });
+      expect(await misjudged(last.offset, tornWays(bytes, last)), name).toEqual([]);
+    }
   });
 
   it('text that ends where a lost block begins, and a marker with one byte before it', async () => {
@@ -173,7 +184,9 @@ describe("a torn batch is a torn tail whatever a caller's text in it says", () =
   });
 
   it("a whole batch's bytes sent as text are escaped, so they are no batch behind a broken one", async () => {
-    for (const batch of [smallJournal(1).batches[1]!.bytes, withHeader(smallJournal(1).batches[1]!.bytes, { format: 3 })]) {
+    // Of every format this version reads, and of a newer one.
+    for (const format of [...READ_FORMATS, FORMAT_VERSION + 1]) {
+      const batch = withHeader(smallJournal(1).batches[1]!.bytes, { format });
       const { bytes, last } = journalWithText((t) => stateRecord('usage/a', t), Buffer.from(batch).toString('latin1'));
       expect(await misjudged(last.offset, [['no header', nulOut(bytes, last.offset, HEADER_BYTES)], ['cut', bytes.subarray(0, bytes.length - 1)]])).toEqual([]);
     }
@@ -308,7 +321,7 @@ describe('an offline write stopped between its flush and its cut', () => {
 
 describe('what the search is for', () => {
   it("a newer MCPack's batch is found behind a torn or damaged batch full of such text, whatever its number to 8,191", async () => {
-    for (const format of [3, 31, 32, 255, 256, 0x1f7e, 0x1fff]) {
+    for (const format of [FORMAT_VERSION + 1, 31, 32, 255, 256, 0x1f7e, 0x1fff]) {
       const b = smallJournal(1);
       const text = b.add([stateRecord('usage/a', LIKE_A_HEADER.repeat(20))]);
       const { bytes, newer } = withNewerBatch(b, format);

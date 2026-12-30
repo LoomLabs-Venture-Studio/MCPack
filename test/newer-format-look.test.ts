@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { createFileOps, type FileOps } from '../src/journal/fileops.js';
-import { encodeBatch, HEADER_BYTES, MAX_PAYLOAD_BYTES } from '../src/journal/format.js';
+import { encodeBatch, FORMAT_VERSION, HEADER_BYTES, MAX_PAYLOAD_BYTES } from '../src/journal/format.js';
 import { JournalNewerFormatError, lookForNewerFormat, newerFormatMessage, recover, TORN_TAIL_MAX_BYTES } from '../src/journal/recover.js';
 import { cut, flipByte, formatOneJournal, smallJournal, withHeader, withNewerBatch, type BuiltBatch } from './support/journal-builder.js';
 
@@ -43,13 +43,13 @@ function filler(payload: number): Uint8Array {
 
 describe('the look for a newer format, without a lock', () => {
   const small = smallJournal(3);
-  const newer = withNewerBatch(smallJournal(3), 3);
+  const newer = withNewerBatch(smallJournal(3), FORMAT_VERSION + 1);
   const third = small.batches[2] as BuiltBatch;
   const damagedAt = third.offset + HEADER_BYTES + 9;
 
   it.each<[string, Uint8Array]>([
     ['after older batches', newer.bytes],
-    ['the first batch: its own journal, or its compaction', withHeader(small.batches[0]!.bytes, { format: 4 })],
+    ['the first batch: its own journal, or its compaction', withHeader(small.batches[0]!.bytes, { format: FORMAT_VERSION + 1 })],
     ['its header whole and its payload cut short', newer.bytes.subarray(0, newer.newer.offset + HEADER_BYTES + 5)],
     ['behind a damaged batch', flipByte(newer.bytes, damagedAt)],
     ['behind a torn batch', Buffer.concat([newer.bytes.subarray(0, third.offset + 30), newer.bytes.subarray(newer.newer.offset)])],
@@ -97,9 +97,9 @@ describe('the look for a newer format, without a lock', () => {
 
   it('a newer batch is found wherever the last 4 MiB and 44 bytes start and wherever a read of them ends, in the same few reads for 5 MB and for 50', async () => {
     const chunk = 1024 * 1024;
-    const last = withHeader(filler(MAX_PAYLOAD_BYTES), { format: 3 });
+    const last = withHeader(filler(MAX_PAYLOAD_BYTES), { format: FORMAT_VERSION + 1 });
     expect(last.length).toBe(TORN_TAIL_MAX_BYTES);
-    const short = withHeader(filler(200), { format: 3 });
+    const short = withHeader(filler(200), { format: FORMAT_VERSION + 1 });
     const old = filler(3_000);
     const reads = async (parts: readonly Uint8Array[]): Promise<{ readonly at: number | undefined; readonly reads: number }> => {
       let n = 0;
@@ -143,7 +143,7 @@ describe('the look for a newer format, without a lock', () => {
     const restored = onDisk(newer.bytes).path;
     expect(await lookForNewerFormat(restored, replacing(restored, [older]))).toBeNull();
     const compacted = onDisk(newer.bytes).path;
-    const snapshot = withHeader(small.batches[0]!.bytes, { format: 3 });
+    const snapshot = withHeader(small.batches[0]!.bytes, { format: FORMAT_VERSION + 1 });
     expect(await lookForNewerFormat(compacted, replacing(compacted, [snapshot]))).toMatchObject({ offset: 0 });
     const always = onDisk(newer.bytes).path;
     expect(await lookForNewerFormat(always, replacing(always, Array.from({ length: 9 }, () => newer.bytes)))).toBeNull();
@@ -158,7 +158,7 @@ describe('the look for a newer format, without a lock', () => {
         // The third read is the buffer's second: a newer header an earlier read left in it, and the file cut to less.
         if ((n += 1) === 3) {
           truncateSync(path, 1_000);
-          into.set(withHeader(filler(200), { format: 3 }), 100);
+          into.set(withHeader(filler(200), { format: FORMAT_VERSION + 1 }), 100);
         }
         return ops.readAt(fd, into, at);
       },

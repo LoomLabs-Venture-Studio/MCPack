@@ -245,6 +245,11 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
   if (spec.variant === 'G0d') {
     if (spec.workload !== 'W1') throw new Error('latency-v2-run: G0′d runs W1 only');
     harness = await makeDurableNoPlan(identity, setup);
+  } else if (spec.variant === 'G0h') {
+    if (spec.workload !== 'W1') throw new Error('latency-v2-run: G0′h runs W1 only');
+    // Only its own runs load the checked module.
+    const { makeCheckedDurable } = await import('./latency-checked.js');
+    harness = await makeCheckedDurable(identity, setup, spec.warm);
   } else {
     if (spec.workload !== 'Wg') throw new Error('latency-v2-run: Gp′d runs Wg only');
     // Only durable runs load the gated module, so the other modes' children are unchanged.
@@ -281,6 +286,8 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
       statProbe = probe.result(spec.measured, (harness.journalMetrics()?.flushes ?? 0) - flushes0);
     }
     const drift = clock();
+    // G0′h: the run fails unless it measured checked answers.
+    (harness as { verify?: (calls: number) => void }).verify?.(spec.warm + spec.measured);
     const eldMaxMs = loopDelay();
     const journal = harness.journalMetrics();
     const disk = spec.durable.timeDisk === true ? diskFsyncFigures(diskMs, journal?.flushes ?? 0) : undefined;

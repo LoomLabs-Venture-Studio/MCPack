@@ -1,13 +1,14 @@
 /**
  * The journal file, format 1 (19-FORMAT-DRAFT §2.1–§2.3, signed off by the
- * board on 2026-12-09; ADR-001 §4.4 "Framing"; plan 19-04). From Phase 21 every
- * batch is written as format 2, which differs only in the header's version
- * number (21A, §4); formats 1 and 2 are read.
+ * board on 2026-12-09; ADR-001 §4.4 "Framing"; plan 19-04). Every batch is
+ * written as format 3; formats 1 to 3 are read. Format 2 (21A, §4) differs from
+ * format 1 only in the header's version number. Format 3 (2026-12-29) also lets
+ * one record be longer than the others: the `carried` list ({@link CARRIED_KEY}).
  *
  * The journal is a sequence of **batches**, each valid only as a whole. All
  * integers are little-endian.
  *
- * - **Header** (44 bytes): `magic` `MCJ1` (0), `format` 1 or 2 (4), `flags` 0 (6),
+ * - **Header** (44 bytes): `magic` `MCJ1` (0), `format` 1 to 3 (4), `flags` 0 (6),
  *   `writer` (8), `firstSeq` (12, u64), `count` (20), `payloadBytes` (24),
  *   `time` (28, u64, whole ms), `payloadCrc` (36), `headerCrc` (40, over bytes
  *   0–39). Both checksums are CRC-32 through {@link batchChecksum} (§2.5, the
@@ -19,7 +20,8 @@
  *   sequence number `firstSeq + i`.
  * - **Limits**: at most 4 MiB of payload (`PERSISTED_LIMITS.batchBytes`),
  *   65,535 records, 17,408 bytes per frame (the 16 KiB record limit plus room
- *   for the chain fields), and every seq at most 2^53 − 1.
+ *   for the chain fields), and every seq at most 2^53 − 1. In a format 3 batch
+ *   the frame of the `carried` list may be as long as the batch allows.
  * - **Records** (§2.3): `state`, `event`, `writer` and `evidence`, each with
  *   exactly the keys §2.3 lists. The chain fields and their rules are
  *   `chain.ts`'s.
@@ -43,18 +45,22 @@ export const BATCH_MAGIC: Uint8Array = new Uint8Array([0x4d, 0x43, 0x4a, 0x31]);
 
 /**
  * The journal format this module writes: every batch, snapshots and
- * compaction output included. Format 2 changed only this number (21A, §4):
- * `BATCH_MAGIC` and the layout are as in format 1, so code from before 21A,
- * which reads format 1 only, refuses a journal 21A wrote. A later number must
- * stay below 8,192: recovery tells a newer header from a record's text by the
- * number's high byte (`recover.ts`).
+ * compaction output included. Format 2 changed only this number (21A, §4), and
+ * format 3 the length of one record ({@link LONG_CARRIED_FORMAT}):
+ * `BATCH_MAGIC` and the layout are as in format 1, so older code refuses a
+ * journal a newer format was written to. A later number must stay below 8,192:
+ * recovery tells a newer header from a record's text by the number's high byte
+ * (`recover.ts`).
  *
- * @since v2.0 (Phase 19; 2 from Phase 21)
+ * @since v2.0 (Phase 19; 2 from Phase 21, 3 from 2026-12-29)
  */
-export const FORMAT_VERSION = 2;
+export const FORMAT_VERSION = 3;
 
-/** The formats this module reads: 1 (Phase 19 and 20) and 2. A header above them is a newer MCPack's. @since v2.0 (Phase 21) */
-export const READ_FORMATS: readonly number[] = Object.freeze([1, 2]);
+/** The formats this module reads. A header above them is a newer MCPack's. @since v2.0 (Phase 21) */
+export const READ_FORMATS: readonly number[] = Object.freeze([1, 2, 3]);
+
+/** The first format whose `carried` list may be longer than {@link MAX_FRAME_BYTES}. @since v2.0 (Phase 22) */
+const LONG_CARRIED_FORMAT = 3;
 
 /** Batch header length. @since v2.0 (Phase 19) */
 export const HEADER_BYTES = 44;
@@ -65,8 +71,19 @@ export const MAX_PAYLOAD_BYTES: number = PERSISTED_LIMITS.batchBytes;
 /** Most records in one batch. @since v2.0 (Phase 19) */
 export const MAX_RECORDS = 65_535;
 
-/** Most bytes in one frame: the 16 KiB record limit plus room for the chain fields. @since v2.0 (Phase 19) */
+/** Most bytes in one frame: the 16 KiB record limit plus room for the chain fields. One record may be longer: {@link CARRIED_KEY}. @since v2.0 (Phase 19) */
 export const MAX_FRAME_BYTES = 17_408;
+
+/**
+ * The state key of the `carried` list (ADR-004 decision 9, red team RT-16;
+ * board Q5): `{ "v": 0, "items": { "<id>": HashSetting } }`, an ID being a
+ * hold ID or a window's state key. Its record is the only one whose frame may
+ * be longer than {@link MAX_FRAME_BYTES}, up to what its batch holds, from
+ * format 3 on: a key change lists every running limit by name. **[INTERNAL]**
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const CARRIED_KEY = 'mcpack/carried';
 
 /** Highest sequence number: 2^53 − 1. @since v2.0 (Phase 19) */
 export const MAX_SEQ: number = Number.MAX_SAFE_INTEGER;
@@ -708,17 +725,41 @@ export function decodeRecord(frame: Uint8Array): DecodedRecord {
   return checkRecordShape(parsed, 'reader');
 }
 
+/** How the `carried` list's frame starts: its canonical form, up to its kind. */
+const CARRIED_FRAME = new RegExp(`^\\{"hash":"[a-z0-9]{1,16}:[0-9a-f]{1,128}","key":"${CARRIED_KEY}","kind":"state",`);
+const CARRIED_FRAME_START_BYTES = 256;
+
+/**
+ * Whether a frame may be this long in a batch of `format`: up to
+ * {@link MAX_FRAME_BYTES}, or, from format 3 on, any length its batch holds when
+ * it is the `carried` list's. That is told by the frame's first bytes, which
+ * are the record's own hash and key: no text a caller chose comes before them,
+ * and {@link decodeRecord} takes a frame in its canonical form only.
+ */
+function frameLengthOk(frame: Uint8Array, format: number): boolean {
+  if (frame.length < 1) return false;
+  if (frame.length <= MAX_FRAME_BYTES) return true;
+  if (format < LONG_CARRIED_FORMAT) return false;
+  return CARRIED_FRAME.test(Buffer.from(frame.buffer, frame.byteOffset, CARRIED_FRAME_START_BYTES).toString('latin1'));
+}
+
+/** Throws the `frame` limit for a frame this module can't write ({@link frameLengthOk}). @since v2.0 (Phase 22) */
+export function checkFrameLength(frame: Uint8Array): void {
+  if (!frameLengthOk(frame, FORMAT_VERSION)) {
+    throw new JournalLimitError('frame', `a journal record is ${frame.length} bytes; the limit is ${MAX_FRAME_BYTES}.`);
+  }
+}
+
 /**
  * A record's frame bytes: the UTF-8 of its canonical JSON. Throws
- * {@link JournalLimitError} (`frame`) above {@link MAX_FRAME_BYTES}.
+ * {@link JournalLimitError} (`frame`) above {@link MAX_FRAME_BYTES}, except
+ * for the `carried` list, which only its batch limits ({@link encodeBatch}).
  *
  * @since v2.0 (Phase 19)
  */
 export function encodeRecord(record: JournalRecord): Uint8Array {
   const bytes = Buffer.from(canonicalise(record, { undefinedMembers: 'omit' }), 'utf8');
-  if (bytes.length > MAX_FRAME_BYTES) {
-    throw new JournalLimitError('frame', `a journal record is ${bytes.length} bytes; the limit is ${MAX_FRAME_BYTES}.`);
-  }
+  checkFrameLength(bytes);
   return bytes;
 }
 
@@ -730,6 +771,8 @@ export function encodeRecord(record: JournalRecord): Uint8Array {
  * @since v2.0 (Phase 19)
  */
 export interface BatchHeader {
+  /** One of {@link READ_FORMATS}. */
+  readonly format: number;
   readonly writer: number;
   readonly firstSeq: number;
   readonly count: number;
@@ -797,7 +840,7 @@ export function decodeHeader(bytes: Uint8Array): DecodedHeader {
   }
   return {
     ok: true,
-    header: { writer, firstSeq: Number(firstSeqBig), count, payloadBytes, time: Number(timeBig), payloadCrc: view.readUInt32LE(36), headerCrc },
+    header: { format, writer, firstSeq: Number(firstSeqBig), count, payloadBytes, time: Number(timeBig), payloadCrc: view.readUInt32LE(36), headerCrc },
   };
 }
 
@@ -812,7 +855,8 @@ export type DecodedPayload =
 /**
  * The frames of a payload: its checksum must match `header.payloadCrc`, and
  * it must hold exactly `header.count` frames of 1 to 17,408 bytes, filling it
- * exactly. `payload` is `header.payloadBytes` long.
+ * exactly. `payload` is `header.payloadBytes` long. In a format 3 batch the
+ * `carried` list's frame may be longer; any other longer frame is damage.
  *
  * @since v2.0 (Phase 19)
  */
@@ -825,8 +869,10 @@ export function decodePayload(header: BatchHeader, payload: Uint8Array): Decoded
     if (at + FRAME_PREFIX_BYTES > payload.length) return { ok: false, problem: 'framing' };
     const length = view.readUInt32LE(at);
     at += FRAME_PREFIX_BYTES;
-    if (length < 1 || length > MAX_FRAME_BYTES || at + length > payload.length) return { ok: false, problem: 'framing' };
-    frames.push(payload.subarray(at, at + length));
+    if (length < 1 || at + length > payload.length) return { ok: false, problem: 'framing' };
+    const frame = payload.subarray(at, at + length);
+    if (!frameLengthOk(frame, header.format)) return { ok: false, problem: 'framing' };
+    frames.push(frame);
     at += length;
   }
   if (at !== payload.length) return { ok: false, problem: 'framing' };
@@ -836,7 +882,7 @@ export function decodePayload(header: BatchHeader, payload: Uint8Array): Decoded
 /**
  * One batch's bytes: the header and the length-prefixed frames. Throws
  * {@link JournalLimitError} past any limit: 1–65,535 frames of 1–17,408
- * bytes, at most 4 MiB of payload, `firstSeq` from 1 with the last seq at
+ * bytes (the `carried` list's may be longer), at most 4 MiB of payload, `firstSeq` from 1 with the last seq at
  * most 2^53 − 1, an unsigned 32-bit writer and a safe-integer time.
  *
  * @since v2.0 (Phase 19)
@@ -860,9 +906,7 @@ export function encodeBatch(input: {
   }
   let payloadBytes = 0;
   for (const frame of frames) {
-    if (frame.length < 1 || frame.length > MAX_FRAME_BYTES) {
-      throw new JournalLimitError('frame', `a journal record is ${frame.length} bytes; the limit is ${MAX_FRAME_BYTES}.`);
-    }
+    checkFrameLength(frame);
     payloadBytes += FRAME_PREFIX_BYTES + frame.length;
   }
   if (payloadBytes > MAX_PAYLOAD_BYTES) {

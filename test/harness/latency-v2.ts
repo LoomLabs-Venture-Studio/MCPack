@@ -143,6 +143,11 @@
  * 6, 9, 12). After the repetitions, one instrumented run per durable variant
  * and N counts the journal's `stat` calls by caller: 19-08's miss catch-up
  * (reported, never paired). Every run records its clock drift (18-20).
+ * The checked cell G0′h (21C contracts §10; latency-checked.ts): G0′d's
+ * workload with the tool labelled and an engine whose response hook returns
+ * at once, N = 1 and 32, paired with B1′; its limit is G0′d's plus 2 ×
+ * fsync_p99. Under `ci` it is reported, never judged, in repetitions 0, 3, 6,
+ * 9 and 12; under `board` it runs every repetition and blocks.
  * `--no-copies` skips both copies cells; `--stub-beyond-limit-ms N` makes
  * every journal `fsync` of G0′d wait that run's limit plus N ms (under `ci`,
  * every journal write keeps the main thread busy that long instead; the
@@ -173,6 +178,7 @@ import { arch, cpus, release, tmpdir, type as osType } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
+import { flushAndExit } from './flush-exit.js';
 import { createOidcVerifier } from '../../packages/mcpack-oidc/src/index.js';
 import { startIssuerServer } from '../support/identity-kit.js';
 import type { IssuerServer, TestIssuer } from '../support/identity-kit.js';
@@ -245,6 +251,8 @@ import {
   twoCopyCell,
   unexplainedRefusals,
 } from './latency-copies.js';
+import { CHECKED_LABEL, CHECKED_VARIANT, checkedExitCode, checkedVerdict } from './latency-checked.js';
+import type { CheckedVariant } from './latency-checked.js';
 import type { BusyIdleRun, CopiesAnalysis, CopySpec, TwoCopyCell, TwoCopyRun } from './latency-copies.js';
 
 // ─── Settings ───────────────────────────────────────────────────────────────
@@ -377,6 +385,10 @@ function guardedReportText(out: unknown): string {
   }
   return text;
 }
+
+/** A durable run's name in the log. */
+const labelOf = (variant: 'B1' | DurableVariant | CheckedVariant): string =>
+  variant === 'B1' ? 'B1′' : variant === CHECKED_VARIANT ? CHECKED_LABEL : DURABLE_LABEL[variant];
 
 // ─── Children ───────────────────────────────────────────────────────────────
 
@@ -1030,7 +1042,7 @@ interface JournalSummary {
 interface DurableRun {
   readonly seq: number;
   readonly rep: number;
-  readonly variant: 'B1' | DurableVariant;
+  readonly variant: 'B1' | DurableVariant | CheckedVariant;
   readonly workload: string;
   readonly conc: number;
   readonly p50: number;
@@ -1136,7 +1148,10 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
     const directory = await checkDurableDirectory(sessionDir);
     const samples = QUICK ? QUICK_REFERENCE_SAMPLES : REFERENCE_SAMPLES;
     const opener = QUICK ? OPENER_QUICK : OPENER_FULL;
-    const plan = durableSessionPlan({ reps: REPS, conc: DURABLE_CONC, copies: COPIES });
+    // 21C: the checked cell runs every repetition when it is judged (`board`), and as the copies cells' repetitions under `ci`.
+    const everyRep = Array.from({ length: REPS }, (_, i) => i);
+    const checkedReps = LIMITS_PROFILE === 'ci' ? BUSY_IDLE_REPS.filter((r) => r < REPS) : everyRep;
+    const plan = durableSessionPlan({ reps: REPS, conc: DURABLE_CONC, copies: COPIES, checkedReps });
     // The miss catch-up probe is a measurement: a self-test run with the stub skips it.
     const probeRuns = STUB_BEYOND_LIMIT_MS > 0 ? 0 : DURABLE_VARIANTS.length * DURABLE_CONC.length;
     const session = {
@@ -1163,6 +1178,11 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
             oneBusyOneIdle: { reps: BUSY_IDLE_REPS.filter((r) => r < REPS), busyWorkers: BUSY_WORKERS, opener },
           }
         : 'skipped (--no-copies)',
+      checkedAnswers: {
+        workload: 'G0′d’s with bench_noop labelled and an engine whose response hook returns at once; all calls are one person’s, so their turns at the session are in the figure',
+        reps: checkedReps,
+        judged: LIMITS_PROFILE === 'ci' ? 'no: reported' : 'yes: G0′d’s limit plus 2 × fsync_p99',
+      },
       fsyncReferenceSamples: samples,
       directory: { filesystem: directory.name, statfsType: directory.type, path: 'not recorded' },
       ...(STUB_BEYOND_LIMIT_MS > 0
@@ -1197,11 +1217,12 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
     const probes: { variant: DurableVariant; conc: number; p99: number; probe: StatProbeResult }[] = [];
     /** Option B (19-16): refused durable runs, by cell; and refused probe runs (reported). */
     type Refused = { seq: number; rep: number; variant: DurableVariant; conc: number; refusal: EnvironmentRefusal };
+    const checkedRefusals: (Omit<Refused, 'variant'> & { variant: CheckedVariant })[] = [];
     const refusals: Refused[] = [];
     const probeRefusals: Refused[] = [];
-    /** One single-copy run: B1′, or G0′d or Gp′d over a journal in its own folder (removed after). */
+    /** One single-copy run: B1′, or G0′d, Gp′d or G0′h over a journal in its own folder (removed after). */
     const single = async (
-      key: { readonly variant: 'B1' | DurableVariant; readonly conc: number; readonly rep: number },
+      key: { readonly variant: 'B1' | DurableVariant | CheckedVariant; readonly conc: number; readonly rep: number },
       seq: number,
       statProbe: boolean,
     ): Promise<{ run: DurableRun; probe: StatProbeResult | null } | { run: null; refusal: EnvironmentRefusal }> => {
@@ -1217,7 +1238,7 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
       const runDir = join(sessionDir, `run-${seq}`);
       mkdirSync(runDir, { mode: 0o700 });
       try {
-        const stubMs = statProbe ? 0 : stubFor(key.variant, key.conc);
+        const stubMs = statProbe || key.variant === CHECKED_VARIANT ? 0 : stubFor(key.variant, key.conc);
         const ci = LIMITS_PROFILE === 'ci';
         const { fsyncStubMs, writeStubMs } = selfTestStubs(LIMITS_PROFILE, stubMs);
         const spec: DurableRunSpec = {
@@ -1297,19 +1318,21 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
     const total = plan.length + probeRuns;
     for (const [seq, step] of plan.entries()) {
       const tag = `[${seq + 1}/${total}] rep ${step.rep}`;
-      if (step.kind === 'single') {
+      if (step.kind === 'single' || step.kind === 'checked') {
         const outcome = await single(step, seq, false);
         if (outcome.run === null) {
           // Option B: the cell is invalid: environment; the session goes on.
-          const variant = step.variant as DurableVariant;
-          refusals.push({ seq, rep: step.rep, variant, conc: step.conc, refusal: outcome.refusal });
-          console.error(`${tag} ${environmentLine(`${DURABLE_LABEL[variant]} N=${step.conc}`, step.rep, outcome.refusal)}`);
+          const variant = step.variant as DurableVariant | CheckedVariant;
+          const refused = { seq, rep: step.rep, conc: step.conc, refusal: outcome.refusal };
+          if (variant === CHECKED_VARIANT) checkedRefusals.push({ ...refused, variant });
+          else refusals.push({ ...refused, variant });
+          console.error(`${tag} ${environmentLine(`${labelOf(variant)} N=${step.conc}`, step.rep, outcome.refusal)}`);
           continue;
         }
         const run = outcome.run;
         runs.push(run);
         console.error(
-          `${tag} N=${run.conc} ${run.workload}/L1/${run.variant === 'B1' ? 'B1′' : DURABLE_LABEL[run.variant]}: p50 ${run.p50} p99 ${run.p99} ms, ` +
+          `${tag} N=${run.conc} ${run.workload}/L1/${labelOf(run.variant)}: p50 ${run.p50} p99 ${run.p99} ms, ` +
             `${run.throughputPerSec}/s (process ${run.processWallMs} ms)` +
             (run.journal === null ? '' : `, ${run.flushesPerCall} flushes a call${run.fsyncsPerCall === undefined ? '' : `, ${run.fsyncsPerCall} fsyncs a call`}, flush p99 ${run.journal.flushP99Ms} ms`) +
             eldNote(run) +
@@ -1414,6 +1437,38 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
         )
       : [];
     const busyIdle = busyIdleRuns.length > 0 ? busyIdleCell(busyIdleRuns) : null;
+    // 21C: the checked cell, per N against the same repetitions of B1′. Judged under `board` only.
+    const checked = DURABLE_CONC.map((conc) => {
+      const own = runs.filter((r) => r.variant === CHECKED_VARIANT && r.conc === conc).sort((a, b) => a.rep - b.rep);
+      const refused = checkedRefusals.filter((r) => r.conc === conc);
+      const base = p99s('B1', conc);
+      const complete = own.length === checkedReps.length;
+      if (!complete && refused.length === 0) throw new Error(`latency-v2: ${CHECKED_LABEL} at N=${conc} has ${own.length} runs, expected ${checkedReps.length}`);
+      const verdict = complete ? checkedVerdict(LIMITS_PROFILE, conc, fsyncP99Ms, checkedReps.map((r) => base[r]!), own.map((r) => r.p99), judgeability) : null;
+      return { conc, runs: own, verdict, refused };
+    });
+    const exitCode = checkedExitCode(
+      LIMITS_PROFILE,
+      judgement.exitCode,
+      checked.flatMap((c) => (c.verdict === null ? [] : [c.verdict])),
+      checkedRefusals.length > 0,
+      ENVIRONMENT_EXIT_CODE,
+    );
+    const checkedLine = (c: (typeof checked)[number]): string => {
+      const all = (of: (r: DurableRun) => number | null | undefined) => c.runs.map((r) => String(of(r))).join(' ');
+      const v = c.verdict;
+      const hl = v === null ? 'no figure' : `HL ${r3(v.summary.hodgesLehmann)} ms (${v.summary.ci.bounded ? `95% CI ${r3(v.summary.ci.lower!)}–${r3(v.summary.ci.upper!)}` : `95% CI unbounded at n=${v.summary.n}`})`;
+      const judged =
+        LIMITS_PROFILE === 'ci'
+          ? 'reported, not judged'
+          : c.refused.length > 0
+            ? 'invalid: environment'
+            : `limit ${r3(v!.limitMs)} ms, ${v!.status}`;
+      return (
+        `checked answers ${CHECKED_LABEL} N=${c.conc} − B1′: ${hl}; ${judged}; reps ${all((r) => r.rep)} | p99 ${all((r) => r.p99)} | ` +
+        `flushes a call ${all((r) => r.flushesPerCall)}${c.runs.some((r) => r.fsyncsPerCall !== undefined) ? ` | fsyncs a call ${all((r) => r.fsyncsPerCall)}` : ''}`
+      );
+    };
 
     const describe = (v: DurableCell) =>
       isInvalidCell(v)
@@ -1511,6 +1566,14 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
       cells,
       durable_G0d_minus_B1: Object.fromEntries(judgement.verdicts.G0d.map((v) => [`N=${v.conc}`, describe(v)])),
       durable_Gpd_minus_B1: Object.fromEntries(judgement.verdicts.Gpd.map((v) => [`N=${v.conc}`, describe(v)])),
+      checked_G0h_minus_B1: Object.fromEntries(
+        checked.map((c) => [
+          `N=${c.conc}`,
+          c.verdict === null || c.refused.length > 0
+            ? { verdict: 'invalid: environment' }
+            : { ...describe(c.verdict), blocking: LIMITS_PROFILE !== 'ci', verdict: LIMITS_PROFILE === 'ci' ? 'reported, not judged' : c.verdict.status },
+        ]),
+      ),
       copies: COPIES
         ? {
             note: 'reported, not judged (D-19-45)',
@@ -1534,7 +1597,7 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
         runs: probes.map(({ variant, conc, p99, probe }) => ({ variant: DURABLE_LABEL[variant], conc, instrumentedP99Ms: p99, ...probe })),
       },
       runs,
-      exitCode: judgement.exitCode,
+      exitCode,
     };
     console.log(guardedReportText(out));
 
@@ -1596,6 +1659,8 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
     console.log(`client transport: ${CLIENT_TRANSPORT}`);
     console.log(verdictLine('G0d', judgement.verdicts.G0d));
     console.log(verdictLine('Gpd', judgement.verdicts.Gpd));
+    for (const c of checked) console.log(checkedLine(c));
+    for (const r of checkedRefusals) console.log(environmentLine(`${CHECKED_LABEL} N=${r.conc}`, r.rep, r.refusal));
     for (const variant of ciProfile ? DURABLE_VARIANTS : []) {
       for (const v of judgement.verdicts[variant]) {
         const baseline = new Map(runsOf('B1', v.conc).map((r) => [r.rep, r.p99]));
@@ -1652,7 +1717,7 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
           .join('; '),
     );
     if (QUICK) console.log('quick run: smoke test only; its numbers do not count (F-15)');
-    return judgement.exitCode;
+    return exitCode;
   } finally {
     await issuers?.close();
     rmSync(sessionDir, { recursive: true, force: true });
@@ -1678,9 +1743,9 @@ function pick(r: RunRecord, seq: number, loadAvg1m: number) {
 }
 
 main().then(
-  () => process.exit(process.exitCode ?? 0),
+  () => flushAndExit(Number(process.exitCode ?? 0)),
   (error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error));
-    process.exit(1);
+    flushAndExit(1);
   },
 );

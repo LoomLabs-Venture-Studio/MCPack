@@ -36,13 +36,13 @@ import {
 } from '../src/journal/file-store.js';
 import type { FileStateStore } from '../src/journal/file-store.js';
 import { createFileOps } from '../src/journal/fileops.js';
-import { encodeRecord, MAX_FRAME_BYTES, MAX_SEQ } from '../src/journal/format.js';
+import { MAX_PAYLOAD_BYTES } from '../src/journal/format.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import { userAdmissionKeyOf } from '../src/plans/plan-store.js';
 import type { UserAdmission } from '../src/plans/admission.js';
 import { openJournalLocks, probeExclusiveInChild } from '../src/journal/locks.js';
 import { inspectJournal } from '../src/journal/recover.js';
-import { carriedFrameBytes, carriedTooLargeMessage, CLOSE_BATCH_ITEMS, readJournalSetting, runStartupSwitch, takePresenceForSwitch } from '../src/journal/switch.js';
+import { carriedTooLargeMessage, CLOSE_BATCH_ITEMS, readJournalSetting, runStartupSwitch, takePresenceForSwitch } from '../src/journal/switch.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
@@ -1072,10 +1072,10 @@ describe('21A-02: readJournalSetting refuses a newer format', () => {
   it('a journal with a batch of a newer format is refused with the newer-version text, not read as the setting before it', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'mcpack-sw-newer-'));
     try {
-      const { bytes } = withNewerBatch(smallJournal(2), 3);
+      const { bytes } = withNewerBatch(smallJournal(2), 4);
       writeFileSync(join(dir, 'journal'), bytes);
       await expect(readJournalSetting(join(dir, 'journal'), createFileOps())).rejects.toThrow(
-        'MCPack: the journal was written by a newer version of MCPack (format 3); this version reads formats 1 and 2. Upgrade this copy or stop it.',
+        'MCPack: the journal was written by a newer version of MCPack (format 4); this version reads formats 1, 2 and 3. Upgrade this copy or stop it.',
       );
       // Without the newer batch, the same journal reads its setting.
       writeFileSync(join(dir, 'journal'), smallJournal(2).bytes());
@@ -1363,85 +1363,80 @@ describe('21A-18: plan admission counts the counters a content-key switch carrie
   });
 });
 
-describe('21A-18: a switch whose carried list does not fit one journal record is refused at startup', () => {
+describe('21A-18: a switch whose carried list does not fit one journal batch is refused at startup', () => {
   const S = S384;
+  const TO = { ...S384, contentKeyId: 'c2' };
   const usageTag = (i: number) => `hmac-sha384:c1:${i.toString(16).padStart(96, '0')}`;
   const window = { v: 1, buckets: [[T0, 1, 0]], windowSeconds: 86_400 };
+  const listOf = (prefix: string, n: number): Record<string, HashSetting> => Object.fromEntries(Array.from({ length: n }, (_, i) => [`${prefix}${usageTag(i)}`, S]));
 
-  it('the measured maxima: 95 usage, 94 rolling, 90 admission/user and 88 admission/watch/user entries fit one frame (key IDs c1 and p1); one more does not', () => {
-    expect(MAX_FRAME_BYTES).toBe(17_408);
-    const maximum: Record<string, number> = {};
-    for (const prefix of ['usage/', 'rolling/', 'admission/user/', 'admission/watch/user/']) {
-      const items: Record<string, HashSetting> = {};
-      let n = 0;
-      for (;; n += 1) {
-        items[`${prefix}${usageTag(n)}`] = S;
-        if (carriedFrameBytes(items, 'sha384') > MAX_FRAME_BYTES) break;
-      }
-      maximum[prefix] = n;
-    }
-    expect(maximum).toEqual({ 'usage/': 95, 'rolling/': 94, 'admission/user/': 90, 'admission/watch/user/': 88 });
-  });
-
-  /** A journal under c1 with `windows` live usage windows and one dead letter whose key length sets the carried frame to `target` bytes. */
-  async function journalWith(target: number): Promise<{ h: JournalHome; items: number }> {
+  /** A journal under c1 with these state records, opened by a copy that switches to c2. */
+  async function switching(put: Readonly<Record<string, unknown>> = {}): Promise<{ h: JournalHome; sw: FileStateStore }> {
     const h = await home();
     const s = storeOf(h, S384);
     await s.open();
-    const put: Record<string, unknown> = {};
-    const items: Record<string, HashSetting> = {};
-    for (let i = 0; i < 90; i += 1) {
-      put[`usage/${usageTag(i)}`] = window;
-      items[`usage/${usageTag(i)}`] = S;
-    }
-    // The dead letter's key name is padded until the list measures `target` bytes (one byte per character).
-    let name = 'hold/d';
-    while (carriedFrameBytes({ ...items, [name]: S }, 'sha384') < target) name += 'x';
-    expect(carriedFrameBytes({ ...items, [name]: S }, 'sha384')).toBe(target);
-    put[name] = { kind: 'call', status: 'uncertain', contentHash: `hmac-sha384:c1:${'1'.repeat(96)}` };
-    expect(await s.commit({ put })).toEqual({ ok: true });
+    const entries = Object.entries(put);
+    for (let i = 0; i < entries.length; i += 4_000) expect(await s.commit({ put: Object.fromEntries(entries.slice(i, i + 4_000)) })).toEqual({ ok: true });
     await s.close();
-    return { h, items: Object.keys(items).length + 1 };
+    const sw = storeOf(h, TO);
+    await sw.open({ switching: true });
+    return { h, sw };
+  }
+  /** The most names under `prefix` that fit, by the store's own measure: `n` fit and `n + 1` don't. */
+  function most(sw: FileStateStore, prefix: string): number {
+    const one = sw.switchBytes(listOf(prefix, 1));
+    const n = 1 + Math.floor((MAX_PAYLOAD_BYTES - one) / (sw.switchBytes(listOf(prefix, 2)) - one));
+    expect(sw.switchBytes(listOf(prefix, n))).toBeLessThanOrEqual(MAX_PAYLOAD_BYTES);
+    expect(sw.switchBytes(listOf(prefix, n + 1))).toBeGreaterThan(MAX_PAYLOAD_BYTES);
+    return n;
   }
 
-  it('a list of 17,409 bytes is refused with the text before any closing batch, the file as it was; one of 17,408 switches and the record is as measured', async () => {
-    const over = await journalWith(MAX_FRAME_BYTES + 1);
-    const sw = storeOf(over.h, { ...S384, contentKeyId: 'c2' });
-    await sw.open({ switching: true });
-    const bytes = readFileSync(join(over.h.dir, JOURNAL_FILE));
-    await expect(runStartupSwitch(sw, { now: () => T0 })).rejects.toThrow(carriedTooLargeMessage(over.items, MAX_FRAME_BYTES + 1));
-    expect(readFileSync(join(over.h.dir, JOURNAL_FILE))).toEqual(bytes);
-    expect(carriedTooLargeMessage(91, 17_409)).toBe(
-      'MCPack: the content-key switch would carry 91 items made under the current key, more than one journal record holds (17,409 bytes; the limit is 17,408). ' +
-        'The switch changed nothing. Keep the current content key; a later release lifts this limit. See docs/journal.md ("Switching keys or the hash method").',
-    );
+  it('the measured maxima, of each kind of name alone (key IDs c1 and p1): 21,519 to 23,322 fit one batch', async () => {
+    const { sw } = await switching();
+    const maximum = Object.fromEntries(['usage/', 'rolling/', 'admission/user/', 'admission/watch/user/'].map((prefix) => [prefix, most(sw, prefix)]));
+    expect(maximum).toEqual({ 'usage/': 23_322, 'rolling/': 23_064, 'admission/user/': 22_205, 'admission/watch/user/': 21_519 });
     await sw.close();
-
-    const fits = await journalWith(MAX_FRAME_BYTES);
-    const ok = storeOf(fits.h, { ...S384, contentKeyId: 'c2' });
-    await ok.open({ switching: true });
-    expect(await runStartupSwitch(ok, { now: () => T0 })).toMatchObject({ carried: fits.items });
-    await ok.writeWriterRecord();
-    await ok.close();
-    // The record the writer made is the size measured at the largest sequence number, less the digits its real seq lacks.
-    const carried = (await records(fits.h)).find((r) => r.kind === 'state' && r.key === CARRIED_KEY)!;
-    const seq = (carried as { seq: number }).seq;
-    expect(encodeRecord(carried).length + (String(MAX_SEQ).length - String(seq).length)).toBe(MAX_FRAME_BYTES);
   });
+
+  it('a list one byte too long is refused with the text before any closing batch, the file as it was; one byte less switches, and the compaction after it holds the list', async () => {
+    const probe = await switching();
+    const windows = most(probe.sw, 'usage/') - 1;
+    // The dead letter's key name is padded until the measure is what the test wants (one byte per character).
+    const base = probe.sw.switchBytes({ ...listOf('usage/', windows), 'hold/d': S });
+    await probe.sw.close();
+    const at = (target: number): Record<string, unknown> => ({
+      ...Object.fromEntries(Object.keys(listOf('usage/', windows)).map((name) => [name, window])),
+      [`hold/d${'x'.repeat(target - base)}`]: { kind: 'call', status: 'uncertain', contentHash: `hmac-sha384:c1:${'1'.repeat(96)}` },
+    });
+    const over = await switching(at(MAX_PAYLOAD_BYTES + 1));
+    const bytes = readFileSync(join(over.h.dir, JOURNAL_FILE));
+    await expect(runStartupSwitch(over.sw, { now: () => T0 })).rejects.toThrow(carriedTooLargeMessage(windows + 1, MAX_PAYLOAD_BYTES + 1));
+    expect(readFileSync(join(over.h.dir, JOURNAL_FILE)).equals(bytes)).toBe(true);
+    expect(carriedTooLargeMessage(100_000, 17_900_000)).toBe(
+      'MCPack: the content-key switch would carry 100,000 running limits and dead letters by name, more than one journal batch holds (17,900,000 bytes; the limit is 4,194,304, ' +
+        'about 23,431 names of this length). The switch changed nothing. Keep the current key, and try again later: ended limits leave the list at a compaction, at the latest a day after they end while a copy is running. See docs/journal.md ("Switching keys or the hash method").',
+    );
+    await over.sw.close();
+
+    const { h, sw } = await switching(at(MAX_PAYLOAD_BYTES));
+    expect(await runStartupSwitch(sw, { now: () => T0 })).toMatchObject({ carried: windows + 1 });
+    await sw.writeWriterRecord();
+    expect(await sw.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true });
+    await sw.close();
+    const list = (await records(h)).find((r) => r.kind === 'state' && r.key === CARRIED_KEY) as { value: { items: object } };
+    expect(Object.keys(list.value.items)).toHaveLength(windows + 1);
+  }, 120_000);
 
   it('a running call counts as a dead letter in the measure, as the closing batches make it one', async () => {
-    const h = await home();
-    const s = storeOf(h, S384);
-    await s.open();
-    const put: Record<string, unknown> = {};
-    for (let i = 0; i < 95; i += 1) put[`usage/${usageTag(i)}`] = window;
-    put[`hold/${'r'.repeat(60)}`] = { kind: 'call', status: 'executing', contentHash: usageTag(999), executions: [] };
-    expect(await s.commit({ put })).toEqual({ ok: true });
-    await s.close();
-    const sw = storeOf(h, { ...S384, contentKeyId: 'c2' });
-    await sw.open({ switching: true });
-    // 95 usage entries alone fit; with the running call's hold as the 96th item the list does not.
-    await expect(runStartupSwitch(sw, { now: () => T0 })).rejects.toThrow(/would carry 96 items/);
+    const probe = await switching();
+    const windows = most(probe.sw, 'usage/');
+    await probe.sw.close();
+    // The windows alone fit; with the running call's hold as one more item the list does not.
+    const { sw } = await switching({
+      ...Object.fromEntries(Object.keys(listOf('usage/', windows)).map((name) => [name, window])),
+      [`hold/${'r'.repeat(200)}`]: { kind: 'call', status: 'executing', contentHash: usageTag(999), executions: [] },
+    });
+    await expect(runStartupSwitch(sw, { now: () => T0 })).rejects.toThrow(`would carry ${(windows + 1).toLocaleString('en-US')} running limits`);
     await sw.close();
-  });
+  }, 120_000);
 });

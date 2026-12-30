@@ -153,23 +153,30 @@ export function rootPaths(dir: string, name: 'watch' | 'enforce' | 'control' | '
   };
 }
 
-const MARKER = 'RC21A-DEPLOYMENT';
+/** What marks a deployment directory as made by one of these servers: `--reset` removes only a marked one. */
+export interface Marker {
+  readonly file: string;
+  readonly text: string;
+}
 
-function makeRoot(dir: string, paths: RootPaths): void {
+const MARKER = 'RC21A-DEPLOYMENT';
+const OWN_MARKER: Marker = { file: MARKER, text: 'MCPack live-test deployment (plan 21A-26): test keys, a test journal and logs. Remove it with --reset.\n' };
+
+export function makeRoot(dir: string, paths: RootPaths, own: Marker = OWN_MARKER): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const stat = lstatSync(dir);
   if (!stat.isDirectory()) throw new Error(`${dir} is not a directory`);
   if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) throw new Error(`${dir} belongs to another user`);
   if ((stat.mode & 0o077) !== 0) throw new Error(`${dir} must be mode 0700, but it is ${(stat.mode & 0o777).toString(8)}: remove it (--reset) or chmod 700 it`);
-  const marker = join(dir, MARKER);
+  const marker = join(dir, own.file);
   const foreign = existsSync(dir) && !existsSync(marker) ? readdirSync(dir).filter((name) => !['watch', 'enforce', 'control', 'fault'].includes(name)) : [];
   if (foreign.length > 0) throw new Error(`${dir} holds files this server didn't make: give another --dir`);
-  createOnce(marker, () => 'MCPack live-test deployment (plan 21A-26): test keys, a test journal and logs. Remove it with --reset.\n');
+  createOnce(marker, () => own.text);
   mkdirSync(paths.root, { recursive: true, mode: 0o700 });
 }
 
 /** Create `path` with `content` unless it exists (a link is atomic). */
-function createOnce(path: string, content: () => string): void {
+export function createOnce(path: string, content: () => string): void {
   if (existsSync(path)) return;
   const temp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   writeFileSync(temp, content(), { mode: 0o600, flag: 'wx' });
@@ -182,7 +189,7 @@ function createOnce(path: string, content: () => string): void {
   }
 }
 
-function newKeyFile(purposes: readonly string[]): string {
+export function newKeyFile(purposes: readonly string[]): string {
   const keys = Object.fromEntries(
     purposes.map((purpose) => [purpose, { active: { id: `rc21a-${purpose}`, key: randomBytes(32).toString('base64url') } }]),
   );
@@ -355,7 +362,7 @@ async function runFakeGate(fault: Fault, dir: string): Promise<void> {
 
 const out = (text = ''): void => void process.stdout.write(`${text}\n`);
 
-const shortJson = (value: unknown, max = 220): string => {
+export const shortJson = (value: unknown, max = 220): string => {
   const text = JSON.stringify(value) ?? String(value);
   return text.length <= max ? text : `${text.slice(0, max)}... (${text.length - max} more characters)`;
 };
@@ -426,7 +433,12 @@ async function checkCommand(dir: string): Promise<number> {
   return failed ? 1 : 0;
 }
 
-function resetCommand(dir: string): number {
+export function resetCommand(dir: string): number {
+  // Removing a link would leave what it points to, and say it was removed.
+  if (lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+    out(`refused: ${dir} is a symbolic link: give the directory itself`);
+    return 1;
+  }
   if (!existsSync(dir)) {
     out(`nothing to remove: ${dir} doesn't exist`);
     return 0;

@@ -14,10 +14,13 @@
  *   (a per-call condition, so earlier calls never make a small one held);
  *   its dead letters are the `ops` role's;
  * - `note` has no limits (the saturating load of MC-5);
+ * - with {@link CopyOptions.labels} (21C): `read_customer` (`customer`; held for `finance` when `q` is `hold`),
+ *   `read_mail` (`mail`), `read_file` (`file`), and `send_email`, held for `finance` once the person's session has
+ *   reached `customer`; their answers are `done <tool>`;
  * - `read`, only with {@link CopyOptions.reads} (21B PR 5a): no side effects, under a plan and the rolling cap
  *   `read.cap`. A read of amount 0 answers at once; any other waits for `failReads`, which fails every one waiting
  *   in the copy at the same instant.
- * Callers: the stdio principal (role `agent`); approvers and operators are
+ * Callers: the stdio principal (role `agent`); agents named `agent…` (role `agent`) for a person; approvers and operators are
  * verified principals named by subject (`fin…` → `finance`, `op…` → `ops`,
  * through a code role mapping the manifest versions).
  *
@@ -30,6 +33,11 @@
  * stalls, epoch ms), `stalls`
  * (event-loop gaps over 250 ms, epoch ms, with the CPU used meanwhile), `close`;
  * `joinSession` (a person's session joins a call of `tip` now; 21C);
+ * for sessions across copies (21C): `callFor` (a call by the agent `agent` acting for the person `userKey`; with
+ * `die`, the copy writes its answer and `SIGKILL`s itself in the same turn), `session` (that person's session as this
+ * copy reads it), `sessionBatches` (with {@link CopyOptions.labels}: the commits not yet answered that write a session
+ * or expect its version), `seen` (the session the engine was shown at its last call of `tool`, with
+ * {@link CopyOptions.detector}) and `records` (every evidence record);
  * for 19-12's duties: `metricsAll`, `listen`, `listener`, `whenActive`
  * (20-11b: answers once the listener's `whenActive()` resolves), `unlisten`,
  * `callOp` (an operation ID), `reads` (the authority reads), `decideTimed`,
@@ -42,7 +50,9 @@
  * `clock` (the gate's time and `metrics().clock`) and `plan` (a plan record's
  * version, status and expiry); and for 22-15: `compact`'s `killAt` (`SIGKILL` just before the copy's n-th change to
  * the disk once the snapshot is drafted) and `checkpoints` (the kept file waits for the checkpoint store too, as the
- * duty's does, so a copy can start after it), and `destroy` (the handle's, answering how long it took). A copy's system clock is injected
+ * duty's does, so a copy can start after it), and `destroy` (the handle's, answering how long it took); `torn` with `killAt` dies in
+ * the middle of a write, not before it, as {@link CopyTweak.dieAt} does during a start; and `windows` (usage windows of `n` other
+ * people under the active content key, as calls of theirs would leave them). A copy's system clock is injected
  * ({@link StartOptions.wallOffsetMs}); the real one is never changed. Kill
  * points (`arm`): `before-effect`
  * (`SIGKILL` from inside the tool), `hang` (never answers), `late` (answers
@@ -130,6 +140,13 @@ export interface CopyOptions {
   readonly slowMs?: number;
   /** Adds the tool `read` (module comment). Default off, so no other suite's manifest changes. */
   readonly reads?: boolean;
+  /** 21C: adds the labelled tools (module comment). Default off, so no other suite's manifest changes. */
+  readonly labels?: boolean;
+  /**
+   * 21C: an engine that allows every call and has a response hook. It scores `read_customer`'s answers
+   * `injection: 0.9`, and another labelled tool's answer 1 under the name its `score` argument gives. Default off.
+   */
+  readonly detector?: boolean;
   /** How long a copy needing a key switch waits for the other copies to stop (`journalIo.switchWaitMs`; 21A-fix1). Default the gate's, 10 s. */
   readonly switchWaitMs?: number;
 }
@@ -167,10 +184,12 @@ export interface CopyTweak {
   /** 22-23, for a build that takes the journal over (`newer-build.ts`): how long it waits, and the step at which it kills itself. */
   readonly takeOver?: { readonly deadlineMs?: number; readonly dieAt?: TakeOverStep };
   /**
-   * 21A-fix1: the content key. `'c2'`: c2 active, c1 retired (a content-key switch over a c1 journal); default c1. Keys
-   * are in the fingerprint, so a c2 copy over a c1 copy's journal needs a higher generation.
+   * 21A-fix1: the content key. `'c2'`: c2 active, c1 retired (a content-key switch over a c1 journal); `'c3'`: c3 active, c2
+   * and c1 retired; default c1. Keys are in the fingerprint, so a c2 copy over a c1 copy's journal needs a higher generation.
    */
-  readonly contentKey?: 'c2';
+  readonly contentKey?: 'c2' | 'c3';
+  /** `SIGKILL` at the start's n-th change to the disk: before it, or in the middle of a write. */
+  readonly dieAt?: number;
   /** 21C: the principal keys, the active one first, then the retired ones; default `['p1']`. */
   readonly principalKeys?: readonly ('p1' | 'p2')[];
   /**
@@ -226,7 +245,7 @@ export interface CopyDeployment {
 }
 
 const COPY_CHILD = String.raw`
-import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync, writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 const cfg = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const generation = Number(process.argv[3]);
@@ -271,10 +290,12 @@ let passBatches = 0;
 let passHeld = false;
 // 22-15 ('compact' with killAt): the changes to the disk made since the snapshot was drafted, and the one to die before.
 let changes = [];
-let killAt = null;
-const changing = (fs) => Object.fromEntries(['write', 'fsync', 'link', 'rename', 'unlink'].map((name) => [name, (...args) => {
+let killAt = tweak.dieAt ?? null;
+let torn = tweak.dieAt !== undefined;
+const changing = (fs) => Object.fromEntries(['write', 'fsync', 'link', 'rename', 'unlink'].map((name) => [name, async (...args) => {
   changes.push(name);
   if (changes.length !== killAt) return fs[name](...args);
+  if (torn && name === 'write') await fs.write(args[0], args[1], args[2], args[3] >> 1, args[4]);
   process.kill(process.pid, 'SIGKILL');
   return new Promise(() => {});
 }]));
@@ -344,6 +365,29 @@ const tools = [
   } }]),
 ];
 const readCaps = cfg.reads !== true ? {} : { read: { calls: 1000000, measure: 1000000000 } };
+const labelled = (name, label) => ({
+  name, description: name, inputSchema: { type: 'object', properties: { q: { type: 'string', maxLength: 64 }, score: { type: 'string', maxLength: 64 } } }, handler: handler(name),
+});
+if (cfg.labels === true) tools.push(labelled('read_customer'), labelled('read_mail'), labelled('read_file'), labelled('send_email'));
+const labelledRead = (dataClass, more = {}) => ({ needsPlan: false, effect: 'read', sideEffects: 'none', dataClasses: [dataClass], ...more });
+const labelledRules = cfg.labels !== true ? {} : {
+  read_customer: labelledRead('customer', { hold: { when: [{ id: 'asked', arg: '/q', op: 'eq', value: 'hold' }], approverRole: 'finance' } }),
+  read_mail: labelledRead('mail'),
+  read_file: labelledRead('file'),
+  send_email: { needsPlan: false, effect: 'send', sideEffects: 'once', hold: { when: [{ id: 'after-customer', session: 'reached', dataClass: 'customer' }], approverRole: 'finance' } },
+};
+const seenSessions = {};
+const detector = cfg.detector !== true ? undefined : {
+  name: 'copies-detector', version: '1',
+  evaluateCall: (ctx) => {
+    seenSessions[ctx.tool.name] = ctx.session ?? null;
+    return { outcome: 'allow', rulesFired: [], scores: {} };
+  },
+  evaluateResponse: (ctx) => ({
+    scores: ctx.tool.name === 'read_customer' ? { injection: 0.9 } : ctx.args.score === undefined ? {} : { [ctx.args.score]: 1 },
+    rulesFired: [],
+  }),
+};
 const rulebook = {
   version: 1,
   ...(cfg.admission === undefined ? {} : { admission: cfg.admission }),
@@ -359,6 +403,7 @@ const rulebook = {
       handlerTimeoutMs: cfg.handlerTimeoutMs,
     },
     note: { needsPlan: false },
+    ...labelledRules,
     ...(cfg.reads !== true ? {} : { read: { needsPlan: true, measure: { arg: '/amount', unit: 'pages' }, sideEffects: 'none', handlerTimeoutMs: 60000 } }),
   },
 };
@@ -366,7 +411,7 @@ const manifestFile = cfg.root + '/manifest-' + generation + '-' + variant + '.js
 const temp = manifestFile + '.' + process.pid;
 writeFileSync(temp, JSON.stringify({
   mcpackManifest: 1, deployment: { id: cfg.deploymentId, generation }, evidence: { profile: cfg.evidenceProfile },
-  hooks: { roleMapping: variant === 'a' ? '1' : '2' }, rulebook,
+  hooks: { roleMapping: variant === 'a' ? '1' : '2', ...(detector === undefined ? {} : { riskEngine: '1' }) }, rulebook,
   tools: tools.map((tool) => manifestToolEntry(tool, upstreamId)),
 }), { mode: 0o600 });
 renameSync(temp, manifestFile);
@@ -374,7 +419,8 @@ const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url
 // 21A-fix1: c2 with c1 retired, for a content-key switch.
 const [activePrincipal, ...retiredPrincipal] = (tweak.principalKeys ?? ['p1']).map((id) => keyOf(id).active);
 const principalKeys = { active: activePrincipal, ...(retiredPrincipal.length > 0 ? { retired: retiredPrincipal } : {}) };
-const contentKeys = tweak.contentKey === 'c2' ? { active: keyOf('c2').active, retired: [keyOf('c1').active] } : keyOf('c1');
+const contentKeys = tweak.contentKey === undefined ? keyOf('c1')
+  : { active: keyOf(tweak.contentKey).active, retired: (tweak.contentKey === 'c3' ? ['c2', 'c1'] : ['c1']).map((id) => keyOf(id).active) };
 const principal = (subject) => Object.freeze({ kind: 'verified', issuer: 'copies', subject, tenant: 'local', delegation: Object.freeze([]), scopes: Object.freeze([]), quotaKey: 'copies|' + subject, userKey: 'copies|' + subject });
 // Each flush's moments (ready to wait, lock taken, lock released) as epoch ms: comparable across copies (MC-5).
 const stamps = [];
@@ -461,7 +507,8 @@ try {
     {
       roles: { agent: { tools: '*' }, finance: { tools: '*' }, ops: { tools: '*' } },
       ...(identity === undefined ? { defaultRole: 'agent' } : { identity }),
-      roleMapping: (p) => (p.subject.startsWith('fin') ? 'finance' : p.subject.startsWith('op') ? 'ops' : undefined),
+      roleMapping: (p) => (p.subject.startsWith('fin') ? 'finance' : p.subject.startsWith('op') ? 'ops' : p.subject.startsWith('agent') ? 'agent' : undefined),
+      ...(detector === undefined ? {} : { riskEngine: detector }),
       keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: contentKeys, webhook: keyOf('w1'), principal: principalKeys },
       manifest: { file: manifestFile, hash: loadManifest(manifestFile).hash },
       journal: { dir: cfg.journalDir, fsyncProbe: cfg.fsyncProbe, durableWaitTimeoutMs: tweak.durableWaitTimeoutMs ?? cfg.durableWaitTimeoutMs },
@@ -494,6 +541,23 @@ try {
 }
 const caller = started.stdioPrincipal;
 const store = started.journal.store();
+// 21C: how many commits that write a session or expect its version haven't been answered yet (a test's signal that a copy has read
+// and queued).
+let sessionBatches = 0;
+if (cfg.labels === true) {
+  const commit = store.commit;
+  Object.assign(store, {
+    commit: async (batch, opts) => {
+      const counted = [...Object.keys(batch.expect ?? {}), ...Object.keys(batch.put ?? {})].some((key) => key.startsWith('session/'));
+      if (counted) sessionBatches += 1;
+      try {
+        return await commit(batch, opts);
+      } finally {
+        if (counted) sessionBatches -= 1;
+      }
+    },
+  });
+}
 const content = started.keys.content;
 const signal = new AbortController().signal;
 const text = (result) => (result.content ?? []).map((c) => c.text ?? '').join('');
@@ -587,12 +651,36 @@ const ops = {
     );
   },
   holdKey: async ({ holdId }) => holdKeyOf(content, holdId),
+  windows: async ({ n, from = 0 }) => {
+    const value = { v: 1, buckets: [[started.gate.now(), 1, 5]], windowSeconds: 86400 };
+    const name = (i) => 'usage/hmac-sha384:' + content.active.id + ':' + (from + i).toString(16).padStart(96, '0');
+    for (let i = 0; i < n; i += 4000) {
+      const put = Object.fromEntries(Array.from({ length: Math.min(4000, n - i) }, (_, j) => [name(i + j), value]));
+      const done = await store.commit({ put });
+      if (!done.ok) throw new Error('windows: ' + done.conflict);
+    }
+    return n;
+  },
   joinSession: async ({ person }) => {
     const { joinSession, readSession, sessionNames } = await load('session/store.js');
     const read = await readSession(store, sessionNames(started.keys.principal, person), started.gate);
     return store.commit({ expect: read.versions, put: joinSession(read, { tool: 'tip', classes: [] }).put });
   },
   planKey: async ({ handle }) => planKeyOf(content, handle),
+  callFor: async ({ agent, userKey, tool, args }) => {
+    const result = await started.gate.callTool(Object.freeze({ ...principal(agent), userKey }), tool, args, signal);
+    return { isError: result.isError === true, text: text(result) };
+  },
+  session: async ({ userKey }) => {
+    const { readSession, sessionNames } = await load('session/store.js');
+    return (await readSession(store, sessionNames(started.keys.principal, userKey), started.gate)).record ?? null;
+  },
+  sessionBatches: async () => sessionBatches,
+  seen: async ({ tool }) => seenSessions[tool] ?? null,
+  records: async () => {
+    await store.catchUp();
+    return (await store.readAfter(0, { limit: 1000000 })).flatMap((r) => (r.kind === 'evidence' ? [r.record] : []));
+  },
   catchUp: () => store.catchUp(),
   runsIdle: () => started.gate.runsIdle(),
   metrics: async () => started.handle.metrics().journal,
@@ -676,12 +764,13 @@ const ops = {
   // 19-15 (T-M4): compact now, as the compaction duty would once a trigger is due (no checkpoint store wait).
   // 19-15 option B: with waitRecords, the draft is followed by a wait until other copies appended that many records
   // (the delta folded in under the lock); answers the heads at the draft and under the lock.
-  compact: async ({ waitRecords, killAt: at, checkpoints = false } = {}) => {
+  compact: async ({ waitRecords, killAt: at, torn: half = false, checkpoints = false } = {}) => {
     let draftHead = null;
     const afterDraft = async () => {
       draftHead = store.headSeq;
       changes = [];
       killAt = at ?? null;
+      torn = half;
       const end = Date.now() + 15000;
       while (store.headSeq < draftHead + (waitRecords ?? 0) && Date.now() < end) {
         await store.catchUp();
@@ -709,12 +798,19 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   const { id, op, ...args } = JSON.parse(line);
   try {
     const value = await ops[op](args);
+    if (args.die === true) {
+      // Nothing the copy has queued but not written gets out after this.
+      writeSync(1, JSON.stringify({ id, ok: true, value }) + '\n');
+      process.kill(process.pid, 'SIGKILL');
+      return;
+    }
     send({ id, ok: true, value: value ?? null });
     if (op === 'close') process.exit(0);
   } catch (error) {
     send({ id, ok: false, error: String(error?.message ?? error) });
   }
 });
+killAt = null;
 send({ ready: true, writer: store.writerNumber, pid: process.pid });
 `;
 
@@ -855,7 +951,7 @@ function writeScripts(root: string): { readonly copy: string; readonly helper: s
 export function copyDeployment(root: string, options: CopyOptions = {}): CopyDeployment {
   if (!existsSync(join(DIST, 'serve.js'))) throw new Error('copy-runner: no dist/ build; run npm run build first.');
   const scripts = writeScripts(root);
-  const keys = Object.fromEntries(['r1', 's1', 'c1', 'c2', 'w1', 'p1', 'p2'].map((id) => [id, randomBytes(32).toString('base64url')]));
+  const keys = Object.fromEntries(['r1', 's1', 'c1', 'c2', 'c3', 'w1', 'p1', 'p2'].map((id) => [id, randomBytes(32).toString('base64url')]));
   const journalDir = join(root, 'journal');
   // 19-12: the approver's token file, private (mode 600).
   const tokenFile = options.approverToken === true ? join(root, 'approver.token') : undefined;
@@ -883,6 +979,8 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
       admission: options.admission,
       switchWaitMs: options.switchWaitMs,
       reads: options.reads,
+      labels: options.labels,
+      detector: options.detector,
       slowMs: options.slowMs ?? 0,
     }),
   );
@@ -925,6 +1023,21 @@ export function journalVerify(journalDir: string, checkpoints?: string): Promise
       resolve({ code: err === null ? 0 : Number(err.code), json: stdout.trim() === '' ? {} : (JSON.parse(stdout) as Record<string, unknown>), stderr });
     });
   });
+}
+
+/**
+ * The batches a journal has gained since it was `before`, by their headers; throws when it no longer begins with those
+ * bytes. While a copy lives, a test can't ask for the same file: the copy writes on its own (the drain's position, about
+ * a second after a call). It can ask who wrote what came after.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function writtenSince(path: string, before: Uint8Array): { readonly format: number; readonly writer: number }[] {
+  const raw = readFileSync(path);
+  if (!raw.subarray(0, before.length).equals(before)) throw new Error(`copy-runner: the journal's first ${before.length} bytes have changed`);
+  const out: { format: number; writer: number }[] = [];
+  for (let at = before.length; at < raw.length; at += 44 + raw.readUInt32LE(at + 24)) out.push({ format: raw.readUInt16LE(at + 4), writer: raw.readUInt32LE(at + 8) });
+  return out;
 }
 
 /**
@@ -1030,7 +1143,7 @@ export class CopyProcess {
     const proc = new CopyProcess(child);
     const lines = createInterface({ input: child.stdout });
     await new Promise<void>((resolve, reject) => {
-      const early = (): void => reject(new Error(`copy-runner: the child exited before it was ready:\n${proc.#stderr}`));
+      const early = (_code: number | null, by: NodeJS.Signals | null): void => reject(new Error(`copy-runner: the child exited before it was ready:\n${proc.#stderr}${by === null ? '' : `(${by})`}`));
       child.once('exit', early);
       lines.on('line', (line) => {
         let message: { ready?: true; writer?: number; pid?: number; id?: number; ok?: boolean; value?: unknown; error?: string };

@@ -580,7 +580,7 @@ The hook runs once, before the first try to record the answer. Its context is th
 
 ### 3.6 Sessions **[PUBLIC, STABLE]**
 
-**One session per person** (`userKey`, §2), shared by every agent, client and copy that acts for them. It is in use when the rulebook labels tools with data classes or has a session condition, or when the engine has `evaluateResponse`. Otherwise nothing is read, written or built, and `ctx.session` is absent.
+**One session per person** (`userKey`, §2), shared by every agent, client and copy of one deployment that acts for them. It is in use when the rulebook labels tools with data classes or has a session condition, or when the engine has `evaluateResponse`. Otherwise nothing is read, written or built, and `ctx.session` is absent.
 
 <!-- contract -->
 ```ts
@@ -639,9 +639,9 @@ export interface SessionView {
 
 For a tool with `sideEffects: 'none'`, from the second sentence on: `This tool changes nothing, so you can call it again later. (decision <id>)`
 
-**Runs on approval** are judged with the session as it is then, so an approval can end because the person's session got worse while it waited. An operator's run again (`redispatch`, §6) is judged the same way and counts what its own earlier run added, so a rule on a data class that the tool itself reaches can refuse it (`rules_changed`): settle the dead letter, and let the agent call again.
+**Runs on approval** are judged with the session as it is then, so an approval can end because the person's session got worse while it waited. An operator's run again (`redispatch`, §6) is judged the same way and counts what its own earlier run added, so a rule on a data class that the tool itself reaches can refuse it (`rules_changed`): settle the dead letter. The agent's next call meets the same rule: with the rule in `hold.when` it is held and runs once approved, with `denyIf` it is refused until the session ends.
 
-**Calls at the same moment.** A direct call is judged before its tool joins. So two direct calls of one person at the same moment can both run, even when each tool's rule refuses it once the other has run; so can a direct call beside a run on approval. What a rule must keep apart for certain needs an approval on both tools: a run on approval starts only while the session is as its checks read it.
+**Calls at the same moment.** A direct call is judged before its tool joins. So two direct calls of one person at the same moment can both run, even when each tool's rule refuses it once the other has run; so can a direct call beside a run on approval. What a rule must keep apart for certain needs a hold on both tools that doesn't depend on the session, beside the session rule: a run on approval starts only while the session is as its checks read it.
 
 **Groups of agents [DOCUMENTED].** Give each agent its own identity, so each has its own role, and give the agents of one job or owner one `userKey` through a person resolver, so that what one reads and another sends is one session. The cost: one agent's unchecked answer or high score counts for the whole group. Agents with different `userKey`s share nothing.
 
@@ -1136,7 +1136,7 @@ Stage 7 runs the built-in rule engine and then the configured `riskEngine`. Eith
 - **A second lock.** A run on approval or a re-dispatch compares the hold's binding just before its policy hash, and is refused `upstream_changed` (rule `hold.upstream_changed`) when they differ. A dead letter keeps its binding: it can be settled at any time, and run again only on the upstream it was made for. A call under a plan with another binding is refused with the hint for an expired plan (rule `plan.upstream_changed`).
 - **A start that can't end an item is refused,** and so is one that reads a newer generation while it ends them. A hold, or a plan ended without a record, whose batch was already waiting for the write lock when the newer generation's record landed can still end; that only refuses an approval, never allows one.
 
-**Journal format 2.** Every batch a 21A copy writes is journal format 2; a build that doesn't know it refuses the file at start, naming the format, and its writes fail at the catch-up. 21A reads formats 1 and 2.
+**Journal format 3.** Every batch a copy writes is journal format 3 (format 2 until then; changed on 2026-12-29 with the board's approval); a build that doesn't know it refuses the file at start, naming the format, and its writes fail at the catch-up. MCPack reads formats 1, 2 and 3.
 
 ## 7. The approver API and listener
 
@@ -1410,7 +1410,7 @@ export interface MetaEvidence {
 /** A decision about someone's request. */
 export type CallerEvidenceRecord = EvidenceBase & {
   readonly phase: CallerEvidencePhase;
-  /** Pseudonymous: HMAC of the caller's quota key under the principal key, `hmac-sha384:<principal key ID>:<hex>`. */
+  /** Pseudonymous: HMAC of the caller's quota key under the principal key, `hmac-sha384:<principal key ID>:<hex>`. When a hold's caller can't be named under the active principal key (its request was gone or unreadable when the key changed), `principalKey` is the HMAC under that key of the pseudonym stored with the hold, and `rulesFired` has `caller.pseudonym_replaced` (docs/contracts.md §9.2; changed on 2026-12-29 with the board's approval). */
   readonly principalKey: KeyedDigest;
   /** The caller's role when decided, at most `PERSISTED_LIMITS.roleBytes` (64) bytes; null = no role. On `approval` and `dead_letter` records, the role of the hold's caller as stored with the hold; the approver's is `approval.approverRole`. */
   readonly role: string | null;
@@ -1557,7 +1557,7 @@ The rules for those late results are §6.3.
 - **A run on approval:** `completed`, `allow`, with `hold.failed` and `call.not_sent`.
 - **A tool without a rulebook entry, and every tool in watch mode:** `completed`, `allow`, with `call.not_sent`.
 
-`principalKey` is the HMAC of the caller's quota key (§2.2) under the principal key.
+`principalKey` is the HMAC of the caller's quota key (§2.2) under the principal key. When a hold's caller can't be named under the active principal key (its request was gone or unreadable when the key changed), `principalKey` is the HMAC under that key of the pseudonym stored with the hold, and `rulesFired` has `caller.pseudonym_replaced`. (Changed on 2026-12-29 with the board's approval.)
 
 ### 9.3 The `toolError` flag **[PROVISIONAL]**
 

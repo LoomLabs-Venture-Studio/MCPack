@@ -27,7 +27,7 @@ import { createFileStateStore, JOURNAL_FILE } from '../src/journal/file-store.js
 import type { FileStateStore } from '../src/journal/file-store.js';
 import { createFileOps, nodeRawFs } from '../src/journal/fileops.js';
 import type { RawFs } from '../src/journal/fileops.js';
-import { decodeHeader, HEADER_BYTES } from '../src/journal/format.js';
+import { decodeHeader, FORMAT_VERSION, HEADER_BYTES } from '../src/journal/format.js';
 import { JournalDamagedError } from '../src/journal/recover.js';
 import { runMcpackCli } from '../src/journal/tool.js';
 import { createGateClock } from '../src/state/memory-store.js';
@@ -695,7 +695,7 @@ describe('a kept file away, damaged or unreadable when its evidence is due', () 
     const batches = batchesOf(bytes);
     expect(batches.length).toBeGreaterThan(1);
     expect(Buffer.from(batches[0]!).includes('"mcpack/sink"')).toBe(false);
-    writeFileSync(pathOf(h), Buffer.concat([batches[0]!, withHeader(batches[1]!, { format: 3 })]));
+    writeFileSync(pathOf(h), Buffer.concat([batches[0]!, withHeader(batches[1]!, { format: FORMAT_VERSION + 1 })]));
 
     await other.catchUp();
     expect(other.journalMetrics().state).toBe('failed');

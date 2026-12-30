@@ -137,6 +137,11 @@ export const commitUnresolved = (conflict: string): boolean => conflict === 'dur
  */
 export const decisionUnavailable = (conflict: string): boolean => commitUnresolved(conflict) || neverWrittenRule(conflict) !== undefined;
 
+/** The conflicts that say a batch can't be written as it is: what is in it is wrong or too large, so the same batch gets the same answer. */
+const REFUSED_FOR_GOOD = ['record_invalid', 'record_too_large', 'batch_too_large'] as const;
+export type RefusedForGood = (typeof REFUSED_FOR_GOOD)[number];
+export const refusedForGood = (conflict: string): conflict is RefusedForGood => (REFUSED_FOR_GOOD as readonly string[]).includes(conflict);
+
 /** A store's rejection as a conflict name: the journal's failed state, or any other error. */
 export const rejectionConflict = (error: unknown): string => (error instanceof JournalFailedError ? 'journal_failed' : 'error');
 

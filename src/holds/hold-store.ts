@@ -67,7 +67,7 @@ import { ephemeralKeyRing, retiredRing } from '../keys/provider.js';
 import { CARRIED_KEY } from '../journal/chain.js';
 import { carriedIds } from '../journal/compaction.js';
 import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
-import { HOLD_ID_PREFIX, holdKeyOf, planHoldEvent, principalDigest } from '../plans/plan-store.js';
+import { HOLD_ID_PREFIX, holdKeyOf, planHoldEvent, principalDigest, recordedCaller } from '../plans/plan-store.js';
 import type { PlanHoldRecord } from '../plans/plan-store.js';
 import { buildCallerEvidence, buildHoldEvent, evidenceKey, fitRecord, toolRefOf, withRecords } from '../state/records.js';
 import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, Facts, HoldEvent, HoldStatus, ReadOptions, StateStore } from '../state/store.js';
@@ -780,19 +780,33 @@ export interface SweepOptions {
 }
 
 /**
+ * Which stored holds a read by ID can find, by their store keys: those named under the active content key, and those a
+ * key change carried (19-15; ADR-004 decision 9, RT-16). Any other was final when its key was retired: nobody can read,
+ * run or settle it, and the journal takes no change of it, only its deletion. A carried hold whose old key isn't loaded
+ * counts too: it is found again once that key is.
+ */
+async function findableHolds(store: StateStore, ring: LoadedKeyRing): Promise<(key: string) => boolean> {
+  const active = `hold/hmac-${DEFAULT_HASH_ALG}:${ring.active.id}:`;
+  const carried = carriedIds((await store.get(CARRIED_KEY))?.value);
+  return (key) => key.startsWith(active) || carried.has(key);
+}
+
+/**
  * Lower the stored answers at a clock reset (21C contracts §6.4), before any session: one that could be collected for
  * more than 24 hours after the request's time can be collected until then, so that it doesn't outlive its session. One
  * that had ended at the old mark doesn't come back: the sweep at that mark deleted it, and if it couldn't, this does.
  * One that this reset has lowered already only looks ended there; a later request with an earlier time lowers it again.
+ * A hold that no read finds ({@link findableHolds}) is left alone: nobody can collect its answer.
  *
  * @since v2.0 (Phase 21)
  */
-export async function lowerAnswers(store: StateStore, { mark, to }: ClockLowering, guard: ResetGuard): Promise<void> {
+export async function lowerAnswers(store: StateStore, ring: LoadedKeyRing, { mark, to }: ClockLowering, guard: ResetGuard): Promise<void> {
   const last = to + RESULT_RETENTION_MS;
   const changes: Change[] = [];
+  const findable = await findableHolds(store, ring);
   for await (const [key, { value, version }] of store.scan('hold/', { fresh: true })) {
     const hold = value as CallHoldRecord | PlanHoldRecord;
-    if (hold.kind !== 'call' || hold.resultUntil === undefined) continue;
+    if (hold.kind !== 'call' || hold.resultUntil === undefined || !findable(key)) continue;
     const result = await store.get(resultKeyOf(key));
     if (result === undefined) continue;
     if (hold.resultUntil <= mark && hold.reset !== mark) {
@@ -1051,12 +1065,11 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       phase,
       decisionId: `${decisionId}.${phase}`,
       // The hold keeps the caller's keyed digest and role, as every evidence record about it carries them.
-      principalKey: record.principalKey,
+      ...recordedCaller(principalKey(), record.principalKey, [rule, ...also]),
       role: record.callerRole ?? null,
       ...toolRefOf(opts.contentKey(), record.tool),
       argHash: fittingArgHash(opts.contentKey(), record.contentHash, DEFAULT_HASH_ALG),
       outcome: phase === 'expired' || phase === 'dead_letter' ? 'deny' : 'allow',
-      rulesFired: [rule, ...also],
       ...(scores === undefined ? {} : { scores }),
       planId: record.planId,
       holdId,
@@ -1088,16 +1101,16 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
   /**
    * A hold by its ID: under the active content key, else, for a dead letter a
    * content-key switch carried (19-15; ADR-004 decision 9, RT-16), under the
-   * retired key it was made under. Only carried holds are found that way.
+   * retired key it was made under. Only carried holds are found that way ({@link findableHolds}).
    */
   const readById = async (holdId: string, o?: ReadOptions): Promise<ReadHold | undefined> => {
     const ring = opts.contentKey();
     const found = await readByKey(holdKeyOf(ring, holdId), o);
     if (found !== undefined || ring.retired.length === 0) return found;
-    const carried = carriedIds((await store.get(CARRIED_KEY))?.value);
+    const findable = await findableHolds(store, ring);
     for (const retired of ring.retired) {
       const key = holdKeyOf(retiredRing(ring, retired.id)!, holdId);
-      if (carried.has(key)) return readByKey(key, o);
+      if (findable(key)) return readByKey(key, o);
     }
     return undefined;
   };
@@ -1261,12 +1274,11 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           ts: now,
           phase: 'expired',
           decisionId: `${decisionId}.expired`,
-          principalKey: record.principalKey,
+          ...recordedCaller(principalKey(), record.principalKey, [reason === undefined ? 'hold.expired' : reason === 'legacy' ? 'plan.legacy' : 'plan.upstream_changed']),
           role: record.callerRole ?? null,
           tool: record.tool,
           argHash: fittingArgHash(opts.contentKey(), record.contentHash, DEFAULT_HASH_ALG),
           outcome: 'deny',
-          rulesFired: [reason === undefined ? 'hold.expired' : reason === 'legacy' ? 'plan.legacy' : 'plan.upstream_changed'],
           planId: record.planId,
           holdId,
           policyHash: record.policyHash,

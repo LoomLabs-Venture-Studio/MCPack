@@ -60,7 +60,7 @@ The journal is a sequence of **batches**. A batch is valid only as a whole. All 
 | Offset | Bytes | Field | Rule |
 |---|---|---|---|
 | 0 | 4 | `magic` | ASCII `MCJ1` |
-| 4 | 2 | `format` | `1` |
+| 4 | 2 | `format` | `3`; `1` and `2` are read (changed on 2026-12-29 with the board's approval) |
 | 6 | 2 | `flags` | `0` (reserved; anything else is damage) |
 | 8 | 4 | `writer` | The writer number of the copy that wrote the batch (its `writer` record, §2.3) |
 | 12 | 8 | `firstSeq` | Sequence number of the batch's first record; at most 2^53 − 1 |
@@ -70,7 +70,7 @@ The journal is a sequence of **batches**. A batch is valid only as a whole. All 
 | 36 | 4 | `payloadCrc` | Checksum of the payload (§2.5) |
 | 40 | 4 | `headerCrc` | Checksum of bytes 0–39, so a torn header can't be mistaken for a length |
 
-The **payload** is `count` frames. Each frame is a 4-byte length (at most 17,408 bytes: the 16 KiB record limit plus room for the chain fields) followed by that many bytes of UTF-8 JSON in canonical form (§2.4). Frame *i* has sequence number `firstSeq + i`. Sequence numbers are contiguous across the file, and across compaction (a snapshot continues the numbering).
+The **payload** is `count` frames. Each frame is a 4-byte length (at most 17,408 bytes: the 16 KiB record limit plus room for the chain fields) followed by that many bytes of UTF-8 JSON in canonical form (§2.4). One record may be longer, and only in a format 3 batch: the state record `mcpack/carried` (§5.5), as long as its batch allows. Any other longer frame is damage. (Changed on 2026-12-29 with the board's approval.) Frame *i* has sequence number `firstSeq + i`. Sequence numbers are contiguous across the file, and across compaction (a snapshot continues the numbering).
 
 ### 2.2 What ADR-001 asked for, and what changed
 
@@ -188,6 +188,7 @@ type ToolRef =
   | { readonly tool: null; readonly toolBytes?: never; readonly phase: 'denied' };  // refused before the message was parsed (raw scan)
 ```
 
+- **`principalKey`.** When a hold's caller can't be named under the active principal key (its request was gone or unreadable when the key changed), `principalKey` is the HMAC under that key of the pseudonym stored with the hold, and `rulesFired` has `caller.pseudonym_replaced`. (Changed on 2026-12-29 with the board's approval.)
 - **`role`** on `approval` and `dead_letter` records is the role of the hold's caller, as stored with the hold. The approver's role is in `approval.approverRole`.
 - **What the evidence profile changes** (from the manifest, §5):
   - `minimal`: `facts: null`, no `args`.
@@ -321,7 +322,7 @@ The config names the file **and its expected hash**; the gate refuses to start o
 
 ### 5.5 Running windows across a content-key switch (Q5 (a)) **[INTERNAL]**, behaviour **[DOCUMENTED]**
 
-At a content-key switch, every live rolling-cap window, cumulative usage window and admission counter is listed in the switch batch's `carried` state record, by key and with the window's end. These records keep their old-key tags until their windows end, a second listed exception next to carried dead letters (ADR-004 decision 9). Reads add old and new counters. The retired content key is kept, for these reads only, until the last listed window ends; then the next compaction drops the entries.
+At a content-key switch, every live rolling-cap window, cumulative usage window and admission counter is listed in the switch batch's `carried` state record, by key and with the hash setting (method and key IDs) it was made under; the window's end isn't on the list, the window's own record tells it. The list may be as long as its batch allows (§2.1), about 22,000 names with short key IDs; one that is longer is refused before anything is closed. (Changed on 2026-12-29 with the board's approval.) These records keep their old-key tags until their windows end, a second listed exception next to carried dead letters (ADR-004 decision 9). Reads add old and new counters. The retired content key is kept, for these reads only, until the last listed window ends; then the next compaction drops the entries.
 
 ### 5.6 `mcpack manifest hash` / `check` (§9)
 

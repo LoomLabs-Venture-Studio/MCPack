@@ -25,7 +25,7 @@ import { catchUpFailedLine, createFileStateStore, JOURNAL_FILE, OTHERS_ACTIVE_MS
 import type { FileStateStore, FileStoreOptions, WriterIdentity } from '../src/journal/file-store.js';
 import { createFileOps, JournalFailedError } from '../src/journal/fileops.js';
 import type { FileOps } from '../src/journal/fileops.js';
-import { decodeRecord, encodeBatch, encodeRecord } from '../src/journal/format.js';
+import { decodeRecord, encodeBatch, encodeRecord, FORMAT_VERSION } from '../src/journal/format.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import { openJournalLocks, probeChildEnv, probeExclusiveInChild } from '../src/journal/locks.js';
 import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
@@ -484,7 +484,7 @@ describe('catch-up puts a copy in the failed state', () => {
     return withHeader(bytes, { format });
   };
   const newerText = (format: number): string =>
-    `MCPack: the journal was written by a newer version of MCPack (format ${format}); this version reads formats 1 and 2. Upgrade this copy or stop it.`;
+    `MCPack: the journal was written by a newer version of MCPack (format ${format}); this version reads formats 1, 2 and 3. Upgrade this copy or stop it.`;
   const codeOf = async (work: Promise<unknown>): Promise<string> => ((await work.catch((e: unknown) => e)) as JournalFailedError).failure.code;
 
   it('21A-02, 22-14: a batch of a newer format stops the copy where it is met, in an unlocked read or under the lock, with the startup text in one line; nothing is written after it', async () => {
@@ -493,7 +493,7 @@ describe('catch-up puts a copy in the failed state', () => {
     const b = await s.open();
     b.locks.paused = true;
     expect(await a.store.commit({ put: { k: 1 } })).toEqual(OK);
-    // Every batch the store wrote is format 2.
+    // Every batch the store wrote is format 3.
     const raw = readFileSync(s.path);
     let at = 0;
     const formats: number[] = [];
@@ -502,24 +502,24 @@ describe('catch-up puts a copy in the failed state', () => {
       at += 44 + raw.readUInt32LE(at + 24);
     }
     expect(formats.length).toBeGreaterThan(0);
-    expect(new Set(formats)).toEqual(new Set([2]));
+    expect(new Set(formats)).toEqual(new Set([3]));
     // B queues a write, which waits for the lock; then a newer MCPack's batch is appended by another process.
     const queued = b.store.commitQueued({ put: { z: 1 } });
     expect(await queued.queued).toEqual(OK);
     await vi.waitFor(() => expect(b.locks.pausedTries).toBeGreaterThan(0));
-    const newer = await nextBatch(s.path, 3);
+    const newer = await nextBatch(s.path, 4);
     appendFileSync(s.path, newer);
     const before = { bytes: readFileSync(s.path), mtime: statSync(s.path).mtimeMs };
 
     // A meets it in an unlocked read: stopped there, not at its next write.
     expect((await a.store.get('k', { fresh: true }))?.value).toBe(1);
     expect(a.store.journalMetrics().state).toBe('failed');
-    expect(a.logs).toEqual([catchUpFailedLine(a.store.writerNumber, newerText(3))]);
+    expect(a.logs).toEqual([catchUpFailedLine(a.store.writerNumber, newerText(4))]);
     await vi.waitFor(() => expect(a.locks.held('write')).toBe('exclusive'));
     // Every later write is refused with that reason, and nothing is said again.
     const error = await a.store.commit({ put: { z: 1 } }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(JournalFailedError);
-    expect((error as JournalFailedError).failure).toMatchObject({ code: 'JOURNAL_NEWER_FORMAT', message: newerText(3) });
+    expect((error as JournalFailedError).failure).toMatchObject({ code: 'JOURNAL_NEWER_FORMAT', message: newerText(4) });
     await a.store.catchUp();
     expect(await a.store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toEqual({ done: false, reason: 'unavailable' });
     expect(a.logs).toHaveLength(1);
@@ -529,17 +529,17 @@ describe('catch-up puts a copy in the failed state', () => {
     b.locks.paused = false;
     expect(await codeOf(queued.durable)).toBe('JOURNAL_NEWER_FORMAT');
     expect(b.store.journalMetrics().state).toBe('failed');
-    expect(b.logs).toEqual([catchUpFailedLine(b.store.writerNumber, newerText(3))]);
+    expect(b.logs).toEqual([catchUpFailedLine(b.store.writerNumber, newerText(4))]);
     await b.store.close();
 
     // The file is as the newer copy left it, and a copy that starts now refuses with the same text.
-    await expect(s.open()).rejects.toThrow(newerText(3));
+    await expect(s.open()).rejects.toThrow(newerText(4));
     expect(readFileSync(s.path)).toEqual(before.bytes);
     expect(statSync(s.path).mtimeMs).toBe(before.mtime);
     expect(existsSync(join(s.dir, 'quarantine')) ? readdirSync(join(s.dir, 'quarantine')) : []).toEqual([]);
   });
 
-  it('22-14: a batch still being written never stops an unlocked read: a format-1 or format-2 batch cut anywhere in its header or its payload, or a newer header before its last byte; from that byte on the newer one stops it', async () => {
+  it('22-14: a batch still being written never stops an unlocked read: a format-1, format-2 or format-3 batch cut anywhere in its header or its payload, or a newer header before its last byte; from that byte on the newer one stops it', async () => {
     const s = await shared();
     const a = await s.open();
     expect(await a.store.commit({ put: { k: 1 } })).toEqual(OK);
@@ -550,7 +550,7 @@ describe('catch-up puts a copy in the failed state', () => {
       appendFileSync(s.path, Buffer.concat([batch.subarray(0, n), Buffer.alloc(nul)]));
       return (await a.store.get('k', { fresh: true }))?.value;
     };
-    for (const format of [1, 2]) {
+    for (const format of [1, 2, 3]) {
       const batch = await nextBatch(s.path, format);
       // The padding never completes the batch: its last byte is the end of a record's JSON.
       expect(batch.at(-1)).not.toBe(0);
@@ -561,7 +561,7 @@ describe('catch-up puts a copy in the failed state', () => {
       }
       truncateSync(s.path, size);
     }
-    const newer = await nextBatch(s.path, 3);
+    const newer = await nextBatch(s.path, 4);
     // A header's last bytes are of its checksum, so they can be NUL (about 1 batch in 256): one batch here always ends so.
     let endsInNul = newer;
     for (let time = 1n; endsInNul[43] !== 0; time += 1n) endsInNul = withHeader(newer, { time });
@@ -581,7 +581,7 @@ describe('catch-up puts a copy in the failed state', () => {
     // The whole header is enough: its payload may still be on its way.
     await showing(newer, 44);
     expect(a.store.journalMetrics().state).toBe('failed');
-    expect(a.logs).toEqual([catchUpFailedLine(a.store.writerNumber, newerText(3))]);
+    expect(a.logs).toEqual([catchUpFailedLine(a.store.writerNumber, newerText(4))]);
   }, 30_000);
 
   it('22-14: older formats stop nothing: a format-1 batch, and then a format-2 one, are read', async () => {
@@ -603,7 +603,7 @@ describe('catch-up puts a copy in the failed state', () => {
     const batches: Uint8Array[] = [];
     for (let at = 0; at < raw.length; ) {
       const end = at + 44 + raw.readUInt32LE(at + 24);
-      batches.push(withHeader(raw.subarray(at, end), { format: 3 }));
+      batches.push(withHeader(raw.subarray(at, end), { format: FORMAT_VERSION + 1 }));
       at = end;
     }
     writeFileSync(`${s.path}.new`, Buffer.concat(batches));
@@ -611,7 +611,7 @@ describe('catch-up puts a copy in the failed state', () => {
     const seen: string[] = [];
     for await (const [key] of a.store.scan('', { fresh: true })) seen.push(key);
     expect(a.store.journalMetrics().state).toBe('failed');
-    expect(a.logs).toEqual([catchUpFailedLine(a.store.writerNumber, newerText(3))]);
+    expect(a.logs).toEqual([catchUpFailedLine(a.store.writerNumber, newerText(4))]);
     // Not an empty deployment: what it read before the new file is still there.
     expect(seen).toEqual(expect.arrayContaining(['k', 'm']));
     expect(await codeOf(a.store.commit({ put: { z: 1 } }))).toBe('JOURNAL_NEWER_FORMAT');
@@ -634,7 +634,7 @@ describe('catch-up puts a copy in the failed state', () => {
       const late = sampleEvidence('dec_late');
       expect(await b.store.commit(withRecords({ put: { after: 1 } }, { evidence: [late] }))).toEqual(OK);
       const size = statSync(s.path).size;
-      appendFileSync(s.path, await nextBatch(s.path, 3));
+      appendFileSync(s.path, await nextBatch(s.path, 4));
 
       a.locks.paused = false;
       if (queued === undefined) await a.store.catchUp();
@@ -675,7 +675,7 @@ describe('catch-up puts a copy in the failed state', () => {
         const size = statSync(s.path).size;
         const next = await nextBatch(s.path, 2, 2, stop === 'a batch in its own name' ? a.store.writerNumber! : 99);
         if (stop === 'a damaged batch') appendFileSync(s.path, Buffer.concat([next, next]));
-        else if (stop === 'a newer first batch') writeFileSync(s.path, withHeader(readFileSync(s.path), { format: 3 }));
+        else if (stop === 'a newer first batch') writeFileSync(s.path, withHeader(readFileSync(s.path), { format: FORMAT_VERSION + 1 }));
         else appendFileSync(s.path, next);
         if (stop === 'a disk error') failing = size;
 
@@ -747,7 +747,7 @@ describe('catch-up puts a copy in the failed state', () => {
     const compaction = b.store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} });
     await vi.waitFor(() => expect(b.locks.pausedTries).toBeGreaterThan(0));
     size = statSync(s.path).size;
-    appendFileSync(s.path, await nextBatch(s.path, 3));
+    appendFileSync(s.path, await nextBatch(s.path, 4));
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     let armed = true;
@@ -766,7 +766,7 @@ describe('catch-up puts a copy in the failed state', () => {
     await fresh;
     expect(await compaction).toEqual({ done: false, reason: 'unavailable' });
     expect(b.store.journalMetrics().state).toBe('failed');
-    expect(lines).toEqual([catchUpFailedLine(b.store.writerNumber, newerText(3))]);
+    expect(lines).toEqual([catchUpFailedLine(b.store.writerNumber, newerText(4))]);
     expect(statSync(s.path)).toMatchObject({ ino, size });
     expect(b.locks.held('write')).toBe('exclusive');
   });

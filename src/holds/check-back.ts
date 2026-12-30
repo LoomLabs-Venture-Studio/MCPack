@@ -50,7 +50,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import type { Principal } from '../contracts.js';
 import { filterResultMeta } from '../meta/result.js';
 import { genericRefusal, PLAN_HINT_TEXTS } from '../pipeline/refusals.js';
-import { principalDigest } from '../plans/plan-store.js';
+import { pseudonymsOf } from '../plans/plan-store.js';
 import type { PlanHint } from '../pipeline/refusals.js';
 import { heldResult } from './admit.js';
 import { matchesContentHash, neverSent } from './hold-store.js';
@@ -139,13 +139,14 @@ export interface CheckBackInput {
 export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Promise<CallToolResult> {
   /**
    * The hold, if it is this caller's call hold for this tool, with matching
-   * arguments. `caller` is the keyed digest of the caller's quota key: the
-   * record keeps only that (R1-C-4).
+   * arguments. `callers` are the keyed digests of the caller's quota key: the
+   * record keeps only one of them (R1-C-4), under the principal key of its
+   * time when a change of that key couldn't give it the new one.
    */
-  const own = (input: CheckBackInput, caller: string, found: ReadHold | undefined, now: number): ReadHold | undefined => {
+  const own = (input: CheckBackInput, callers: ReadonlySet<string>, found: ReadHold | undefined, now: number): ReadHold | undefined => {
     if (found === undefined) return undefined;
     const { record } = found;
-    if (record.principalKey !== caller || record.tool !== input.tool) return undefined;
+    if (!callers.has(record.principalKey) || record.tool !== input.tool) return undefined;
     if (record.tombstoneUntil !== undefined && now >= record.tombstoneUntil) return undefined;
     if (input.canonicalArgs === null) return undefined;
     if (
@@ -162,9 +163,9 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
     const now = holds.now();
     // One path for every ID: the keyed digests and the reads, whatever it looks like.
     const id = typeof input.holdId === 'string' ? input.holdId : '';
-    const caller = principalDigest(holds.principalKey(), input.principal);
-    let hold = own(input, caller, await holds.read(id), now);
-    if (hold === undefined) hold = own(input, caller, await holds.read(id, { fresh: true }), now);
+    const callers = pseudonymsOf(holds.principalKey(), input.principal);
+    let hold = own(input, callers, await holds.read(id), now);
+    if (hold === undefined) hold = own(input, callers, await holds.read(id, { fresh: true }), now);
     if (hold === undefined) return genericRefusal(decisionId);
 
     const heldAs = ({ expiresAt }: CallHoldRecord): CallToolResult => heldResult(id, decisionId, expiresAt);
@@ -194,7 +195,7 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
     const result = await resultOf(hold);
     if (result !== undefined) return result;
     try {
-      const onDisk = own(input, caller, await holds.read(id, { onDisk: true }), now);
+      const onDisk = own(input, callers, await holds.read(id, { onDisk: true }), now);
       // Only queued so far, or gone since: as an unknown hold.
       if (onDisk === undefined) return genericRefusal(decisionId);
       hold = onDisk;
