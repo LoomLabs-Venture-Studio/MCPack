@@ -13,8 +13,9 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import { SESSION_IDLE_MS } from '../src/contracts.js';
 import type { CallContext, RiskEngine } from '../src/contracts.js';
 import type { Digest } from '../src/crypto/digest.js';
-import { lowerAnswers, resultKeyOf } from '../src/holds/hold-store.js';
+import { holdKeyOf, lowerAnswers, resultKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
+import { CARRIED_KEY } from '../src/journal/chain.js';
 import { buildSnapshot } from '../src/journal/compaction.js';
 import { CLOCK_RESET_KEY } from '../src/journal/file-store.js';
 import type { ClockResetRequest } from '../src/journal/file-store.js';
@@ -23,6 +24,7 @@ import { runMcpackCli } from '../src/journal/tool.js';
 import { validateRing } from '../src/keys/provider.js';
 import type { LoadedKeyRing } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
+import type { Rulebook } from '../src/rulebook/types.js';
 import { applyClockReset, clockResetRefusal, startAssembled } from '../src/serve.js';
 import type { Assembled, JournalIo, JournalSetup, JournalSlot } from '../src/serve.js';
 import { commitAtReset, createUnreadableSessions, lowerSessions, manySessionsLine, olderSessionKey, SESSION_BATCH, SWEEP_SESSIONS, sweepSessions, unreadableSessionsLine, writeAtReset } from '../src/session/over-time.js';
@@ -36,8 +38,9 @@ import type { GateClock } from '../src/state/memory-store.js';
 import type { CommitBatch, CommitResult, StateStore } from '../src/state/store.js';
 import type { MCPackConfig } from '../src/types.js';
 import { assembleEnforcing } from './support/enforce.js';
-import { ALICE, BOB, journalHome, key, lockTable, ring, startGate, T0 } from './support/journal-gate.js';
-import type { JournalHome } from './support/journal-gate.js';
+import { ALICE, BOB, journalHome, json, key, lockTable, OPS, ring, RULEBOOK, startGate, T0 } from './support/journal-gate.js';
+import type { GateKeys, JournalGate, JournalHome } from './support/journal-gate.js';
+import { separateApprover, separateApproverMapping } from './support/separate-approver.js';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -45,6 +48,9 @@ const DAY = 24 * HOUR;
 const ENDED = T0 + SESSION_IDLE_MS + 60_001;
 const [P1, P2, P3] = [key('p1'), key('p2'), key('p3')] as const;
 const old = ring(P1);
+const C1 = key('c1');
+/** The store key of a hold made under the content key `c1`. */
+const holdAt = (id: string): string => holdKeyOf(ring(C1), id);
 
 const session = (lastActivity: number, names: SessionNames, more: Partial<SessionRecord> = {}): SessionRecord =>
   ({ ...mergeSession(emptySession(names.active.keyCheck, lastActivity), { tool: 'read_customer', classes: ['pii'] }, lastActivity), ...more });
@@ -369,23 +375,38 @@ describe('SS-9: what a clock reset does to one record', () => {
     const hold = (resultUntil: number, more = {}) => ({ kind: 'call', status: 'completed', executions: [], resultUntil, tombstoneUntil: resultUntil + DAY, ...more });
     const holds = { late: hold(mark + HOUR), exact: hold(to + DAY), ended: hold(mark), done: hold(to + DAY, { reset: mark }), noAnswer: hold(mark + HOUR) };
     const near = { mark: to + HOUR, to };
-    await store.commit(put([...Object.entries(holds).map(([id, value]) => [`hold/${id}`, value] as const), ...['late', 'exact', 'ended', 'done'].map((id) => [resultKeyOf(`hold/${id}`), 'sealed'] as const), ['ask', 1]]));
+    await store.commit(put([...Object.entries(holds).map(([id, value]) => [holdAt(id), value] as const), ...['late', 'exact', 'ended', 'done'].map((id) => [resultKeyOf(holdAt(id)), 'sealed'] as const), ['ask', 1]]));
     const guard = { key: 'ask', version: (await store.get('ask'))!.version };
-    await lowerAnswers(store, { mark, to }, guard);
-    const is = async (id: string) => (await store.get<CallHoldRecord>(`hold/${id}`))!.value;
+    await lowerAnswers(store, ring(C1), { mark, to }, guard);
+    const is = async (id: string) => (await store.get<CallHoldRecord>(holdAt(id)))!.value;
     expect(await is('late')).toEqual({ ...holds.late, resultUntil: to + DAY, reset: mark });
     for (const id of ['done', 'noAnswer', 'ended', 'exact'] as const) expect(await is(id)).toEqual(holds[id]);
-    expect(await keysOf(store, 'hold-result/')).toEqual(['done', 'late'].map((id) => resultKeyOf(`hold/${id}`)).sort());
+    expect(await keysOf(store, 'hold-result/')).toEqual(['done', 'late'].map((id) => resultKeyOf(holdAt(id))).sort());
     // A second request with an earlier time lowers the stamped ones again; the same or a later one leaves them.
-    await lowerAnswers(store, { mark, to: to + HOUR }, guard);
+    await lowerAnswers(store, ring(C1), { mark, to: to + HOUR }, guard);
     expect((await is('late')).resultUntil).toBe(to + DAY);
-    await lowerAnswers(store, { mark, to: to - HOUR }, guard);
+    await lowerAnswers(store, ring(C1), { mark, to: to - HOUR }, guard);
     for (const id of ['late', 'done'] as const) expect(await is(id)).toEqual({ ...holds[id], resultUntil: to - HOUR + DAY, reset: mark });
     expect(await keysOf(store, 'hold-result/')).toHaveLength(2);
     // At a mark an hour ahead: the answer that can be collected for exactly 24 hours more is left as it is.
-    await store.commit(put([[resultKeyOf('hold/exact'), 'sealed']]));
-    await lowerAnswers(store, near, guard);
-    expect([await is('exact'), (await store.get(resultKeyOf('hold/exact')))!.value]).toEqual([holds.exact, 'sealed']);
+    await store.commit(put([[resultKeyOf(holdAt('exact')), 'sealed']]));
+    await lowerAnswers(store, ring(C1), near, guard);
+    expect([await is('exact'), (await store.get(resultKeyOf(holdAt('exact'))))!.value]).toEqual([holds.exact, 'sealed']);
+  });
+
+  it('a stored answer under a retired content key: lowered when a key change carried its hold, whether or not that key is loaded; else nobody can collect it, and it is left alone', async () => {
+    const store = createMemoryStateStore();
+    const hold = { kind: 'call', status: 'completed', executions: [], resultUntil: mark + HOUR, tombstoneUntil: mark + DAY };
+    const ids = ['carried', 'behind', 'behind-ended'] as const;
+    const was = { carried: hold, behind: hold, 'behind-ended': { ...hold, resultUntil: mark } };
+    const items = { [holdAt('carried')]: { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' } };
+    const active = holdKeyOf(ring(key('c2')), 'active');
+    await store.commit(put([...ids.flatMap((id) => [[holdAt(id), was[id]], [resultKeyOf(holdAt(id)), 'sealed']] as const), [active, hold], [resultKeyOf(active), 'sealed'], [CARRIED_KEY, { v: 0, items }], ['ask', 1]]));
+    const guard = { key: 'ask', version: (await store.get('ask'))!.version };
+    const { store: seen, batches } = watched(store);
+    const lowered = { ...hold, resultUntil: to + DAY, reset: mark };
+    await lowerAnswers(seen, ring(key('c2')), { mark, to }, guard);
+    expect(batches.map(({ put: written }) => written)).toEqual([{ [holdAt('carried')]: lowered, [active]: lowered }]);
   });
 
   it("each batch expects the request's version: once another copy has processed it nothing more is written; any other refusal stops the start", async () => {
@@ -453,6 +474,19 @@ describe('SS-9: what a clock reset does to one record', () => {
 });
 
 describe('a real approved answer, through a clock reset', () => {
+  /** The operator's request, as `mcpack journal clock-reset` leaves it. */
+  const asked = async (g: JournalGate, mark: number, requestedAt: number): Promise<ResetGuard> => {
+    await g.store.commit(put([[CLOCK_RESET_KEY, { v: 1, requestedAt, highWater: mark, processed: null } satisfies ClockResetRequest]]));
+    return { key: CLOCK_RESET_KEY, version: (await g.store.get(CLOCK_RESET_KEY))!.version };
+  };
+  /** The rest of a start over the request: the gate's clock after it. */
+  const performed = async (g: JournalGate): Promise<GateClock> => {
+    const { clock } = g.store as unknown as { readonly clock: GateClock };
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await applyClockReset({ gate: g.gate, policyHash: null } as unknown as Assembled, { clock, config: { dir: g.home.dir } } as unknown as JournalSetup, { store: g.store } as unknown as JournalSlot);
+    return clock;
+  };
+
   it('SS-9: a start stops after lowering it, clock-reset runs again hours later, and its caller still collects it; not after its session', async () => {
     const home = await newHome();
     const keys = { content: ring(key('c1')), principal: old, request: ring(key('r1')) };
@@ -466,22 +500,16 @@ describe('a real approved answer, through a clock reset', () => {
     await g.settled();
     const before = (await g.record(holdId))!;
     expect([before.status, before.resultUntil]).toEqual(['completed', mark + DAY]);
-    const asked = async (requestedAt: number): Promise<{ readonly key: string; readonly version: number }> => {
-      await g.store.commit(put([[CLOCK_RESET_KEY, { v: 1, requestedAt, highWater: mark, processed: null } satisfies ClockResetRequest]]));
-      return { key: CLOCK_RESET_KEY, version: (await g.store.get(CLOCK_RESET_KEY))!.version };
-    };
     await g.store.commit(put([[keyOf(ALICE.userKey), session(mark, nameOf(ALICE.userKey))]]));
-    const guard = await asked(T0);
+    const guard = await asked(g, mark, T0);
     // The first start stops after its answers, before its sessions.
-    await lowerAnswers(g.store, { mark, to: T0 }, guard);
+    await lowerAnswers(g.store, keys.content, { mark, to: T0 }, guard);
     await g.close();
     home.clock.t = T0 + 5 * HOUR;
     g = await startGate(home, { keys });
-    await asked(home.clock.t);
-    const { clock } = g.store as unknown as { readonly clock: GateClock };
-    expect(clock.now()).toBe(mark);
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    await applyClockReset({ gate: g.gate, policyHash: null } as unknown as Assembled, { clock, config: { dir: home.dir } } as unknown as JournalSetup, { store: g.store } as unknown as JournalSlot);
+    await asked(g, mark, home.clock.t);
+    expect(g.gate.now()).toBe(mark);
+    const clock = await performed(g);
     expect(clock.now()).toBe(T0 + 5 * HOUR);
     expect(await g.record(holdId)).toEqual({ ...before, resultUntil: T0 + DAY, reset: mark });
     const lowered = (await g.store.get<SessionRecord>(keyOf(ALICE.userKey)))!.value;
@@ -493,16 +521,67 @@ describe('a real approved answer, through a clock reset', () => {
     expect(textOf(await g.call(ALICE, 'issue_refund', { hold_id: holdId }))).not.toContain('done issue_refund');
     await g.close();
   });
+
+  it.each(['loaded', 'not loaded'])("SS-9: a start stops after lowering the answers, then the content key changes and clock-reset runs again with an earlier time: only what can still be collected is lowered again, a dead letter's too, its old key %s; none outlives its session", async (oldKey) => {
+    const home = await newHome();
+    const [c2, c3, request] = [key('c2'), key('c3'), ring(key('r1'))];
+    const under = (content: LoadedKeyRing): GateKeys => ({ content, principal: old, request });
+    const note = { needsPlan: false, effect: 'note', sideEffects: 'once', handlerTimeoutMs: 50, deadLetter: { role: 'ops', overrideRole: 'ops-lead' }, hold: { when: [{ id: 'note.held', arg: '/text', op: 'eq', value: 'hold' }], approverRole: 'finance' } };
+    const rulebook = { ...RULEBOOK, tools: { ...RULEBOOK.tools, note } } as Rulebook;
+    const start = (content: LoadedKeyRing): Promise<JournalGate> => startGate(home, { keys: under(content), rulebook });
+    const mark = T0 + 3 * DAY;
+    home.clock.t = mark;
+    let g = await start(ring(C1));
+    const approved = async (): Promise<string> => {
+      const id = await g.held('note', { text: 'hold' });
+      expect(await g.decide(BOB, id)).toMatchObject({ ok: true });
+      return id;
+    };
+    g.hang('note');
+    const letter = await approved();
+    await vi.waitFor(async () => expect((await g.record(letter))!.status).toBe('uncertain'), { timeout: 30_000 });
+    await g.crash();
+    // Run again after a key change, the dead letter keeps its answer under its old name; another call's is under c2.
+    g = await start(ring(c2, [C1]));
+    expect(await g.act(OPS, letter, { action: 'redispatch' }, ring(C1))).toMatchObject({ ok: true });
+    const own = await approved();
+    await g.settled();
+    const answers = async (): Promise<unknown[]> =>
+      Promise.all([[letter, C1], [own, c2]].map(async ([id, by]) => { const { status, resultUntil, reset } = (await g.record(id as string, ring(by as typeof C1)))!; return [status, resultUntil, reset]; }));
+    expect(await answers()).toEqual([['completed', mark + DAY, undefined], ['completed', mark + DAY, undefined]]);
+    await g.store.commit(put([[keyOf(ALICE.userKey), session(mark, nameOf(ALICE.userKey))]]));
+    await lowerAnswers(g.store, g.keys.content, { mark, to: T0 }, await asked(g, mark, T0));
+    expect(await answers()).toEqual([['completed', T0 + DAY, mark], ['completed', T0 + DAY, mark]]);
+    await g.close();
+
+    home.clock.t = T0 - HOUR;
+    g = await start(ring(c3, oldKey === 'loaded' ? [c2, C1] : [c2]));
+    await asked(g, mark, home.clock.t);
+    expect((await performed(g)).now()).toBe(T0 - HOUR);
+    expect(await answers()).toEqual([['completed', T0 - HOUR + DAY, mark], ['completed', T0 + DAY, mark]]);
+    await g.close();
+    // The last instant of the one that can be collected; its session is still there.
+    home.clock.t = T0 - HOUR + DAY - 1;
+    g = await start(ring(c3, [c2, C1]));
+    const collected = async (id: string): Promise<boolean> => textOf(await g.call(ALICE, 'note', { hold_id: id })).includes('done note');
+    expect([await collected(letter), await collected(own)]).toEqual([true, false]);
+    expect(sessionEnded((await g.store.get<SessionRecord>(keyOf(ALICE.userKey)))!.value, home.clock.t)).toBe(false);
+    g.advance(1);
+    expect(await collected(letter)).toBe(false);
+    await g.close();
+  });
 });
 
 const TOOL: BuildToolDefinition = { name: 'read_customer', description: 'Reads a customer', inputSchema: { type: 'object', properties: {} }, handler: async () => 'Ann' };
 const RULES = { version: 1, planApproverRole: 'agent', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3_600 } }, tools: { read_customer: { needsPlan: false, sideEffects: 'none' } } };
+/** Every call held; with a data class, so that sessions are in use. */
+const HELD_RULES = { ...RULES, tools: { read_customer: { ...RULES.tools.read_customer, effect: 'read', dataClasses: ['pii'], hold: { approvalThreshold: 0, approverRole: 'approver' } } } };
 
-/** Served starts of one deployment on one journal, each with its own principal keys and system clock. */
+/** Served starts of one deployment on one journal, each with its own principal and content keys and system clock. */
 async function deployment() {
   const { root } = await newHome();
   const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
-  const fixed = { request: k('r1'), requestState: k('s1'), content: k('c1'), webhook: k('w1') };
+  const fixed = { request: k('r1'), requestState: k('s1'), webhook: k('w1') };
   let dir = join(root, 'served');
   let generation = 0;
   return {
@@ -514,18 +593,20 @@ async function deployment() {
       execFileSync('cp', ['-pR', dir, `${dir}-after`]);
       dir = `${dir}-after`;
     },
-    async start(principal: LoadedKeyRing, wall: number, { sweepMs = 0, io = {}, beside = false, engine }: { readonly sweepMs?: number; readonly io?: JournalIo; readonly beside?: boolean; readonly engine?: RiskEngine } = {}): Promise<{ readonly assembled: Assembled; readonly store: StateStore; readonly log: string[]; readonly time: { t: number }; stop(): Promise<void> }> {
+    async start(principal: LoadedKeyRing, wall: number, { sweepMs = 0, io = {}, beside = false, engine, content = ring(C1), rules = RULES }: { readonly content?: LoadedKeyRing; readonly rules?: object; readonly sweepMs?: number; readonly io?: JournalIo; readonly beside?: boolean; readonly engine?: RiskEngine } = {}): Promise<{ readonly assembled: Assembled; readonly store: StateStore; readonly log: string[]; readonly time: { t: number }; stop(): Promise<void> }> {
       // `beside`: another copy of the same generation.
       if (!beside) generation += 1;
       const file = join(root, `manifest-${generation}.json`);
-      writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'over-time', generation }, hooks: engine === undefined ? {} : { riskEngine: engine.version }, rulebook: RULES, tools: [manifestToolEntry(TOOL, 'local')] }), { mode: 0o600 });
+      writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'over-time', generation }, hooks: engine === undefined ? {} : { riskEngine: engine.version }, rulebook: rules, tools: [manifestToolEntry(TOOL, 'local')] }), { mode: 0o600 });
       const time = { t: wall };
       const log: string[] = [];
       const entry = ({ id, key: bytes }: LoadedKeyRing['active']) => ({ id, key: bytes });
+      const entries = ({ active, retired }: LoadedKeyRing) => ({ active: entry(active), retired: retired.map(entry) });
       const config: MCPackConfig = {
-        roles: { agent: { tools: '*' } },
+        roles: { agent: { tools: '*' }, approver: { tools: '*' } },
         defaultRole: 'agent',
-        keys: { ...fixed, principal: { active: entry(principal.active), retired: principal.retired.map(entry) } },
+        roleMapping: separateApproverMapping('approver'),
+        keys: { ...fixed, content: entries(content), principal: entries(principal) },
         manifest: { file, hash: loadManifest(file).hash },
         journal: { dir, fsyncProbe: 'off', ...(io.raw === undefined ? {} : { durableWaitTimeoutMs: 100 }) },
         ...(engine === undefined ? {} : { riskEngine: engine }),
@@ -631,6 +712,38 @@ describe('served starts', () => {
     await copy.stop();
   });
 
+  it.each(['before the reset', 'at the start that performs it'])('SS-9: an approved answer stored while the clock ran ahead, and the content key changed %s: the reset is performed, and the answer, which nobody can collect, is left alone', served, async (when) => {
+    const d = await deployment();
+    const mark = T0 + DAY;
+    let copy = await d.start(old, mark, { rules: HELD_RULES });
+    const call = (args: Record<string, unknown>) => copy.assembled.gate.callTool(copy.assembled.stdioPrincipal!, 'read_customer', args, new AbortController().signal);
+    const holdId = json(await call({}))['hold_id'] as string;
+    const { approvals } = copy.assembled.handle;
+    const { statementDigest } = (await approvals.get(separateApprover(), holdId))!;
+    expect(await approvals.decide(separateApprover(), holdId, { decision: 'approve', statementDigest })).toMatchObject({ ok: true });
+    await vi.waitFor(async () => expect(textOf(await call({ hold_id: holdId }))).toContain('Ann'), { timeout: 30_000 });
+    const hold = async () => (await copy.store.get<CallHoldRecord>(holdAt(holdId), { fresh: true }))!.value;
+    const was = await hold();
+    expect(was).toMatchObject({ status: 'completed', resultUntil: mark + DAY });
+    await copy.stop();
+    const after = { rules: HELD_RULES, content: ring(key('c2'), [C1]) };
+    if (when === 'before the reset') await (await d.start(old, mark, after)).stop();
+    const out = { write: () => true };
+    const mcpack = (command: string, ...more: string[]) => runMcpackCli(['journal', command, d.dir, ...more], { stdout: out, stderr: out, now: () => T0 });
+    expect(await mcpack('clock-reset', '--yes')).toBe(0);
+
+    copy = await d.start(old, T0 + HOUR, after);
+    expect(copy.assembled.gate.now()).toBe(T0 + HOUR);
+    expect((await copy.store.get<ClockResetRequest>(CLOCK_RESET_KEY))!.value.processed).toMatchObject({ at: T0 + HOUR });
+    expect(await hold()).toEqual(was);
+    expect(textOf(await call({ hold_id: holdId }))).not.toContain('Ann');
+    const [person] = await keysOf(copy.store);
+    expect((await copy.store.get<SessionRecord>(person!))!.value).toMatchObject({ tools: ['read_customer'], lastActivity: T0, reset: mark });
+    expect(json(await call({}))['status']).toBe('held');
+    await copy.stop();
+    expect(await mcpack('verify')).toBe(0);
+  });
+
   /** A disk on which the write of the clock reset's record, or the flush after it, waits for `until`. */
   function stalling(op: 'write' | 'fsync', until: Promise<unknown>) {
     let reached!: () => void;
@@ -713,15 +826,21 @@ describe('served starts', () => {
     copy.time.t = T0;
     // Ten batches, each on disk 100 ms after it was answered `durable_timeout`; the reset waits 500 ms in all.
     const commit = copy.store.commit.bind(copy.store);
+    let slowed = 0;
     const late = vi.spyOn(copy.store, 'commit').mockImplementation(async (batch, options) => {
+      const { onLate, onLost } = options ?? {};
+      // The copy commits in the background too (a duty, the drain's position): only the reset's batches are asked how they end.
+      if (onLate === undefined || onLost === undefined) return commit(batch, options);
+      slowed += 1;
       const done = await commit(batch);
-      setTimeout(() => (done.ok ? options!.onLate!() : options!.onLost!(done.conflict)), 100);
+      setTimeout(() => (done.ok ? onLate() : onLost(done.conflict)), 100);
       return { ok: false, conflict: 'durable_timeout' };
     });
     const journal = copy.assembled.journal!;
     const reset = (ms: number) => applyClockReset(copy.assembled, { ...journal, io: { ...journal.io, clockResetWaitMs: ms } }, { store: journal.store()! });
     await expect(reset(500)).rejects.toThrow("the journal didn't confirm a batch of sessions or stored answers in time");
-    expect(late.mock.calls.length).toBeLessThan(10);
+    expect(slowed).toBeGreaterThan(0);
+    expect(slowed).toBeLessThan(10);
     late.mockRestore();
     await reset(60_000);
     for await (const [, { value }] of copy.store.scan(SESSION_PREFIX)) expect(value).toMatchObject({ lastActivity: T0, reset: mark });
@@ -814,11 +933,11 @@ describe('served starts', () => {
     const mark = T0 + 3 * DAY;
     copy.time.t = mark;
     const hold = { kind: 'call', status: 'completed', executions: [], resultUntil: mark + HOUR, tombstoneUntil: mark + DAY };
-    await copy.store.commit(put([['hold/x', hold], [resultKeyOf('hold/x'), 'sealed'], [CLOCK_RESET_KEY, { v: 1, requestedAt: T0, highWater: mark, processed: null }]]));
+    await copy.store.commit(put([[holdAt('x'), hold], [resultKeyOf(holdAt('x')), 'sealed'], [CLOCK_RESET_KEY, { v: 1, requestedAt: T0, highWater: mark, processed: null }]]));
     const commits = vi.spyOn(copy.store, 'commit');
     await copy.assembled.gate.expireAtMark({ mark, to: T0, guard: { key: CLOCK_RESET_KEY, version: (await copy.store.get(CLOCK_RESET_KEY))!.version } });
     expect(commits).not.toHaveBeenCalled();
-    expect((await copy.store.get('hold/x'))!.value).toEqual(hold);
+    expect((await copy.store.get(holdAt('x')))!.value).toEqual(hold);
     await copy.stop();
   });
 });
@@ -850,7 +969,7 @@ describe('two copies reset one journal at once', () => {
     const other = await d.start(old, mark, { io: { raw: { ...nodeRawFs, write }, locks: table.provider() }, beside: true });
     const ids = Array.from({ length: 150 }, (_, i) => `p-${i}`);
     const hold = { kind: 'call', status: 'completed', executions: [], resultUntil: mark + HOUR, tombstoneUntil: mark + 40 * DAY };
-    const entries = ids.flatMap((id): [string, unknown][] => (what === 'sessions' ? [[keyOf(id), session(mark, nameOf(id))]] : [[`hold/${id}`, hold], [resultKeyOf(`hold/${id}`), 'sealed']]));
+    const entries = ids.flatMap((id): [string, unknown][] => (what === 'sessions' ? [[keyOf(id), session(mark, nameOf(id))]] : [[holdAt(id), hold], [resultKeyOf(holdAt(id)), 'sealed']]));
     const request: ClockResetRequest = { v: 1, requestedAt: T0, highWater: mark, processed: null };
     // Queued or not, each is in this copy's view; the last one lands after them all.
     void copy.store.commit(put([[keyOf('last'), session(mark, nameOf('last'))], ...entries]));
@@ -861,7 +980,7 @@ describe('two copies reset one journal at once', () => {
 
     const guard = { key: CLOCK_RESET_KEY, version: (await other.store.get(CLOCK_RESET_KEY))!.version };
     const one = watched(other.store, (_batch, n) => (n === 1 ? undefined : new Promise(() => undefined))).store;
-    const stops = what === 'sessions' ? lowerSessions(one, { mark, to: T0 }, guard) : lowerAnswers(one, { mark, to: T0 }, guard);
+    const stops = what === 'sessions' ? lowerSessions(one, { mark, to: T0 }, guard) : lowerAnswers(one, ring(C1), { mark, to: T0 }, guard);
     void stops.catch(() => undefined);
     await atDisk;
     const commit = copy.store.commit.bind(copy.store);

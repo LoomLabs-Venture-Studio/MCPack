@@ -20,6 +20,7 @@ import type { SessionRecord } from '../src/session/record.js';
 import { SESSION_PREFIX } from '../src/session/store.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { CommitBatch, StateStore } from '../src/state/store.js';
+import { key, ring } from './support/journal-gate.js';
 
 const CASES = 10_000;
 const MINUTE = 60_000;
@@ -61,6 +62,7 @@ const swapped: StateStore = {
   scan: (prefix, options) => current.scan(prefix, options),
   close: () => current.close(),
 };
+const CONTENT = ring(key('c1'));
 const built = createBuildBackend([{ name: 'ping', description: 'Ping', inputSchema: { type: 'object' }, handler: async () => 'pong' }]);
 const roles = snapshotRoleConfig({ agent: { tools: '*' } }, ['ping'], { mode: 'enforce', allowAll: false });
 const engine = new MCPackEngine(built.toolDefinitions, { roles });
@@ -73,6 +75,7 @@ const gate = createGate({
   serverInfo: { name: 'reset-model', version: '0.0.0' },
   schemas: new Map(built.toolDefinitions.map((t) => [t.name, t.inputSchema])),
   store: swapped,
+  contentKey: () => CONTENT,
 });
 afterAll(() => {
   gate.destroy();
@@ -103,7 +106,7 @@ async function start(store: StateStore, mark: number, wall: number, stopBefore =
 
 const CHECK = 'A'.repeat(22);
 const sessionKey = (i: number): string => `${SESSION_PREFIX}hmac-sha384:p1:${String(i).padStart(96, '0')}`;
-const holdKey = (i: number, j: number): string => `hold/h${i}-${j}`;
+const holdKey = (i: number, j: number): string => `hold/hmac-sha384:c1:h${i}-${j}`;
 
 /** Persons' sessions and stored answers as the gate would have written them until `mark`: the clock jumped ahead some time after `ASKED`. */
 function people(r: ReturnType<typeof random>, mark: number): Record<string, unknown> {
