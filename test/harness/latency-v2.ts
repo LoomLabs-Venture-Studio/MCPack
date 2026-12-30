@@ -178,6 +178,7 @@ import { arch, cpus, release, tmpdir, type as osType } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
+import { flushAndExit } from './flush-exit.js';
 import { createOidcVerifier } from '../../packages/mcpack-oidc/src/index.js';
 import { startIssuerServer } from '../support/identity-kit.js';
 import type { IssuerServer, TestIssuer } from '../support/identity-kit.js';
@@ -1742,9 +1743,9 @@ function pick(r: RunRecord, seq: number, loadAvg1m: number) {
 }
 
 main().then(
-  () => process.exit(process.exitCode ?? 0),
+  () => flushAndExit(Number(process.exitCode ?? 0)),
   (error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error));
-    process.exit(1);
+    flushAndExit(1);
   },
 );
