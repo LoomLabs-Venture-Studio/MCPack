@@ -33,8 +33,8 @@ const ALLOWED = /(every answer|a page) is one the rules allow/;
 const MODEL_OR_CALLER = new RegExp(`${MODEL.source}|runs for its own caller`);
 /** The connection is let go of while the client still sends. */
 const RESET = /taken, not reset/;
-/** The same for the whole gate, where a call or a plan may have two right answers. */
-const JUDGED = /every answer is one the rules allow/;
+/** The same for the whole gate: on the answer to a call or a plan, or on the run of an approved call. */
+const JUDGED = /every answer is one the rules allow|an approved call runs once/;
 const FAULTS: readonly Fault[] = [
   { name: 'depth: one level too many passes', file: 'transport/raw-scan', from: 'open.length >= maxDepth', to: 'open.length > maxDepth', found: MODEL },
   { name: 'names: the first 16 are forgotten when an object grows', file: 'transport/raw-scan', from: 'for (let k = base; k < spans.length; k += 2) set.add(', to: 'for (let k = base; k < base; k += 2) set.add(', found: MODEL },
