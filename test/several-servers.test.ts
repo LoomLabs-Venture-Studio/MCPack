@@ -589,9 +589,13 @@ describe('calls to several servers at once', () => {
     }
 
     // `mail` exits under a call, and `web` can't be reached: the others go on.
-    const during = call('files.work', { n: 2_000, ms: 300 });
+    // Long enough to be still running when the exit has been seen, also on a slow runner.
+    const during = call('files.work', { n: 2_000, ms: 5_000 });
+    let answered = false;
+    void during.then(() => (answered = true), () => undefined);
     expect((await call('mail.crash', { n: 0 })).isError).toBe(true);
     await vi.waitFor(() => expect(lines).toContain('MCPack: upstream "mail" exited; its 3 tools are answered as not sent until a restart.'), WAIT);
+    expect(answered).toBe(false);
     expect(textOf(await call('mail.work', { n: 1 }))).toBe('Tool "mail.work" failed: its tool server has stopped, so nothing was sent to it. It is unavailable until the gate restarts; tell the operator.');
     await web.close();
     expect(textOf(await call('web.work', { n: 1 }))).toContain('nothing was sent');
