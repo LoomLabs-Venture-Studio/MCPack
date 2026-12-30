@@ -933,11 +933,11 @@ describe('served starts', () => {
     const mark = T0 + 3 * DAY;
     copy.time.t = mark;
     const hold = { kind: 'call', status: 'completed', executions: [], resultUntil: mark + HOUR, tombstoneUntil: mark + DAY };
-    await copy.store.commit(put([['hold/x', hold], [resultKeyOf('hold/x'), 'sealed'], [CLOCK_RESET_KEY, { v: 1, requestedAt: T0, highWater: mark, processed: null }]]));
+    await copy.store.commit(put([[holdAt('x'), hold], [resultKeyOf(holdAt('x')), 'sealed'], [CLOCK_RESET_KEY, { v: 1, requestedAt: T0, highWater: mark, processed: null }]]));
     const commits = vi.spyOn(copy.store, 'commit');
     await copy.assembled.gate.expireAtMark({ mark, to: T0, guard: { key: CLOCK_RESET_KEY, version: (await copy.store.get(CLOCK_RESET_KEY))!.version } });
     expect(commits).not.toHaveBeenCalled();
-    expect((await copy.store.get('hold/x'))!.value).toEqual(hold);
+    expect((await copy.store.get(holdAt('x')))!.value).toEqual(hold);
     await copy.stop();
   });
 });
