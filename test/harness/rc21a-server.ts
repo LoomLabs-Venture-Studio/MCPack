@@ -81,7 +81,7 @@ export type { WireEvent };
 
 // ─── The tools, the rulebook and what the upstream answers ───────────────────────
 
-/** The upstream's ID: the manifest pins its tools under it. */
+/** The upstream's ID: the manifest pins its tools under it, and the gate has it in front of their names. */
 export const UPSTREAM_ID = 'metatest';
 export const DEPLOYMENT_ID = 'mcpack-rc21a';
 const AGENT_ROLE = 'agent';
@@ -93,10 +93,10 @@ export const REGION_KEY = 'example.com/region';
 export const RULEBOOK: Json = {
   version: 1,
   tools: {
-    slow: { needsPlan: false },
-    echo_meta: { needsPlan: false, meta: [{ key: REGION_KEY, type: 'string', chars: 'a-z0-9-', maxBytes: 64 }] },
-    result_with_action_key: { needsPlan: false },
-    hold_me: {
+    [`${UPSTREAM_ID}.slow`]: { needsPlan: false },
+    [`${UPSTREAM_ID}.echo_meta`]: { needsPlan: false, meta: [{ key: REGION_KEY, type: 'string', chars: 'a-z0-9-', maxBytes: 64 }] },
+    [`${UPSTREAM_ID}.result_with_action_key`]: { needsPlan: false },
+    [`${UPSTREAM_ID}.hold_me`]: {
       needsPlan: false,
       effect: 'test hold',
       measure: { arg: '/amount', unit: 'units' },
@@ -244,7 +244,7 @@ async function runGate(mode: GateMode, dir: string): Promise<void> {
 
   const upstream = upstreamCommand(paths);
   const base = {
-    roles: { [AGENT_ROLE]: { tools: TOOLS.map((tool) => tool.name) }, [APPROVER_ROLE]: { tools: [] } },
+    roles: { [AGENT_ROLE]: { tools: TOOLS.map((tool) => `${UPSTREAM_ID}.${tool.name}`) }, [APPROVER_ROLE]: { tools: [] } },
     keys: fileKeyProvider({ path: paths.keys }),
     manifest: { file: paths.manifest, hash: manifestHash },
     journal: { dir: paths.journal },
@@ -312,10 +312,11 @@ async function runFakeGate(fault: Fault, dir: string): Promise<void> {
     new StdioClientTransport({ command: process.execPath, args: ['--no-warnings', UPSTREAM, '--upstream', `--log=${paths.upstreamLog}`] }),
   );
   const server = new Server({ name: 'rc21a-fake-gate', version: '0.0.0' }, { capabilities: { tools: {} } });
-  server.setRequestHandler('tools/list', async () => ({ tools: (await client.listTools()).tools as never }));
+  server.setRequestHandler('tools/list', async () => ({ tools: (await client.listTools()).tools.map((tool) => ({ ...tool, name: `${UPSTREAM_ID}.${tool.name}` })) as never }));
   server.setRequestHandler('tools/call', async (request, ctx) => {
     const sent = (request.params._meta ?? {}) as Json;
-    const tool = request.params.name;
+    // As a real gate: the agent's name has the upstream's ID in front, the upstream's doesn't.
+    const tool = request.params.name.replace(`${UPSTREAM_ID}.`, '');
     const token = sent.progressToken;
     let meta: Json = {};
     // A faithful part, as enforce does it: the trace keys, and the one key `echo_meta` lists. Each fault breaks one thing.
@@ -333,7 +334,7 @@ async function runFakeGate(fault: Fault, dir: string): Promise<void> {
         ? { onprogress: (progress: { progress: number; total?: number }) => void ctx.mcpReq.notify({ method: 'notifications/progress', params: { progressToken: token, ...progress } } as never) }
         : {};
     const result = (await client.callTool(
-      { name: request.params.name, arguments: request.params.arguments ?? {}, _meta: meta },
+      { name: tool, arguments: request.params.arguments ?? {}, _meta: meta },
       options as never,
     )) as Json;
     if (fault === 'keep-result-key') return result as never;

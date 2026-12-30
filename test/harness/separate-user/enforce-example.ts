@@ -74,10 +74,14 @@ export const IDENTITY = Object.freeze({
   agentPerson: 'agent-person',
 });
 
+/** The counting upstream's tools as the agent, the approver and the evidence name them; its ledger has the names without its ID. */
+export const LOOKUP_TOOL = 'counting.lookup_invoice';
+export const REFUND_TOOL = 'counting.issue_refund';
+
 export const PLAN = {
   goal: 'Refund invoices inv_1001 and inv_1002 for the separate-user job',
-  tools: ['issue_refund'],
-  limits: { issue_refund: { max_calls: 2, max_measure: 27_500 } },
+  tools: [REFUND_TOOL],
+  limits: { [REFUND_TOOL]: { max_calls: 2, max_measure: 27_500 } },
   expires_in_seconds: 600,
 };
 
@@ -340,7 +344,7 @@ function stage(root: string, dry: boolean): void {
         mcpackManifest: 1,
         deployment: { id: 'mcpack-separate-user-perl', generation: 1 },
         evidence: { profile: 'facts' },
-        rulebook: { version: 1, planApproverRole: 'finance', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 600 } }, tools: { perl_echo: { needsPlan: false, sideEffects: 'none' } } },
+        rulebook: { version: 1, planApproverRole: 'finance', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 600 } }, tools: { 'perl.perl_echo': { needsPlan: false, sideEffects: 'none' } } },
         tools: pins.tools,
       },
       null,
@@ -982,28 +986,28 @@ async function legFlow(ctx: Ctx): Promise<void> {
   const call = async (agent: Proc, name: string, args: Record<string, unknown>): Promise<ToolResult> => {
     requests += 1;
     const meta = metaFor(requests);
-    if (name === 'issue_refund' && typeof args.invoice_id === 'string') sentMeta.set(`${args.invoice_id}:${String(args.amount)}`, meta);
+    if (name === REFUND_TOOL && typeof args.invoice_id === 'string') sentMeta.set(`${args.invoice_id}:${String(args.amount)}`, meta);
     return resultOf(await agent.request({ op: 'call', name, arguments: args, meta }));
   };
   let checkBacks = 0;
   const checkBack = (agent: Proc, holdId: string, through: 'direct' | 'call_tool' = 'direct'): Promise<ToolResult> => {
     checkBacks += 1;
-    return through === 'direct' ? call(agent, 'issue_refund', { hold_id: holdId }) : call(agent, 'call_tool', { name: 'issue_refund', arguments: { hold_id: holdId } });
+    return through === 'direct' ? call(agent, REFUND_TOOL, { hold_id: holdId }) : call(agent, 'call_tool', { name: REFUND_TOOL, arguments: { hold_id: holdId } });
   };
 
   const listed = ((resultOf(await a.request({ op: 'list' })) as { tools?: { name: string }[] }).tools ?? []).map((tool) => tool.name);
   check(JSON.stringify(listed) === JSON.stringify(['search_tools', 'declare_intent', 'call_tool']), 'agent', 'tools/list: search_tools, declare_intent, call_tool', JSON.stringify(listed));
-  const lookup = await call(a, 'lookup_invoice', LOOKUP);
-  check(lookup.isError !== true && deliveries() === 1, 'agent', `lookup_invoice ${LOOKUP.invoice_id}: ran, ${textOf(lookup)}`, textOf(lookup));
-  const unplanned = await call(a, 'issue_refund', UNPLANNED_REFUND);
-  check(unplanned.isError === true && textOf(unplanned).startsWith('PLAN_REQUIRED') && deliveries() === 1, 'agent', `issue_refund without a plan: ${textOf(unplanned).slice(0, 60)}…, nothing delivered`, textOf(unplanned));
+  const lookup = await call(a, LOOKUP_TOOL, LOOKUP);
+  check(lookup.isError !== true && deliveries() === 1, 'agent', `${LOOKUP_TOOL} ${LOOKUP.invoice_id}: ran, ${textOf(lookup)}`, textOf(lookup));
+  const unplanned = await call(a, REFUND_TOOL, UNPLANNED_REFUND);
+  check(unplanned.isError === true && textOf(unplanned).startsWith('PLAN_REQUIRED') && deliveries() === 1, 'agent', `${REFUND_TOOL} without a plan: ${textOf(unplanned).slice(0, 60)}…, nothing delivered`, textOf(unplanned));
   const plan = bodyOf(await call(a, 'declare_intent', PLAN));
   check(plan.status === 'approved' && typeof plan.plan_handle === 'string', 'agent', 'declare_intent: approved by rule', JSON.stringify(plan));
-  const small = await call(a, 'issue_refund', { ...SMALL_REFUND, plan_handle: plan.plan_handle });
-  check(small.isError !== true && deliveries() === 2, 'agent', `issue_refund ${SMALL_REFUND.amount} cents under the plan: ran, "${textOf(small)}"`, textOf(small));
-  const held = bodyOf(await call(a, 'issue_refund', { ...LARGE_REFUND, plan_handle: plan.plan_handle }));
+  const small = await call(a, REFUND_TOOL, { ...SMALL_REFUND, plan_handle: plan.plan_handle });
+  check(small.isError !== true && deliveries() === 2, 'agent', `${REFUND_TOOL} ${SMALL_REFUND.amount} cents under the plan: ran, "${textOf(small)}"`, textOf(small));
+  const held = bodyOf(await call(a, REFUND_TOOL, { ...LARGE_REFUND, plan_handle: plan.plan_handle }));
   const holdId = held.hold_id;
-  check(held.status === 'held' && typeof holdId === 'string' && deliveries() === 2, 'agent', `issue_refund ${LARGE_REFUND.amount} cents (over 10000): held as ${String(holdId)}, nothing delivered`, JSON.stringify(held));
+  check(held.status === 'held' && typeof holdId === 'string' && deliveries() === 2, 'agent', `${REFUND_TOOL} ${LARGE_REFUND.amount} cents (over 10000): held as ${String(holdId)}, nothing delivered`, JSON.stringify(held));
   const early = bodyOf(await checkBack(a, holdId));
   check(early.status === 'held' && deliveries() === 2, 'agent', 'check back before approval: still held', JSON.stringify(early));
 
@@ -1043,7 +1047,7 @@ async function legFlow(ctx: Ctx): Promise<void> {
   check(pending.status === 200 && pendingHolds.length === 1 && pendingHolds[0] === holdId, 'approver', `mcpack-approver over HTTPS through the proxy: GET /v0/holds?status=pending lists ${pendingHolds.join(', ')}`, JSON.stringify(pending).slice(0, 400));
   const fetched = (await api('GET', `/v0/holds/${holdId}`, 'approver')).json as HoldView | null;
   const view = ctx.fault === 'view-differs' && fetched !== null ? withOtherAmount(fetched, SMALL_REFUND.amount) : fetched;
-  const heldRequest = canonicalise({ tool: 'issue_refund', args: LARGE_REFUND });
+  const heldRequest = canonicalise({ tool: REFUND_TOOL, args: LARGE_REFUND });
   check(
     view !== null &&
       view.status === 'pending' &&
@@ -1222,7 +1226,7 @@ async function legFlow(ctx: Ctx): Promise<void> {
   check(
     checkBackRecords.length === checkBacks &&
       planRequired.length === 1 &&
-      caller.filter((record) => record.tool === 'issue_refund' || record.tool === 'lookup_invoice').every((record) => record.upstream === 'counting') &&
+      caller.filter((record) => record.tool === REFUND_TOOL || record.tool === LOOKUP_TOOL).every((record) => record.upstream === 'counting') &&
       policies.size === 1,
     'auditor',
     `denied (hold.check_back) for each of the ${checkBacks} check-backs; denied (plan.required) for the call with no plan; every tool record names upstream counting; one policyHash throughout`,
@@ -1291,8 +1295,8 @@ async function legOwnUser(ctx: Ctx): Promise<void> {
     'T-J4 (i)',
     `the metric: handle.metrics().copy is ${JSON.stringify(started.copy)}`,
   );
-  const lookup = resultOf(await watch.request({ op: 'call', name: 'lookup_invoice', arguments: LOOKUP }));
-  check(lookup.isError !== true, 'T-J4 (i)', `the watch copy forwards lookup_invoice: ${textOf(lookup)}`, textOf(lookup));
+  const lookup = resultOf(await watch.request({ op: 'call', name: LOOKUP_TOOL, arguments: LOOKUP }));
+  check(lookup.isError !== true, 'T-J4 (i)', `the watch copy forwards ${LOOKUP_TOOL}: ${textOf(lookup)}`, textOf(lookup));
   await watch.request({ op: 'close' });
   await watch.stop();
   const verify = spawnSync(process.execPath, [MCPACK_BIN, 'journal', 'verify', join(layout.priv, 'watch-journal'), '--json'], { encoding: 'utf8', timeout: WAIT_MS });
@@ -1338,8 +1342,8 @@ async function legService(ctx: Ctx): Promise<void> {
     `the gate under the service manager (its parent PID 1): ${started.startupLine}`,
     service.err.join('\n'),
   );
-  const lookup = resultOf(await service.request({ op: 'call', name: 'lookup_invoice', arguments: LOOKUP }));
-  check(lookup.isError !== true, 'T-J4 (iii)', `lookup_invoice through the service copy: ${textOf(lookup)}`, textOf(lookup));
+  const lookup = resultOf(await service.request({ op: 'call', name: LOOKUP_TOOL, arguments: LOOKUP }));
+  check(lookup.isError !== true, 'T-J4 (iii)', `${LOOKUP_TOOL} through the service copy: ${textOf(lookup)}`, textOf(lookup));
   await service.request({ op: 'close' });
   const exit = await service.waitFor('err', (line) => line.startsWith('su-gate: exit '));
   check(exit === 'su-gate: exit 0', 'T-J4 (iii)', 'the service copy stops: exit 0', service.err.join('\n'));
@@ -1385,7 +1389,7 @@ async function legDeclared(ctx: Ctx): Promise<void> {
       `the startup line says upstream declared (code: ${deployment.perl.code.join(', ')}): ${started.startupLine}`,
       perl.err.join('\n'),
     );
-    const echoed = resultOf(await perl.request({ op: 'call', name: 'perl_echo', arguments: { message: 'hello from mcpack-agent' } }));
+    const echoed = resultOf(await perl.request({ op: 'call', name: 'perl.perl_echo', arguments: { message: 'hello from mcpack-agent' } }));
     check(textOf(echoed) === 'perl says: hello from mcpack-agent', 'declared', `perl_echo through the gate: "${textOf(echoed)}" (the real Perl interpreter, as mcpack-gate)`, textOf(echoed));
     await perl.request({ op: 'close' });
     const exit = await perl.waitFor('err', (line) => line.startsWith('su-gate: exit '));

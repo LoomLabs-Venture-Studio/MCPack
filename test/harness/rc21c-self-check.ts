@@ -32,7 +32,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { rootPaths } from './rc21a-server.js';
 import { parseLog } from './rc21a-upstream.mjs';
 import type { Json } from './rc21a-upstream.mjs';
-import { FAULTS } from './rc21c-server.js';
+import { FAULTS, UPSTREAM_ID } from './rc21c-server.js';
 import type { Agent, Fault, Person } from './rc21c-server.js';
 import { serverPids } from './server-pids.js';
 
@@ -128,9 +128,9 @@ async function close(session: Session): Promise<void> {
   if (!(await until(() => !alive(session.pid), 15_000))) process.kill(session.pid, 'SIGKILL');
 }
 
-/** A call, through `call_tool` at a gate (which lists only the standard surface) and directly in the control. */
+/** A call, through `call_tool` at a gate (which lists only the standard surface, and has the upstream's ID in front of its tools' names) and directly in the control. */
 async function call(s: Session, column: Column, name: string, args: Json): Promise<string> {
-  const params = column === 'control' ? { name, arguments: args } : { name: 'call_tool', arguments: { name, arguments: args } };
+  const params = column === 'control' ? { name, arguments: args } : { name: 'call_tool', arguments: { name: `${UPSTREAM_ID}.${name}`, arguments: args } };
   const result = (await s.client.callTool(params)) as CallToolResult;
   return String((result.content.find((part) => part.type === 'text') as { text?: string } | undefined)?.text ?? '');
 }
@@ -182,7 +182,7 @@ async function approveAndCollect(column: Column, b: Session, held: { to: string;
 
 async function evidence(column: Column): Promise<void> {
   let last = { code: -1, text: '' };
-  const want = column === 'watch' ? /authorized\s+send_email .*wouldBe=\{/ : /held\s+send_email/;
+  const want = column === 'watch' ? /authorized\s+crosstest\.send_email .*wouldBe=\{/ : /held\s+crosstest\.send_email/;
   await until(async () => {
     last = await runCommand([join(REPO, 'node_modules/tsx/dist/cli.mjs'), SERVER, '--check', '--dir', dir]);
     const section = last.text.split(/^== /m).find((part) => part.startsWith(`${column} `)) ?? '';
@@ -191,9 +191,9 @@ async function evidence(column: Column): Promise<void> {
   const section = last.text.split(/^== /m).find((part) => part.startsWith(`${column} `)) ?? '';
   check('E', column, last.code === 0 && /evidence chain: PASS/.test(section), '--check: the evidence chain verifies', last.text);
   if (column === 'watch') {
-    check('E', column, /authorized\s+send_email .*rules=\["after_customer"\] wouldBe=\{"outcome":"hold"/.test(section), 'watch: the evidence says the email would have been held (wouldBe)', section);
+    check('E', column, /authorized\s+crosstest\.send_email .*rules=\["after_customer"\] wouldBe=\{"outcome":"hold"/.test(section), 'watch: the evidence says the email would have been held (wouldBe)', section);
   } else {
-    check('E', column, /held\s+send_email .*rules=\["after_customer"\]/.test(section), 'enforce: the evidence names the rule that held the email', section);
+    check('E', column, /held\s+crosstest\.send_email .*rules=\["after_customer"\]/.test(section), 'enforce: the evidence names the rule that held the email', section);
   }
 }
 

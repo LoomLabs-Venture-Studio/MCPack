@@ -33,7 +33,7 @@ import { appendLine, parseLog, tappedStdio } from './rc21a-upstream.mjs';
 import type { Json } from './rc21a-upstream.mjs';
 import { SPARE_TOOL, TOOLS, runUpstream } from './rc21c-upstream.mjs';
 
-const UPSTREAM_ID = 'crosstest';
+export const UPSTREAM_ID = 'crosstest';
 const DEPLOYMENT_ID = 'mcpack-rc21c';
 const AGENT_ROLE = 'agent';
 const APPROVER_ROLE = 'privacy';
@@ -64,14 +64,14 @@ function rulebook(fault: Fault | undefined): Json {
   return {
     version: 1,
     tools: {
-      read_customer: { needsPlan: false, sideEffects: 'none', ...(fault === 'no-label' ? {} : labelled) },
-      send_email: {
+      [`${UPSTREAM_ID}.read_customer`]: { needsPlan: false, sideEffects: 'none', ...(fault === 'no-label' ? {} : labelled) },
+      [`${UPSTREAM_ID}.send_email`]: {
         needsPlan: false,
         effect: 'sends an email',
         sideEffects: 'once',
         hold: { approverRole: APPROVER_ROLE, when: [{ id: RULE_ID, session: 'reached', dataClass: 'pii' }] },
       },
-      ...(fault === 'no-label' ? { spare: { needsPlan: false, sideEffects: 'none', ...labelled } } : {}),
+      ...(fault === 'no-label' ? { [`${UPSTREAM_ID}.spare`]: { needsPlan: false, sideEffects: 'none', ...labelled } } : {}),
     },
     planApproverRole: APPROVER_ROLE,
     planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3600 } },
@@ -134,7 +134,7 @@ async function runGate({ mode, dir, agent, person, fault }: GateOptions): Promis
   const approver = tokenApprover({ token: readFileSync(paths.token, 'utf8').trim(), subject: 'rc21c-approver', role: APPROVER_ROLE, caller: shared });
   const upstreamArgs = ['--no-warnings', UPSTREAM, '--upstream', `--log=${paths.upstreamLog}`, ...(fault === 'no-label' ? ['--spare'] : [])];
   const base = {
-    roles: { [AGENT_ROLE]: { tools: tools.map((tool) => tool.name) }, [APPROVER_ROLE]: { tools: [] } },
+    roles: { [AGENT_ROLE]: { tools: tools.map((tool) => `${UPSTREAM_ID}.${tool.name}`) }, [APPROVER_ROLE]: { tools: [] } },
     keys: fileKeyProvider({ path: paths.keys }),
     manifest: { file: paths.manifest, hash: loadManifest(paths.manifest).hash },
     journal: { dir: journal },
@@ -156,6 +156,7 @@ async function runGate({ mode, dir, agent, person, fault }: GateOptions): Promis
     ...(mode === 'enforce' ? { enforceIo: io } : {}),
     backend: proxied.backend,
     toolDefinitions: proxied.toolDefinitions,
+    listed: proxied.listed,
     serverInfo: proxied.serverInfo,
     configKeys: PROXY_CONFIG_KEYS,
     upstream: { ...upstream, forwardedEnv: proxied.forwardedEnv, secrets: [] },

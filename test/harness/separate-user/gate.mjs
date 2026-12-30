@@ -92,7 +92,7 @@ function flowConfig() {
     },
   };
   return {
-    roles: { agent: { tools: ['lookup_invoice', 'issue_refund'] }, finance: { tools: [] } },
+    roles: { agent: { tools: ['counting.lookup_invoice', 'counting.issue_refund'] }, finance: { tools: [] } },
     roleMapping: [
       { when: { issuer: ISSUER, subject: 'mcpack-approver' }, role: 'finance' },
       { when: { issuer: ISSUER, subject: 'agent-approver' }, role: 'finance' },
@@ -130,7 +130,7 @@ function flowConfig() {
 function perlConfig() {
   const perl = deployment.perl;
   return {
-    roles: { agent: { tools: ['perl_echo'] }, finance: { tools: [] } },
+    roles: { agent: { tools: ['perl.perl_echo'] }, finance: { tools: [] } },
     upstreams: [{ id: 'perl', transport: 'stdio', command: perl.program, args: [perl.script] }],
     manifest: { file: join(priv, 'manifest-perl.json'), hash: perl.manifestHash },
     keys: fileKeyProvider({ path: join(priv, 'keys.json') }),

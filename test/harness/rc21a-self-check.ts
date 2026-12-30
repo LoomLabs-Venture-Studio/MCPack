@@ -45,6 +45,7 @@ import {
   ACTION_KEY_KEPT,
   FAULTS,
   REGION_KEY,
+  UPSTREAM_ID,
   parseLog,
   resultMetaKeys,
   rootPaths,
@@ -221,10 +222,13 @@ interface Progress {
   readonly total?: number;
 }
 
+/** The upstream's tool `name` as the column's agent calls it: a gate has the upstream's ID in front. */
+const named = (s: Session, name: string): string => (s.column === 'control' ? name : `${UPSTREAM_ID}.${name}`);
+
 async function call(s: Session, name: string, args: Json, meta?: Json, progress?: Progress[]): Promise<CallToolResult> {
   const options = progress === undefined ? undefined : { onprogress: (p: Progress) => void progress.push({ progress: p.progress, ...(p.total === undefined ? {} : { total: p.total }) }) };
   return (await s.client.callTool(
-    { name, arguments: args, ...(meta === undefined ? {} : { _meta: meta }) },
+    { name: named(s, name), arguments: args, ...(meta === undefined ? {} : { _meta: meta }) },
     options as never,
   )) as CallToolResult;
 }
@@ -315,7 +319,7 @@ async function check5(s: Session): Promise<void> {
   const result = await call(s, 'result_with_action_key', {});
   const keys = resultMetaKeys(result);
   const text = JSON.stringify(result);
-  const wire = readLog(s.paths.wire).filter((event) => event.ev === 'result' && event.tool === 'result_with_action_key').at(-1);
+  const wire = readLog(s.paths.wire).filter((event) => event.ev === 'result' && event.tool === named(s, 'result_with_action_key')).at(-1);
   const wireKeys = Array.isArray(wire?.metaKeys) ? (wire.metaKeys as string[]) : [];
   const removed = ['rc21a-result', 'rc21a-vendor', 'rc21a-bare', 'rc21a-lookalike', 'rc21a-upstream-hop', 'rc21a-mcpack-family'];
   const leaked = removed.filter((marker) => text.includes(marker));
@@ -378,7 +382,7 @@ async function evidenceChecks(s: Session): Promise<void> {
   let last = await check_();
   const deadline = performance.now() + WAIT_MS;
   // The drain sends records to the sink a few seconds after a call: wait for the last call's `authorized` record.
-  const want = s.column === 'enforce' ? /authorized\s+hold_me|held\s+hold_me/ : /authorized\s+result_with_action_key/;
+  const want = s.column === 'enforce' ? /(authorized|held)\s+metatest\.hold_me/ : /authorized\s+metatest\.result_with_action_key/;
   while ((last.code !== 0 || !want.test(last.stdout)) && performance.now() < deadline) {
     await sleep(1_500);
     last = await check_();
@@ -386,7 +390,7 @@ async function evidenceChecks(s: Session): Promise<void> {
   const section = last.stdout.split(/^== /m).find((part) => part.startsWith(`${s.column} `)) ?? '';
   check('E', s.column, last.code === 0 && /evidence chain: PASS/.test(section), '--check: the evidence chain verifies', show(last));
   const records = section.split('\n').filter((line) => /^\s+evidence\s/.test(line));
-  const authorizedEcho = records.filter((line) => /authorized\s+echo_meta/.test(line));
+  const authorizedEcho = records.filter((line) => /authorized\s+metatest\.echo_meta/.test(line));
   const dropped = authorizedEcho.find((line) => line.includes('example.com/other') || /"dropped":[1-9]/.test(line));
   if (s.column === 'watch') {
     check('3', s.column, authorizedEcho.some((line) => /"wouldDrop":\["example\.com\/other"\]/.test(line)), 'watch: the authorized record for the call lists "example.com/other" under meta.wouldDrop', records.join('\n'));
