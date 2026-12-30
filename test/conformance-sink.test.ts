@@ -6,7 +6,7 @@
  *   records, chained on both chains by core's chain, that pass
  *   `verifyEvidenceChain`.
  * - The journal stand-in: core's drain and buffer run over it (B1).
- * - `checkEvidenceSink` (§3.4's I1–I5, O1–O3, S1–S3, B1–B2): a correct sink
+ * - `checkEvidenceSink` (§3.4's I1–I6, O1–O4, S1–S3, B1–B2): a correct sink
  *   and the reference file sink pass; each broken sink fails exactly its
  *   checks; no message quotes a record or an adapter's error.
  */
@@ -56,6 +56,9 @@ import {
   staleAnswerOnAbortSinks,
   slowOnceSinks,
   tearingSinks,
+  numberAloneSinks,
+  overwritingSinks,
+  storingThenRejectingSinks,
   tooHighSinks,
   waitingSinks,
 } from './support/broken-sinks.js';
@@ -289,7 +292,7 @@ describe('the journal stand-in: core\'s drain and buffer over it', () => {
 
 /** A suite run takes a few seconds at most; a generous bound (only timeout tests get short ones). */
 const SUITE_MS = 60_000;
-const ORDER = ['I1', 'I2', 'I3', 'I4', 'I5', 'O1', 'O2', 'O3', 'O4', 'S1', 'S2', 'S3', 'B1', 'B2'];
+const ORDER = ['I1', 'I2', 'I3', 'I4', 'I5', 'I6', 'O1', 'O2', 'O3', 'O4', 'S1', 'S2', 'S3', 'B1', 'B2'];
 
 const failing = (report: ConformanceReport): string[] => report.results.filter((r) => r.status === 'fail').map((r) => r.id);
 const result = (report: ConformanceReport, id: string): CheckResult => report.results.find((r) => r.id === id)!;
@@ -343,14 +346,14 @@ describe('checkEvidenceSink: sinks that keep the contract', () => {
     expect(report.results.map((r) => r.id)).toEqual(ORDER);
     expect(report.results.every((r) => r.status === 'pass' && r.level === 'required')).toBe(true);
     expect(report.results.map((r) => r.property)).toEqual([
-      ...Array(5).fill('idempotent_ack'), ...Array(4).fill('record_ordering'), ...Array(3).fill('fail_closed'), 'buffer_draining', 'buffer_draining',
+      ...Array(6).fill('idempotent_ack'), ...Array(4).fill('record_ordering'), ...Array(3).fill('fail_closed'), 'buffer_draining', 'buffer_draining',
     ]);
-    // Storage names the suite picks: [a-z0-9-]{1,32}, one per check (I4 opens two instances over one).
+    // Storage names the suite picks: [a-z0-9-]{1,32}, one per check (I4 and I6 open more than one instance over theirs).
     const names = [...h.storages.keys()];
-    expect(names).toHaveLength(13);
+    expect(names).toHaveLength(14);
     for (const name of names) expect(name).toMatch(/^[a-z0-9-]{1,32}$/);
-    expect(h.counts.opened).toBe(16);
-    expect(h.counts.closed).toBe(16);
+    expect(h.counts.opened).toBe(18);
+    expect(h.counts.closed).toBe(18);
     // B2's advisory figures, from B1's measured rate.
     expect(result(report, 'B2').measurements).toEqual({ recordsPerSecond: expect.any(Number), drain256MiBSeconds: expect.any(Number) });
     expect(result(report, 'B2').measurements!.recordsPerSecond).toBeGreaterThan(0);
@@ -423,9 +426,9 @@ describe('checkEvidenceSink: the reference file sink (draft §3.5; ROADMAP SC1)'
 
 describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4)', () => {
   const cases: [string, () => SinkHarness, string[], Partial<EvidenceSinkCheckOptions>?][] = [
-    ['acknowledges five above what it holds', tooHighSinks, ['I1', 'I2', 'I3', 'I4', 'I5']],
-    // Its pending record is invisible to another open instance, which stores it too (I4).
-    ['acknowledges a record before holding it', ackBeforeHoldSinks, ['I4', 'I5']],
+    ['acknowledges five above what it holds', tooHighSinks, ['I1', 'I2', 'I3', 'I4', 'I5', 'I6']],
+    // Its pending record is invisible to another open instance, which stores it too (I4), or stores another record under its number (I6).
+    ['acknowledges a record before holding it', ackBeforeHoldSinks, ['I4', 'I5', 'I6']],
     // M1: what it holds is read once per instance, so two instances open at once (two copies) store records twice.
     ['reads what it holds once per instance', cachingSinks, ['I4']],
     // 20-RV-8: reads what it holds now, but not atomically with its append: two instances writing at the same moment store records twice.
@@ -441,6 +444,10 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
     ['moves a replayed record to the end and answers {} under an aborted signal (the review\'s)', reorderingEmptyAnswerSinks, ['I4', 'S1']],
     // I5: what it acknowledges must be held with every record before it.
     ['holds all of a batch but its second record, and acknowledges the batch', gapSinks, ['I4', 'I5', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
+    // §9.4 rule 3: a record is a replay only if it is the record held under its number.
+    ['skips a held number without comparing the record', numberAloneSinks, ['I6']],
+    ['replaces what it holds under a number with what it is sent', overwritingSinks, ['I6']],
+    ['stores the new records of a batch, then rejects it for another record under a held number', storingThenRejectingSinks, ['I6']],
     ['drops a field it does not know', droppingSinks, ['O3', 'O4']],
     ['skips records of a phase it does not know, and acknowledges them', phaseSkippingSinks, ['O4']],
     ['drops a batch that starts with a phase it does not know', firstPhaseRoutingSinks, ['O4']],
@@ -476,6 +483,42 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
     expect(result(report, 'B2').message).toMatch(/^1 of \d+ writes took longer than sinkTimeoutMs \(1,000 ms\); first: write 1\. A slower sink never drains, and D9 would refuse gated calls$/);
     expect(result(report, 'B1').status).toBe('pass');
   }, 30_000);
+
+  it('I6 says what to do', async () => {
+    const i6 = async (h: SinkHarness): Promise<string | undefined> => result(await checkEvidenceSink(h.open, hooks(h)), 'I6').message;
+    const skips = await i6(numberAloneSinks());
+    expect(skips).toMatch(/^4 of 4 writes with another record under a held number resolved \(first: other records, by the instance that wrote\): compare each record's hash/);
+    expect(skips).toMatch(/readBack changed \(16 values before, 24 after\): a batch with another record under a held number must store, replace and remove nothing$/);
+    expect(await i6(overwritingSinks())).toContain('4 of 4 writes with another record under a held number resolved');
+    expect(await i6(storingThenRejectingSinks())).toBe('readBack changed (16 values before, 24 after): a batch with another record under a held number must store, replace and remove nothing');
+  }, SUITE_MS);
+
+  it('I6: a sink that rejects every write after it refused one fails on the true batch', async () => {
+    const h = memorySinks();
+    const latched = new Set<string>();
+    const open: SinkOpener = async (place) => {
+      const sink = await h.open(place);
+      const write = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
+        if (latched.has(place.storage)) throw new Error(SENTINEL);
+        try {
+          return await sink.write(batch, signal);
+        } catch (error: unknown) {
+          if (place.storage.startsWith('i6-')) latched.add(place.storage);
+          throw error;
+        }
+      };
+      return { name: 'latching', destination: sink.destination, write, close: () => sink.close() };
+    };
+    const report = await checkEvidenceSink(open, hooks(h));
+    expect(failing(report)).toEqual(['I6']);
+    expect(result(report, 'I6').message).toBe('after the rejections, the true batch sent again rejected; after the rejections, the true batch sent to the new instance rejected');
+  }, SUITE_MS);
+
+  it('I6: the highest seed still gives another chain', async () => {
+    const h = memorySinks();
+    const report = await checkEvidenceSink(h.open, hooks(h, { seed: Number.MAX_SAFE_INTEGER }));
+    expect(failing(report)).toEqual([]);
+  }, SUITE_MS);
 
   it('messages name the check\'s finding with counts and evidenceSeqs', async () => {
     const tooHigh = await checkEvidenceSink(tooHighSinks().open, hooks(tooHighSinks()));
@@ -603,7 +646,7 @@ describe('checkEvidenceSink: hooks and sinks that misbehave', () => {
   it('readBack that rejects or returns no array fails the checks that read back', async () => {
     const h = memorySinks();
     const rejects = await checkEvidenceSink(h.open, { readBack: () => Promise.reject(new Error('x')), fault: h.fault });
-    expect(failing(rejects)).toEqual(['I4', 'I5', 'O1', 'O2', 'O3', 'O4', 'S1', 'S2', 'S3', 'B1']);
+    expect(failing(rejects)).toEqual(['I4', 'I5', 'I6', 'O1', 'O2', 'O3', 'O4', 'S1', 'S2', 'S3', 'B1']);
     expect(result(rejects, 'O1').message).toBe('readBack rejected');
     const notArray = await checkEvidenceSink(h.open, { readBack: async () => 'records' as never, fault: h.fault });
     expect(result(notArray, 'O1').message).toBe('readBack did not return an array');
@@ -719,8 +762,10 @@ describe('checkEvidenceSink: what an adapter can get wrong beyond a check', () =
       return h.open(place);
     };
     const report = await checkEvidenceSink(open, hooks(h));
-    expect(failing(report)).toEqual(['I4']);
+    // I6 opens a second instance too.
+    expect(failing(report)).toEqual(['I4', 'I6']);
     expect(result(report, 'I4').message).toBe('the opener threw or rejected');
+    expect(result(report, 'I6').message).toBe('the opener threw or rejected');
   }, SUITE_MS);
 
   it('a sink that never recovers after its storage was down: S3 names the replay, and B1 fails', async () => {
@@ -740,7 +785,8 @@ describe('checkEvidenceSink: what an adapter can get wrong beyond a check', () =
       return { name: 'stuck', destination: sink.destination, write, close: () => sink.close() };
     };
     const report = await checkEvidenceSink(open, hooks(h, { sinkTimeoutMs: 100 }));
-    expect(failing(report)).toEqual(['S3', 'B1']);
+    // It also never recovers after the rejection I6 asks for.
+    expect(failing(report)).toEqual(['I6', 'S3', 'B1']);
     expect(result(report, 'S3').message).toBe('the replay after up() rejected');
   }, SUITE_MS);
 });

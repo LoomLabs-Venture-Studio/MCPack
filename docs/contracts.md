@@ -2194,7 +2194,7 @@ export function checkRiskEngine(engine: RiskEngine, options?: RiskEngineCheckOpt
 
 /**
  * Check an evidence sink against ADR-004 v1 (docs/contracts.md §9.4, §14.4):
- * I1–I5 (idempotent acknowledgements), O1–O4 (record ordering), S1–S3
+ * I1–I6 (idempotent acknowledgements), O1–O4 (record ordering), S1–S3
  * (failing closed) and B1–B2 (draining core's buffer), in that order, each
  * on fresh storage. `open` makes a new instance over the storage named;
  * `options.readBack` reads what a storage holds. Without `options.fault`, S3
@@ -2482,6 +2482,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | I3 | idempotent_ack | A stale batch, all below what is held: the raw answer is the highest held, never lower. A sink that always answers a huge number fails here and in I5 |
 | I4 | idempotent_ack | A new instance over the same storage, given a replay, answers as I1–I3. So do two instances opened before either writes, with overlapping writes and replays interleaved between them and neither closed in between, and with writes of both started at the same moment (`Promise.all`). After the first two instances, and at the end, `readBack` holds each `evidenceSeq` once, unchanged, in order, and passes `verifyEvidenceChain` |
 | I5 | idempotent_ack | Every raw answer is a whole number, and none is above the highest record `readBack` shows with every record before it (an answer of n says 1..n are held) |
+| I6 | idempotent_ack | With `evidenceSeq` 1..n held, a batch with other records under held numbers, and one that starts with true replays, goes on with another record under a held number and then new numbers, each reject, through the instance that wrote and through a new one (§9.4 rule 3; any rejection counts). `readBack` is then what it was, and the true batch sent again is acknowledged as before |
 | O1 | record_ordering | `readBack` is contiguous from 1, ascending, and passes `verifyEvidenceChain` |
 | O2 | record_ordering | With a clock reset in the records (`ts` going down), order still follows `evidenceSeq`, and O1 holds |
 | O3 | record_ordering | Records carrying an unknown optional field (`probeField`) are stored and read back unchanged, once each and in `evidenceSeq` order (`readBack` is not sorted before it is judged), and pass `verifyEvidenceChain` |

@@ -1,6 +1,6 @@
 /**
  * The evidence-sink checks of the conformance suite (contracts draft §2.2,
- * §3.3, §3.4): I1–I5, O1–O4, S1–S3, B1 and B2.
+ * §3.3, §3.4): I1–I6, O1–O4, S1–S3, B1 and B2.
  *
  * They judge with core's own code (D-20-05): the records come from core's
  * journal chain (`sampleEvidenceRecords`' generator), read-back order is
@@ -10,7 +10,7 @@
  *
  * - Each check opens fresh storage, named `<check>-<8 random hex digits>`,
  *   and the suite calls `close()` on every sink it opened. I4 opens four
- *   instances over one storage, two of them open at once.
+ *   instances over one storage, two of them open at once; I6 opens two.
  * - Where §3.4 says "raw answer", the sink's own `ackedThroughSeq` is
  *   judged, before core would clamp it.
  * - Each write's signal aborts past `sinkTimeoutMs`, as the drain's does
@@ -615,6 +615,52 @@ async function neverAhead(run: CheckRun, records: readonly EvidenceWireRecord[])
   );
 }
 
+/**
+ * I6: under numbers the storage holds, another record is refused (docs/contracts.md §9.4 rule 3). The storage holds
+ * the first 16 records; `other` has the same numbers in another chain. Through the instance that wrote and through a
+ * new one, a batch of `other`'s records, and one that starts with true replays and goes on with `other`'s to new
+ * numbers, must each reject (any rejection counts). readBack is then what it was, and the true batch is acknowledged
+ * as before, after which readBack is still what it was.
+ */
+async function otherRecord(run: CheckRun, records: readonly EvidenceWireRecord[], other: readonly EvidenceWireRecord[]): Promise<CheckOutcome> {
+  const writer = await run.open();
+  if (typeof writer === 'string') return failed(writer);
+  const held = span(records, 1, 16);
+  const setup = await run.write(writer, held);
+  if (setup.threw) return failed('the first write rejected, before the batches with other records');
+  const before = await run.readBack();
+  if (typeof before === 'string') return failed(before);
+  const was = before.map(canonical);
+  /** readBack compared with what it was after the first write. */
+  const moved = async (): Promise<string | undefined> => {
+    const back = await run.readBack();
+    if (typeof back === 'string') return back;
+    if (back.length === was.length && back.every((item, i) => canonical(item) === was[i])) return undefined;
+    return `readBack changed (${was.length} values before, ${back.length} after): a batch with another record under a held number must store, replace and remove nothing`;
+  };
+  const added = await run.open();
+  if (typeof added === 'string') return failed(added);
+  const batches: readonly (readonly [string, readonly EvidenceWireRecord[]])[] = [
+    ['other records', span(other, 1, 16)],
+    ['true replays, then another record and new numbers', [...span(records, 9, 12), ...span(other, 13, RECORDS)]],
+  ];
+  const resolved: string[] = [];
+  for (const [who, sink] of [['the instance that wrote', writer], ['a new instance', added]] as const) {
+    for (const [what, batch] of batches) {
+      if (!(await run.write(sink, batch)).threw) resolved.push(`${what}, by ${who}`);
+    }
+  }
+  const accepted =
+    resolved.length === 0
+      ? undefined
+      : `${resolved.length} of 4 writes with another record under a held number resolved (first: ${resolved[0]}): compare each record's hash with the one held under its number, and reject the whole batch when it differs or you can't tell`;
+  const changed = await moved();
+  if (accepted !== undefined || changed !== undefined) return verdict(accepted, changed);
+  const again = answered(await run.write(writer, held), 16, 'after the rejections, the true batch sent again');
+  const elsewhere = answered(await run.write(added, held), 16, 'after the rejections, the true batch sent to the new instance');
+  return verdict(again, elsewhere, await moved());
+}
+
 /** Write `records` in the batches that end at `ends`, close, and read back. */
 async function inBatches(run: CheckRun, records: readonly EvidenceWireRecord[], ends: readonly number[]): Promise<readonly unknown[] | string> {
   const sink = await run.open();
@@ -862,7 +908,7 @@ const spec = (id: string, property: ConformanceProperty, run: () => CheckOutcome
 
 /**
  * Check an evidence sink against ADR-004 v1 (docs/contracts.md §9.4, §14.4):
- * I1–I5 (idempotent acknowledgements), O1–O4 (record ordering), S1–S3
+ * I1–I6 (idempotent acknowledgements), O1–O4 (record ordering), S1–S3
  * (failing closed) and B1–B2 (draining core's buffer), in that order, each
  * on fresh storage. `open` makes a new instance over the storage named;
  * `options.readBack` reads what a storage holds. Without `options.fault`, S3
@@ -908,6 +954,9 @@ export async function checkEvidenceSink(open: SinkOpener, options: EvidenceSinkC
   const sample = (clockStepBackMs: number, probeField: boolean): readonly EvidenceWireRecord[] =>
     chainSample({ count: RECORDS, seed, setting: SETTING, clockStepBackMs, probeField }).records;
   const plain = sample(0, false);
+  // I6: the same numbers in another chain (another seed; the first record, a checkpoint, doesn't depend on it).
+  const otherSeed = seed === Number.MAX_SAFE_INTEGER ? seed - 1 : seed + 1;
+  const other = chainSample({ count: RECORDS, seed: otherSeed, setting: SETTING, clockStepBackMs: 0, probeField: false }).records;
   const stepped = sample(STEP_BACK_MS, false);
   const probed = sample(0, true);
   const unknownPhase = withProbePhase(chainSample({ count: UNKNOWN_RECORDS, seed, setting: SETTING, clockStepBackMs: 0, probeField: true })).records;
@@ -917,6 +966,7 @@ export async function checkEvidenceSink(open: SinkOpener, options: EvidenceSinkC
     spec('I3', 'idempotent_ack', guarded(suite, 'I3', (run) => twoWrites(run, plain, 12, [3, 6], 'the stale batch'))),
     spec('I4', 'idempotent_ack', guarded(suite, 'I4', (run) => newInstance(run, plain))),
     spec('I5', 'idempotent_ack', guarded(suite, 'I5', (run) => neverAhead(run, plain))),
+    spec('I6', 'idempotent_ack', guarded(suite, 'I6', (run) => otherRecord(run, plain, other))),
     spec('O1', 'record_ordering', guarded(suite, 'O1', (run) => ordered(run, plain))),
     spec('O2', 'record_ordering', guarded(suite, 'O2', (run) => ordered(run, stepped))),
     spec('O3', 'record_ordering', guarded(suite, 'O3', (run) => unchanged(run, probed))),

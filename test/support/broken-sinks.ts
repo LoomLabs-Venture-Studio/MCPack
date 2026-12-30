@@ -73,6 +73,8 @@ interface Variant {
   readonly onBatch?: (storage: MemoryStorage, batch: readonly EvidenceRecord[], fresh: EvidenceRecord[]) => EvidenceRecord[] | void;
   /** Under an already-aborted signal, resolve with this instead of checking the signal. */
   readonly onAborted?: () => unknown;
+  /** Skips a number it holds without looking at the record (default false: it rejects another record, rule 3). */
+  readonly skipsByNumber?: boolean;
 }
 
 /** Per-instance state a variant may keep (a write-behind cache, a pending record). */
@@ -89,6 +91,15 @@ function append(storage: MemoryStorage, fresh: readonly EvidenceRecord[]): void 
     storage.records.push(record);
     storage.held = Math.max(storage.held, record.evidenceSeq);
   }
+}
+
+/** Whether the batch has another record than the one held (or pending) under a number at or below `top`. */
+function otherHeld(storage: MemoryStorage, instance: Instance, batch: readonly EvidenceRecord[], top: number): boolean {
+  return batch.some((record) => {
+    if (record.evidenceSeq > top) return false;
+    const held = [...(storage.records as EvidenceRecord[]), ...instance.pending].find((r) => r.evidenceSeq === record.evidenceSeq);
+    return held !== undefined && held.hash !== record.hash;
+  });
 }
 
 /** The correct sink, changed by `variant`. */
@@ -129,6 +140,7 @@ function harness(variant: Variant = {}): SinkHarness {
           return { ackedThroughSeq: answer };
         }
         await variant.before?.(storage, instance);
+        if (variant.skipsByNumber !== true && otherHeld(storage, instance, batch, top())) throw fail('another record is held under a number of the batch');
         const filtered = batch.filter((r) => r.evidenceSeq > top());
         const fresh = variant.onBatch?.(storage, batch, filtered) ?? filtered;
         await (variant.store ?? ((s, f) => append(s, f)))(storage, fresh, signal, instance);
@@ -162,9 +174,40 @@ function harness(variant: Variant = {}): SinkHarness {
   };
 }
 
-/** A correct sink: idempotent by evidenceSeq, stores as given, refuses an aborted signal and a down storage. */
+/** A correct sink: idempotent by evidenceSeq, rejects another record under a held number, stores as given, refuses an aborted signal and a down storage. */
 export function memorySinks(): SinkHarness {
   return harness();
+}
+
+/** Skips a record whose number it holds, whatever the record: I6. */
+export function numberAloneSinks(): SinkHarness {
+  return harness({ skipsByNumber: true });
+}
+
+/** Writes each record over the one it holds under that number, and never rejects: I6. */
+export function overwritingSinks(): SinkHarness {
+  return harness({
+    skipsByNumber: true,
+    onBatch: (storage, batch) => {
+      for (const record of batch) {
+        const at = storage.records.findIndex((held) => (held as EvidenceRecord).evidenceSeq === record.evidenceSeq);
+        if (at >= 0) storage.records[at] = record;
+      }
+    },
+  });
+}
+
+/** Stores a batch's new records first, and only then rejects it for another record under a held number: I6. */
+export function storingThenRejectingSinks(): SinkHarness {
+  return harness({
+    skipsByNumber: true,
+    onBatch: (storage, batch, fresh) => {
+      const other = otherHeld(storage, { pending: [] }, batch, storage.held);
+      if (!other) return undefined;
+      append(storage, fresh);
+      throw fail('another record is held under a number of the batch');
+    },
+  });
 }
 
 /** A correct sink that, while its storage is down, waits until the write's signal aborts, then rejects. */
