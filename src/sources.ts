@@ -118,7 +118,8 @@ export async function startSources(sources: readonly Source[], log: (line: strin
     return start.value.gone() ? [{ id, error: new Error(`MCPack: upstream ${JSON.stringify(id)} started, but stopped before the gate could serve.`) }] : [];
   });
   if (failures.length === 0) return running;
-  await stopSources(running);
+  // The refusal is what the operator needs, also if a server could not be stopped cleanly.
+  await stopSources(running).catch(() => undefined);
   throw refusal(failures, sources.length);
 }
 

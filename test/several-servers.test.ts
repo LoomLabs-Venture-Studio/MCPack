@@ -438,6 +438,14 @@ describe('the seam by itself', () => {
     expect(closed).toEqual(['a', 'c', 'a', 'c']);
   });
 
+  it('a server that can\'t be stopped cleanly does not hide why the start was refused', async () => {
+    closed.length = 0;
+    const failing = source('b', { error: new Error('MCPack: upstream "b" could not be started (ENOENT).') });
+    const run = startSources([source('a', { stuck: true }), failing], () => undefined);
+    expect(await refusal(run)).toBe('MCPack: upstream "b" could not be started (ENOENT).');
+    expect(closed).toEqual(['a']);
+  });
+
   it('a log that fails on a line that waited fails no server; a name that none lists has no server', async () => {
     const said: string[] = [];
     const log = (line: string): void => {
