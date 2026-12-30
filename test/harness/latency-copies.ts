@@ -92,7 +92,16 @@ export interface BusyIdleStep {
   readonly form: 'one-copy' | 'two-copies';
   readonly rep: number;
 }
-export type DurableStep = SingleStep | TwoCopyStep | BusyIdleStep;
+/** 21C: one run of the checked cell, G0′h (latency-checked.ts). */
+export interface CheckedStep {
+  readonly kind: 'checked';
+  readonly workload: 'W1';
+  readonly layer: 'L1';
+  readonly variant: 'G0h';
+  readonly conc: number;
+  readonly rep: number;
+}
+export type DurableStep = SingleStep | TwoCopyStep | BusyIdleStep | CheckedStep;
 
 /**
  * Every run of a durable session, in order. Per repetition and N: B1′, G0′d,
@@ -100,8 +109,15 @@ export type DurableStep = SingleStep | TwoCopyStep | BusyIdleStep;
  * so each pair alternates its order. Then, in {@link BUSY_IDLE_REPS}, the
  * one-busy-one-idle cell: one copy, then two, on even repetitions, the
  * reverse on odd ones. Without `copies`, only B1′, G0′d and Gp′d.
+ * In the repetitions of `checkedReps` (21C), the checked cell G0′h ends each
+ * row (and so starts it on odd ones); the others keep their order.
  */
-export function durableSessionPlan(opts: { readonly reps: number; readonly conc: readonly number[]; readonly copies: boolean }): DurableStep[] {
+export function durableSessionPlan(opts: {
+  readonly reps: number;
+  readonly conc: readonly number[];
+  readonly copies: boolean;
+  readonly checkedReps?: readonly number[];
+}): DurableStep[] {
   const plan: DurableStep[] = [];
   for (let rep = 0; rep < opts.reps; rep++) {
     const even = rep % 2 === 0;
@@ -115,6 +131,7 @@ export function durableSessionPlan(opts: { readonly reps: number; readonly conc:
         rep,
       }));
       if (opts.copies) row.push({ kind: 'two-copy', conc, rep });
+      if (opts.checkedReps?.includes(rep)) row.push({ kind: 'checked', workload: 'W1', layer: 'L1', variant: 'G0h', conc, rep });
       plan.push(...(even ? row : row.reverse()));
     }
     if (opts.copies && BUSY_IDLE_REPS.includes(rep)) {
