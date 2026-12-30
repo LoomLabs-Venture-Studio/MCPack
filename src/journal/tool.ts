@@ -192,7 +192,7 @@ Commands:
       exist. POSIX only.
   enforce check [--gate-user <name|uid>] [--policy-root <dir>] [--journal <dir>] [--keys <file>]
                 [--manifest <file>] [--wrapper <file>] [--service-file <file>] [--script <file>]
-                [--upstream-code <p>]... [--path <p>]... [--ca <file>] [--json]
+                [--upstream-code <p>]... [--path <p>]... [--ca <file>]... [--json]
       A dry run, before the first start, of the checks on accounts and files
       that enforce mode makes at startup: root, privileges, owner, mode, sudo
       and wsl, for the user running it (which must not be root) or, with
@@ -239,8 +239,9 @@ Options:
                 tree and each --upstream-code root included); repeat --path
                 and --upstream-code for each
   --ca <file>   enforce check: a remote upstream's CA file (caFile), which
-                must be root's, a regular file and not a link.
-                pins: the CA file for --url (caFile's rules)
+                must be root's, a regular file and not a link; repeat it
+                for each (a file named twice is judged once).
+                pins: the CA file for --url (caFile's rules), once
   -h, --help    Print this help
   --version     Print the version
 
@@ -358,7 +359,7 @@ const OPTIONS = {
   script: { type: 'string' },
   'upstream-code': { type: 'string', multiple: true },
   path: { type: 'string', multiple: true },
-  ca: { type: 'string' },
+  ca: { type: 'string', multiple: true },
   help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean' },
 } as const;
@@ -371,8 +372,8 @@ type Values = {
       : boolean;
 };
 
-/** The options that may be given more than once (`--env`, `--secret-header` and `--header` of `manifest pins`; `--upstream-code` and `--path` of `enforce check`). */
-const REPEATABLE: ReadonlySet<keyof typeof OPTIONS> = new Set(['env', 'secret-header', 'header', 'upstream-code', 'path']);
+/** The options that may be given more than once (`--env`, `--secret-header` and `--header` of `manifest pins`; `--upstream-code`, `--path` and `--ca` of `enforce check`; `manifest pins` takes one `--ca`). */
+const REPEATABLE: ReadonlySet<keyof typeof OPTIONS> = new Set(['env', 'secret-header', 'header', 'upstream-code', 'path', 'ca']);
 
 /** What every command gets: where to print, the file operations, the clock. */
 interface Ctx {
@@ -575,7 +576,7 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
         ...(values.bearer === undefined ? {} : { bearer: values.bearer }),
         secretHeaders: values['secret-header'] ?? [],
         headers: values.header ?? [],
-        ...(values.ca === undefined ? {} : { caFile: values.ca }),
+        ...(values.ca === undefined ? {} : { caFile: values.ca[0]! }),
       });
       if ('problem' in built) return usage(built.problem.replace(/\.$/, ''));
       return manifestPins(values, undefined, ctx, built.upstream);
@@ -587,6 +588,7 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
 /** `manifest pins`'s own usage rules: one form, then each value's (none is repeated in a message). */
 function pinsUsage(values: Values, command: readonly string[] | undefined): string | undefined {
   // Never the value: a URL or a header may hold a credential.
+  if ((values.ca?.length ?? 0) > 1) return '--ca is given more than once';
   if (values.url !== undefined) {
     if (values.tools !== undefined || values.env !== undefined || command !== undefined) {
       return '--url is its own form of manifest pins: --tools, --env and a command after -- do not go with it';

@@ -62,9 +62,9 @@ export const ENFORCE_LIMITS = Object.freeze({
   envNames: 64,
   envBytes: 64 * 1_024,
   paths: 64,
-  upstreamCode: 16,
-  /** `declaredPrograms`: at most 16 entries, each with 1 to 16 `code` paths (board decision of 2026-12-16). */
-  declaredPrograms: 16,
+  upstreamCode: 64,
+  /** `declaredPrograms`: at most 64 entries (one per tool server), each with 1 to 16 `code` paths. */
+  declaredPrograms: 64,
   declaredProgramCode: 16,
 });
 
@@ -201,7 +201,7 @@ function shown(value: string): string {
 }
 
 /**
- * `config.enforce.declaredPrograms` (board decision of 2026-12-16): at most 16 entries of exactly `upstream`, `program`
+ * `config.enforce.declaredPrograms` (board decision of 2026-12-16): at most 64 entries of exactly `upstream`, `program`
  * and `code`; `upstream` a string within the bounds, each upstream named at most once; `program` an absolute path;
  * `code` 1 to 16 absolute paths. Whether each `upstream` names a `config.upstreams` entry is
  * {@link checkDeclaredUpstreams}'s, which reads the snapshot's `upstreams`.

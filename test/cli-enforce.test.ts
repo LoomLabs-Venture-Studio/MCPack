@@ -304,6 +304,30 @@ describe('EC-4: the paths the flags give (§1.8): trusted ones root\'s, private 
     expect(line(wrapper, 'mode')).toMatch(/^mode fail \(/);
   });
 
+  it('--ca once for each remote server: each file is judged and named on its own, and a file named twice is judged once', async () => {
+    const base = seam();
+    const pem = (p: string): boolean => p.endsWith('.pem');
+    const with1500 = (...bad: readonly string[]): EnforceIo => ({
+      ...base,
+      lstat: (p) => (pem(p) ? { type: 'file', uid: bad.includes(p) ? 1500 : 0, mode: 0o100644 } : base.lstat!(p)),
+    });
+    const flags = ['--ca', '/etc/mcpack/a.pem', '--ca', '/etc/mcpack/b.pem'];
+    expect((await run([...CHECK, ...flags], with1500())).code).toBe(MCPACK_EXIT.ok);
+    for (const bad of ['/etc/mcpack/a.pem', '/etc/mcpack/b.pem']) {
+      const r = await run([...CHECK, ...flags], with1500(bad));
+      expect(r.code).toBe(MCPACK_EXIT.refused);
+      expect(line(r, 'owner')).toBe(`owner fail (${bad} belongs to user 1500, not root)`);
+    }
+    const once = await run([...CHECK, '--ca', '/etc/mcpack/a.pem'], with1500());
+    const twice = await run([...CHECK, '--ca', '/etc/mcpack/a.pem', '--ca', '/etc/mcpack/./a.pem'], with1500());
+    expect(line(twice, 'owner')).toBe(line(once, 'owner'));
+    expect(line(twice, 'owner')).toMatch(/^owner pass \(\d+ paths\)$/);
+    // `manifest pins` takes one.
+    const pins = await run(['manifest', 'pins', '--upstream', 'x', '--url', 'https://example.test/mcp', '--ca', '/a.pem', '--ca', '/b.pem'], seam());
+    expect(pins.code).toBe(MCPACK_EXIT.usage);
+    expect(pins.err).toContain('--ca is given more than once');
+  });
+
   it('a journal directory that doesn\'t exist yet is judged by its parent, as at the first start', async () => {
     const reads = seam();
     const missing: EnforceIo = { ...reads, lstat: (p) => (p === '/srv/private/journal' ? { error: 'ENOENT' } : reads.lstat!(p)) };
@@ -377,7 +401,9 @@ describe('EC-6: usage errors (2) refuse before anything is read', () => {
     [['somewhere'], 'enforce check takes no operand'],
     [['--', 'x'], 'enforce check takes no operand'],
     [[...Array.from({ length: 65 }, (_, i) => ['--path', `/p${i}`]).flat()], '--path is given at most 64 times'],
-    [[...Array.from({ length: 17 }, (_, i) => ['--upstream-code', `/p${i}`]).flat()], '--upstream-code is given at most 16 times'],
+    [[...Array.from({ length: 65 }, (_, i) => ['--upstream-code', `/p${i}`]).flat()], '--upstream-code is given at most 64 times'],
+    [[...Array.from({ length: 65 }, (_, i) => ['--ca', `/p${i}`]).flat()], '--ca is given at most 64 times'],
+    [['--ca', '/a', '--ca', 'rel'], '--ca must be an absolute path'],
   ];
   it.each(cases)('enforce check %j: %s', async (flags, message) => {
     const r = await run([...CHECK, ...flags], never);
