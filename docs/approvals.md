@@ -37,10 +37,20 @@ An approval is for one tool server and one account. In proxy mode, when MCPack s
 - **The agent** gets, at its check-back: `This call did not run. The tool server it was held for, or MCPack's access to it, has changed. Call the tool again to ask for a new approval.` A plan that ended is refused as one that isn't valid, and the agent declares again.
 - **Asking again works at once.** What ended stops counting toward the person's open plans, waiting holds and above-cap requests of the day. The creation rate and the deployment-wide count stay. A hold that is denied, or expires by itself, still counts until its original end.
 - **A run already going** settles as usual.
-- **A dead letter can still be settled,** as done or not done, but not run again while the server differs. `redispatch` answers `{ ok: true, status: 'uncertain', refusal: 'upstream_changed' }`, with a `dead_letter` record that names `hold.upstream_changed`. Once the old server and credential are back, under a higher generation, it can be run again, unless it was made under a plan: that plan has ended too.
+- **A dead letter can still be settled** while the rulebook has a rule for its tool, but not run again while the server differs, and its `ProofVerifier` isn't asked, so "not done" needs [the override role](#dead-letters-and-the-override-role). `redispatch` answers `{ ok: true, status: 'uncertain', refusal: 'upstream_changed' }`, with a `dead_letter` record that names `hold.upstream_changed`. Once the old server and credential are back, under a higher generation, it can be run again, unless it was made under a plan: that plan has ended too.
 - **After a key change,** an approval can end without its own record or event, and then still counts toward the limits ([which key changes](journal.md#which-key-changes-cost-a-record)).
 
 **When MCPack can't tell whether a hold or plan was recorded.** A call that would be held, or a `declare_intent`, whose commit didn't resolve (a durable-wait timeout, a journal failure) answers `UNAVAILABLE: The server couldn't confirm whether this call was recorded. If it was, it may still be held for approval and run. (decision <id>)`. It gives no advice to retry, because the batch may still land as an ordinary hold or plan: look for the hold in the approver API before repeating a call. It writes no record of its own.
+
+## When the rulebook changes
+
+An approval is also for one rulebook. After a start with another one, nothing that waits is ended, but nothing made under the old one can be used: an approved call isn't run (`status: 'refused'`, `refusal: 'policy_changed'`), and a plan is refused as expired where the tool still needs a plan, also when its approval comes only now. In enforce mode the start says how many there are, beside those it ended:
+
+```
+MCPack: 3 call holds and 2 plans were made under another rulebook and can't be used while this one is in force.
+```
+
+With the same rulebook back, under a higher generation, they can be used again until they expire or their limits are used up. A plan that is used up is counted too. A call that somebody approved meanwhile can't: that refusal is final. Adding, removing or renaming a tool server changes the rulebook too. Watch mode says nothing about them, because a watch copy approves nothing and refuses no call for its plan.
 
 ## The approver API
 
@@ -145,7 +155,7 @@ The same holds for what another copy recorded. A copy can read another copy's de
 
 The agent's check-back follows the same rule. Until a decision is on disk, the agent reads that the call is held, or running, as before it. An agent that asks after the hold's time is told that it expired and did not run only once no approval can be recorded any more; until then it reads that the call is held. To know that, the copy must write to the journal. So a call can read as held long past its `expires_at`: for as long as a copy that stopped after a disk failure, or that is stuck, keeps the journal's write lock ([when the disk is slow or fails](journal.md#when-the-disk-is-slow-or-fails)). No approval is taken meanwhile. Once that copy is stopped, the next check-back says that the call expired.
 
-The same call sent again names the hold that is already there only once that hold is on disk; until then the answer is `UNAVAILABLE`, as to the first call. And a call under a plan that an approver just denied reads that the plan is still waiting for approval until the denial is on disk. If that can't be known within `journal.durableWaitTimeoutMs`, the call gets the generic refusal.
+The same call sent again names the hold that is already there only once that hold is on disk; until then the answer is `UNAVAILABLE`, as to the first call. That answer carries the first one's decision ID, the one on the hold's `held` record, and no new record is written. And a call under a plan that an approver just denied reads that the plan is still waiting for approval until the denial is on disk. If that can't be known within `journal.durableWaitTimeoutMs`, the call gets the generic refusal.
 
 | Status | What it means |
 |---|---|
@@ -213,7 +223,7 @@ proofVerifiers: {
 },
 ```
 
-Only `true` counts as proof. `false`, a throw or no answer within 5 s leaves settling as not done an override (below). The verifier isn't asked once the stored request is gone, because the idempotency key went with it; the action's evidence record then has no `proofVerified`. Settling the latest run deletes the request, so an earlier run can then only be settled as not done by an override.
+Only `true` counts as proof. `false`, a throw or no answer within 5 s leaves settling as not done an override (below). In proxy mode, the verifier isn't asked about a dead letter that was made for another tool server, address or credential than this start's: it would look at the wrong account. The record then says `proofVerified: false`, as for a tool without a verifier. Nor is it asked once the stored request is gone, because the idempotency key went with it; the action's evidence record then has no `proofVerified`. Settling the latest run deletes the request, so an earlier run can then only be settled as not done by an override. MCPack can't see a change behind an own tool, a wrapped server, or the same address and credential. Then the verifier is asked, may look at the new account, find nothing and confirm wrongly: check the old account yourself.
 
 ### `developerApprover`
 
@@ -270,7 +280,8 @@ rulebook: {
 - **`settle_done`**: the call did take effect; an optional `resultRef` (an upstream ID) is recorded.
 - **`settle_not_done`** with a `proofRef` the tool's `ProofVerifier` confirms: the call had no effect; its reservation is released.
 - **`settle_not_done` without confirmed proof is an override**: only the tool's `overrideRole` may do it, and only with a written `reason` (at most 500 characters). It is recorded as an override. `overrideRole` must differ from `role`.
-- **After the tool server or its credential changed,** a `ProofVerifier` may look at the new account, find nothing and confirm wrongly. Check the old account, and settle with the override if in doubt.
+- **In proxy mode, after the tool server, its address or its credential changed,** the `ProofVerifier` isn't asked: it would look at the new account, find nothing and confirm wrongly. Check the old account yourself. "Not done" then needs the override, so for a tool without an `overrideRole` only "done" can be recorded until you add one and start again. With the old server and credential back, the verifier is asked again. MCPack can't see a change behind an own tool, a wrapped server, or the same address and credential. Then the verifier is asked, may look at the new account, find nothing and confirm wrongly: check the old account yourself.
+- **Settle a tool's dead letters before you take its rule away.** Nobody can see or settle a dead letter whose tool isn't served any more, or whose rule has lost its `deadLetter`. In enforce mode each start says how many there are ([the line](journal.md#messages)). A call that was still going when its copy stopped is a dead letter only later, so the first start may not count it.
 - **`redispatch`**: run it again, naming the latest execution, which must be `uncertain`; it carries the same idempotency key. At most 8 attempts per hold. Rules on the person's session count what the call's own earlier run added, so a rule on a data class that the tool itself reaches can refuse the run again (`rules_changed`): settle the dead letter. The agent's next call meets the same rule: with the rule in `hold.when` it is held and runs once approved, with `denyIf` it is refused until the [session](sessions.md) ends.
 - **A run that was never sent doesn't count as the latest.** When MCPack can't reach or verify the tool server (proxy mode; one that MCPack started and that has gone counts too), or a `redispatch` is [recorded too late](#after-a-503-journal_unavailable), the run's execution is `failed` with `notSent: true`, its usage is given back, and the hold is the same dead letter as before. Run it again by naming the same execution as the first time. Each such run counts toward the 8.
 - **`httpStatus` on an execution** is the HTTP status the tool server answered with instead of a result. It doesn't prove that nothing happened: a gateway can send one after the work was done.

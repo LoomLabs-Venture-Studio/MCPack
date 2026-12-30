@@ -507,7 +507,7 @@ describe('GW-V1: one rulebook over all sources', () => {
     await g.surface.handle.destroy({ timeoutMs: 5_000 });
 
     const next = await d.start(setup, { upstreams: [d.files.entry, d.crm.other] });
-    expect(next.lines.filter((line) => line.startsWith('MCPack: ended '))).toEqual([expect.stringMatching(/^MCPack: ended 2 call holds, 1 plan: a tool server's ID, address or credential changed/)]);
+    expect(next.lines.filter((line) => line.startsWith('MCPack: ended '))).toEqual([expect.stringMatching(/^MCPack: ended 2 call holds, 1 plan: a tool server's ID, address or credential changed, or a tool of your own is gone /)]);
     const status = async (id: string) => (await next.surface.handle.approvals.get(BOSS, id))?.status;
     expect([await status(ofCrm), await status(underCrm), await status(ofOwn), await status(ofFiles)]).toEqual(['expired', 'expired', 'pending', 'pending']);
     for (const [tool, id, text] of [['work', ofOwn, 'own did 200'], ['files.work', ofFiles, 'files did 200']] as const) {
@@ -532,5 +532,36 @@ describe('GW-V1: one rulebook over all sources', () => {
     expect(await approve(next, work)).toEqual({ ok: true, status: 'executing' });
     expect(await settled(next, work)).toBe('completed');
     expect(d.crm.received.at(-1)!.headers.authorization).toBe(`Bearer ${d.crm.tokens[0]}`);
+  });
+});
+
+// ─── What a start says, with own tools (21D PR 4's hint and counts) ────────────
+
+describe('what a start says about a gate with own tools', () => {
+  it("a proof verifier under a server's bare tool name: the refusal says the full name", async () => {
+    const d = await deployment();
+    await expect(d.start({}, { proofVerifiers: { flood: async () => true } })).rejects.toThrow(
+      `MCPack: config.proofVerifiers names "flood", which is not a tool; write "files.flood": a tool server's tools carry its ID in front.`,
+    );
+  });
+
+  it('an own tool that is removed: its hold and its plan end, the line says so, and its dead letter is counted as one nobody can settle', async () => {
+    const d = await deployment();
+    const planned = { rules: { work: { ...RULE, needsPlan: true, handlerTimeoutMs: 500 } }, rulebook: { planCaps: { '*': { tools: { work: { calls: 5 } }, maxExpiresInSeconds: 86_400 } } } };
+    const g = await d.start(planned);
+    const { plan_handle } = JSON.parse(await g.call('declare_intent', { goal: 'work', tools: ['work'], limits: { work: { max_calls: 3 } } })) as { plan_handle: string };
+    const letter = await hold(g, 'work', { n: 200, how: 'abort', plan_handle });
+    expect(await approve(g, letter)).toEqual({ ok: true, status: 'executing' });
+    expect(await settled(g, letter)).toBe('uncertain');
+    await hold(g, 'work', { n: 300, plan_handle });
+    await g.surface.handle.destroy({ timeoutMs: 5_000 });
+
+    d.own.tools.splice(0, 1);
+    const kept = { 'files.crash': FREE, 'files.flood': FREE, note: FREE, 'files.work': RULE, 'crm.work': RULE };
+    const next = await d.start({ rulebook: { planCaps: { '*': { tools: {}, maxExpiresInSeconds: 86_400 } }, tools: kept } });
+    expect(next.lines.filter((line) => /^MCPack: (ended|1 dead letter)/.test(line))).toEqual([
+      "MCPack: ended 1 call hold, 1 plan: a tool server's ID, address or credential changed, or a tool of your own is gone (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.",
+      expect.stringMatching(/^MCPack: 1 dead letter can't be settled: /),
+    ]);
   });
 });

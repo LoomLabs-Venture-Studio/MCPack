@@ -124,6 +124,8 @@ await serveStdio();
 | In evidence, `upstream` | Absent | The server's `id` |
 | Its pin in the manifest | Under `local` | Under the server's `id` |
 
+**A handler of your own that computes without a pause stops the whole gate.** A server's call can then pass its handler timeout and stay uncertain, though the server answered. Put long computing in a worker, or in a server of its own.
+
 ### What ends waiting approvals and plans
 
 **Decide everything that waits before you add a server, also when you go from one server to two.** This surprises people: the approvals you have don't name the new server, and still nobody can use them. Every new tool needs an entry in the rulebook, so the rulebook changes, and nothing that was made under the old one can be used while the new one is in force. An approval that somebody tries to give then is refused for good, and the agent has to ask again.
@@ -134,11 +136,12 @@ Otherwise, an approval or a plan belongs to the tool servers of the tools it nam
 |---|---|
 | change one server's password, address or command | What names that server ends, at the next start. That includes a plan over several servers, with the calls that wait under it. The rest stays. |
 | add a server, or a tool of your own | Nothing ends, but **with a rulebook nothing that waits can be used while the rulebook is different** (above). |
-| remove or rename a server | What names that server ends. The rulebook has changed too, so the rest can't be used either. |
+| remove or rename a server | What names that server ends. With a rulebook, it has changed too, so the rest can't be used either. |
+| remove a tool of your own | What names that tool ends at the next start. With a rulebook, the rest can't be used while the rulebook is different. |
 | go back to the same rulebook | What still waits can be used again, until it expires. A call that somebody tried to approve in the meantime can't: that approval was refused for good. |
 | change your own code or its account | **Nothing ends:** MCPack can't see which account your code uses. Deny what waits for that tool yourself. |
 
-So decide what is waiting before any change to the list of servers, and settle dead letters before you remove one. Never give the `id` of an old server to another one: whoever settles the new server's calls could read the old one's. With a journal, each of these changes needs a higher `deployment.generation`.
+So decide what is waiting before any change to the list of servers, and settle dead letters before you remove a server or a tool of your own. The start says how many approvals and plans it ended, and how many can't be used while this rulebook is in force. Never give the `id` of an old server to another one: whoever settles the new server's calls could read the old one's. With a journal, each of these changes needs a higher `deployment.generation`.
 
 ### When one server stops or breaks
 
@@ -238,11 +241,14 @@ MCPack: upstream "tracker" exited; its 12 tools are answered as not sent until a
 Waiting approvals and open plans are bound to the upstream they were made for. At the first start with another **`id`, command, argument, `cwd`, listed variable (its name or its value, and `PATH`) or secret value**, MCPack ends them before it serves anything, and says how many:
 
 ```
-MCPack: ended 2 call holds, 1 plan: a tool server's ID, address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.
+MCPack: ended 2 call holds, 1 plan: a tool server's ID, address or credential changed, or a tool of your own is gone (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.
 ```
 
 - **What ends nothing:** an unchanged restart, a secret file at another path with the same content, a trailing line break added to one or removed.
 - **Another `id`** ends what waits, also with the same command and secret. It renames every tool of the upstream too, so the rulebook and the roles need the new names. Decide what is waiting first, and settle dead letters: under another `id` nobody sees them.
+- **Settle a server's [dead letters](approvals.md#dead-letters-and-the-override-role) before you remove it, too.** Without its tools in the rulebook nobody can. After another address or credential they can be settled, but no `ProofVerifier` is asked: "not done" needs the override role, and without an `overrideRole` in the rule only "done" can be recorded until you add one and start again.
+- **Never give a used `id` to another server.** Its operators could then read the requests of the old server's dead letters.
+- **Another rulebook** ends nothing, but what was made under the old one [can't be used while it differs](approvals.md#when-the-rulebook-changes). The start says how many.
 - **Reordering the names in `env` counts as a change,** though the upstream gets the same variables: keep the order.
 - **A new key for the same account ends them too,** and so does an upgrade that changes the command line: MCPack can't tell either from another account. Decide what is waiting first.
 - **The change is noticed at startup only.** MCPack reads the files and variables once, and a start with other values needs a higher `deployment.generation`.
@@ -457,6 +463,7 @@ After the upstream started (it is stopped before the promise rejects):
 | It can't be started | `MCPack: upstream "<id>" could not be started (ENOENT).` (Node's error code only) |
 | It exits, closes its output or answers with an error before the handshake completes | `MCPack: upstream "<id>" did not complete the MCP initialize handshake: it exited, closed its output or refused.` Its own reason, if any, is on its stderr. |
 | It lists no tools | `MCPack: no tools found on upstream "<id>".` |
+| A page of its tool list after the first fails | `MCPack: upstream "<id>": tools/list page <n> failed (JSON-RPC error <code>).`, or `(no usable answer)`. The server's words aren't repeated. |
 | It exits, or takes no more messages, right after it has listed its tools | `MCPack: upstream "<id>" started, but stopped before the gate could serve.` |
 | It lists a tool whose [name](#tool-names) no tool may have | `MCPack: upstream "<id>": tools[<n>].name …`, with the reason: `<n>` is the tool's place in the list, from 0. The name isn't printed. |
 | The usual setup checks fail against its tools | The same `MCPack: …` texts as build and wrap mode: a tool schema declaring `plan_handle` or `hold_id`, roles, identity, the rulebook, the store guard, the keys. |
