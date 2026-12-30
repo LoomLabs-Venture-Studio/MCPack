@@ -33,7 +33,7 @@ hide:
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M9.4 16.6 4.8 12l4.6-4.6L8 6l-6 6 6 6zm5.2 0 4.6-4.6-4.6-4.6L16 6l6 6-6 6z"/></svg>
     </div>
     <h3 class="mp-card__title">Wrap, Proxy or Build</h3>
-    <p class="mp-card__text">Wrap any existing MCP server in one call and add RBAC on top, put MCPack in front of a server you start as a command (proxy mode), or build a new server from scratch with roles baked in from the start.</p>
+    <p class="mp-card__text">Wrap any existing MCP server in one call and add RBAC on top, put MCPack in front of up to 64 servers and your own tools at once (proxy mode), or build a new server from scratch with roles baked in from the start.</p>
   </div>
   <div class="mp-card">
     <div class="mp-card__icon mp-card__icon--roles">

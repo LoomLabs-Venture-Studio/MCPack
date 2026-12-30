@@ -10,7 +10,7 @@ This page is for the person who runs the gate. The exact rules are in [contracts
 
 There is one session per person (`userKey`), shared by every agent, client and copy of one deployment that acts for them. A deployment is one gate and its copies.
 
-**Two gates never share a session, whatever the person.** A rule from one tool to another works only when the same gate serves both: a server you [build or wrap](proxy.md) that has both, or one upstream that offers both (in 2.0 a [proxy gate](proxy.md) has exactly one). If customer records are in one server and email is in another, each behind its own gate, nothing is held and nothing warns.
+**Two gates never share a session, whatever the person.** A rule from one tool to another works only when the same gate serves both: a server you [build or wrap](proxy.md) that has both, or a [proxy gate](proxy.md#several-tool-servers-and-your-own-tools) with both tool servers behind it, your own tools included. If customer records are in one server and email is in another, each behind its own gate, nothing is held and nothing warns.
 
 A session holds:
 

@@ -36,6 +36,10 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 
 ### Several tool servers (Phase 21D, in progress)
 
+- **One gate for several tool servers and your own tools.** `createMCPackProxy` takes 1 to 64 servers in `upstreams`, each `id` once, and your own `tools` beside them, written as for `createMCPackServer`. One rulebook, one list of approvals, one session per person and one record cover all of them ([several tool servers, and your own tools](./docs/proxy.md#several-tool-servers-and-your-own-tools)).
+- **`name` and `version` in proxy mode** are what the gate calls itself. They are required with more than one server or with `tools`; with one server alone they can be left out, and nothing changes.
+- **Your own tools in proxy mode follow every rule of build mode,** the servers' tools those of proxy mode: what a handler is given, late answers, thrown errors, progress. They are pinned under `local`, and their evidence has no `upstream`. Their names have no dot: one that has refuses the start.
+- **`'*'` in a role** means every tool of every tool server and every tool of your own.
 - **Server IDs MCPack keeps.** `local`, `wrap`, `prototype`, `constructor` and every ID that starts with `mcpack` are refused: in the configuration, by `manifestToolPins` and by `mcpack manifest pins`. `local` and `wrap` still name MCPack's own pin sources (`--tools … --upstream local`, build and wrap mode).
 - **No `*` in names.** A role name, tool name or role entry with a `*` refuses the start, in every mode and in `manifestToolPins`. Only the value `'*'` stays: all tools.
 - **A stdio server's tool list is read as strictly as an HTTP server's.** A repeated page cursor, one name listed twice (also on a later page), or more than 1,000 pages now refuses the start and `mcpack manifest pins`, instead of dropping the rest without a word.
@@ -91,7 +95,7 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 - **Holds, run on approval.** A call over a tool's approval threshold (alone, or added up per person and target over a window) or matching a `hold.when` condition is held. An approver decides through the approver API; on approval MCPack re-checks the plan, the current rules and (if configured) the caller's status, then runs the stored call itself, at most once, with an idempotency key the agent never sees. The agent's check-back never runs or charges anything.
 - **Dead letters.** A run on approval whose outcome is unknown becomes a dead letter, kept 7 days by default; only an operator settles it (done, or not done with proof or as a recorded override) or re-dispatches it.
 - **Approvals tooling.** The approver API on its own listener, `HoldView` for approval screens, signed hold-event webhooks, an approval-connector interface with a reference connector, and the `mcpack-approve` command. See [`docs/approvals.md`](./docs/approvals.md).
-- **Proxy mode.** `createMCPackProxy` serves one upstream through the gate, started as a command or reached by URL. See [`docs/proxy.md`](./docs/proxy.md).
+- **Proxy mode.** `createMCPackProxy` serves tool servers through the gate, started as a command or reached by URL. See [`docs/proxy.md`](./docs/proxy.md).
 - **Sealed state.** Held requests and results are sealed with AES-256-GCM under the deployment's request key; plan handles and hold IDs are never stored in clear, only as keyed hashes; the `requestState` of the optional MRTR prompt is signed and bound to the caller.
 
 ### Sealed policy, a shared journal and evidence (Phase 19)

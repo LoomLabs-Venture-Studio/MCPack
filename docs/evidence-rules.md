@@ -17,7 +17,7 @@ Every caller record names the rules that decided it, in `rulesFired`, and may ca
 
 ## Rule IDs
 
-Each table gives a family's IDs, the record phases that carry them, and what each means. A word in brackets is the record's `outcome`, where the phase alone doesn't tell it. "With `x`" means the record also names `x`. "A run on approval" is MCPack running a held call after an approver approved it, or after an operator ran a dead letter again; its refusals are final, on a `completed` record (first run) or a `dead_letter` record (run again).
+Each table gives a family's IDs, the record phases that carry them, and what each means. A word in brackets is the record's `outcome`, where the phase alone doesn't tell it. "With `x`" means the record also names `x`. "A run on approval" is MCPack running a held call after an approver approved it, or after an operator ran a dead letter again; its refusals are final, on a `completed` record (first run) or a `dead_letter` record (run again). What is said of a build-mode handler holds for the handler of your own tool in proxy mode too.
 
 ### `raw_scan.*`: the raw-input scan
 

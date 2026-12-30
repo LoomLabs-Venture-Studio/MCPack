@@ -160,6 +160,8 @@ interface Setup {
   readonly rules?: Readonly<Record<string, object>>;
   readonly rulebook?: object;
   readonly watch?: boolean;
+  /** The IDs of the entries that lead to the remote server; default `crm` alone. */
+  readonly remotes?: readonly string[];
 }
 
 /** One deployment: its three sources, its journal, and its starts. */
@@ -168,14 +170,14 @@ async function deployment() {
   const journal = at('journal');
   const table = lockTable();
   let generation = 0;
-  const start = async ({ timeoutMs = 60_000, rules = {}, rulebook: more = {}, watch = false }: Setup = {}, over: Fields = {}) => {
+  const start = async ({ timeoutMs = 60_000, rules = {}, rulebook: more = {}, watch = false, remotes = ['crm'] }: Setup = {}, over: Fields = {}) => {
     const each = { ...RULE, handlerTimeoutMs: timeoutMs };
     const free = Object.fromEntries(['files.crash', 'files.flood', 'note'].map((name) => [name, FREE]));
-    const rulebook = { version: 1, planApproverRole: 'finance', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 86_400 } }, tools: { ...free, work: each, 'files.work': each, 'crm.work': each, ...rules }, ...more };
+    const rulebook = { version: 1, planApproverRole: 'finance', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 86_400 } }, tools: { ...free, work: each, 'files.work': each, ...Object.fromEntries(remotes.map((id) => [`${id}.work`, each])), ...rules }, ...more };
     const manifest = file(
       JSON.stringify({
         mcpackManifest: 1, deployment: { id: 'mixed', generation: ++generation }, rulebook,
-        tools: [...manifestToolPins(own.tools, 'local'), ...manifestToolPins(listedByFiles, 'files'), ...manifestToolPins([remoteTool], 'crm')],
+        tools: [...manifestToolPins(own.tools, 'local'), ...manifestToolPins(listedByFiles, 'files'), ...remotes.flatMap((id) => manifestToolPins([remoteTool], id))],
       }),
       'manifest.json',
     );
@@ -504,5 +506,21 @@ describe('GW-V1: one rulebook over all sources', () => {
       expect(await next.call(tool, { hold_id: id })).toBe(text);
     }
     expect(await next.call('files.work', { n: 2, plan_handle: without })).toBe('files did 2');
+  });
+
+  it('one address with two accounts: each entry has its own credential and its own approvals', async () => {
+    const d = await deployment();
+    const remotes = ['crm-work', 'crm-home'];
+    const start = (home: 0 | 1) => d.start({ remotes }, { upstreams: [d.files.entry, d.crm.entryAs('crm-work', 0), d.crm.entryAs('crm-home', home)] });
+    const g = await start(1);
+    const [work, home] = [await hold(g, 'crm-work.work', { n: 200 }), await hold(g, 'crm-home.work', { n: 200 })];
+    await g.surface.handle.destroy({ timeoutMs: 5_000 });
+    // Now both have the same account too, and only their IDs tell them apart.
+    const next = await start(0);
+    const status = async (id: string) => (await next.surface.handle.approvals.get(BOSS, id))?.status;
+    expect([await status(work), await status(home)]).toEqual(['pending', 'expired']);
+    expect(await approve(next, work)).toEqual({ ok: true, status: 'executing' });
+    expect(await settled(next, work)).toBe('completed');
+    expect(d.crm.received.at(-1)!.headers.authorization).toBe(`Bearer ${d.crm.tokens[0]}`);
   });
 });

@@ -41,7 +41,7 @@ An engine sees `mode: 'watch'` in its `CallContext`: one that branches on the mo
 ## What a watch call forwards
 
 - **Arguments as sent**, in the order sent, with the reserved arguments (`plan_handle`, `hold_id`) removed. Enforce mode forwards the canonical form.
-- **A request that omits `arguments`** is forwarded without them by wrap and proxy mode. A build-mode handler still receives `{}`.
+- **A request that omits `arguments`** is forwarded without them by wrap and proxy mode. A build-mode handler still receives `{}`, and so does your own tool in proxy mode.
 - **A strict-parse failure** is forwarded as sent and recorded: its `authorized` record has `wouldBe: { outcome: 'deny', stage: 'arguments' }` and the failed rule (`args.<reason>`, `target.<reason>`, `measure.missing` or `measure.invalid`).
 - **No handler timeout:** watch forwards as a gate-off run does, so a superseded watch copy exits only when its calls settle.
 - **`_meta`:** [below](#_meta-in-watch).
@@ -128,7 +128,7 @@ The values in the record: the `meta` field is under the evidence profile (absent
 
 ### Progress
 
-A live call, direct or through `call_tool`, whose request carries a `progressToken` (a string of 1 to 256 UTF-8 bytes, or a safe integer) has its progress passed to the caller under the caller's own token, in either mode. Wrap and proxy mode ask the upstream for progress under the inner client's own token, so the caller's never reaches it. Build mode's handler calls `ctx.reportProgress(progress, total?)`, and `ctx.meta` holds the forwarded keys. Only the numbers go on: the upstream's `message` is dropped, and so is a notification's own `_meta`.
+A live call, direct or through `call_tool`, whose request carries a `progressToken` (a string of 1 to 256 UTF-8 bytes, or a safe integer) has its progress passed to the caller under the caller's own token, in either mode. Wrap and proxy mode ask the upstream for progress under the inner client's own token, so the caller's never reaches it. Build mode's handler, and your own tool's in proxy mode, calls `ctx.reportProgress(progress, total?)`, and `ctx.meta` holds the forwarded keys. Only the numbers go on: the upstream's `message` is dropped, and so is a notification's own `_meta`.
 
 Per notification, `progress` and `total` are finite and at least 0, and `progress` increases. Per call: 10 a second (a burst of 10), 1,000 in all, 32 sends outstanding. Per principal in a copy: 16 calls relaying at once and 50 notifications a second. One active token per stdio connection. A call over a limit isn't relayed, and its token is counted as dropped. A held call, a check-back, a refusal, a run on approval and a re-dispatch relay nothing, and nothing is relayed after the call settles. A shared upstream sees every inner token on its connection. Each server has its own connection, so it can't send progress for another's call.
 

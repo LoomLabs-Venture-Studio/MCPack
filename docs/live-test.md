@@ -207,7 +207,7 @@ A failure goes to the board before the release: with the record file, the check 
 
 ## 5. The cross-agent part
 
-Two clients act for one person. What one of them reads must make the other's email wait ([contracts §3.6](contracts.md#36-sessions-public-stable)). Both tools of this test sit behind **one** gate, and that is what makes it work: two separate gates never share what was read, and in 2.0 a proxy gate has one tool server. Client **A** is Claude Code and client **B** is Claude Desktop; any two clients work. About 20 minutes, after section 1's set-up.
+Two clients act for one person. What one of them reads must make the other's email wait ([contracts §3.6](contracts.md#36-sessions-public-stable)). Both tools of this test sit behind **one** gate, and that is what makes it work: two separate gates never share what was read. Client **A** is Claude Code and client **B** is Claude Desktop; any two clients work. About 20 minutes, after section 1's set-up.
 
 **The servers** (`test/harness/rc21c-server.ts`): one gate in front of two no-op tools. `read_customer` returns a made-up record and is labelled `pii`. `send_email` sends nothing, and the rulebook holds it once the person has reached `pii`. A's entries are `mcpack-a-control`, `mcpack-a-watch`, `mcpack-a-enforce`. B's are `mcpack-b-control`, `mcpack-b-watch`, `mcpack-b-enforce`, and `mcpack-b-bob`, which is client B acting for **another person**. A test server has no sign-in, so each entry is told which agent and which person it is; a real deployment reads both from a token. All records go under `~/mcpack-rc21c/`.
 
