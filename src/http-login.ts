@@ -63,6 +63,8 @@ export interface LoginGuardOptions {
   readonly protocolVersion: string;
   /** The operator log. */
   readonly log: (line: string) => void;
+  /** Where the server's entry is in the configuration, for a refusal; default `config.upstreams[0]`. */
+  readonly entry?: string;
 }
 
 /** The login test and the address rule for one upstream: one for all its sessions. Made once per start, in enforce mode only. */
@@ -150,7 +152,7 @@ export class LoginGuard {
   #refusal(): Error {
     const why =
       this.#upstream.secretHeaders.length === 0
-        ? "config.upstreams[0].secretHeaders isn't given"
+        ? `${this.#options.entry ?? 'config.upstreams[0]'}.secretHeaders isn't given`
         : `didn't refuse a request ${this.#open ?? this.#openHere} (it must answer HTTP 401 or 403)`;
     return new Error(
       `MCPack: upstream ${JSON.stringify(this.#upstream.id)} runs on this machine and ${why}: any local user, an agent included, could call it without the gate. See docs/enforce-mode.md.`,

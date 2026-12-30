@@ -666,6 +666,19 @@ export const LISTED_TWICE_TEXT = ': tools/list gives one tool name twice.';
 export const TOO_MANY_PAGES_TEXT = `: tools/list has more than ${MAX_TOOL_LIST_PAGES.toLocaleString('en-US')} pages.`;
 
 /**
+ * A page of `tools/list` after the first that failed. The message repeats the server's words; `page` and `cause` are for
+ * a refusal that doesn't (a gate with several tool servers).
+ */
+export class ToolListPageError extends Error {
+  constructor(
+    readonly page: number,
+    cause: unknown,
+  ) {
+    super(`MCPack: tools/list page ${page} failed: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+  }
+}
+
+/**
  * Read every page of the wrapped server's tools/list (v1.1.1 rules):
  * - each page with the client's raw `tools/list` request, so the client's
  *   aggregating `listTools()` cache is never filled;
@@ -702,8 +715,7 @@ export async function listAllTools(inner: Client, strictFor?: string): Promise<T
       next = result.nextCursor;
     } catch (error: unknown) {
       if (page === 0) return [];
-      const cause = error instanceof Error ? error.message : String(error);
-      throw new Error(`MCPack: tools/list page ${page + 1} failed: ${cause}`, { cause: error });
+      throw new ToolListPageError(page + 1, error);
     }
     // Outside the `try`: a refusal of page 1 must not become an empty list.
     if (twice !== undefined) throw refuse(isDeepStrictEqual(twice[0], twice[1]) ? LISTED_TWICE_TEXT : TWO_DEFINITIONS_TEXT);
@@ -856,6 +868,8 @@ export async function connectClientBackend(
      * ID, an HTTP upstream's by its own reader (21B contracts 2.7).
      */
     readonly listTools?: (inner: Client) => Promise<ToolDefinition[]>;
+    /** The operator log for the line about what the server also offers; default `console.error`. */
+    readonly log?: (line: string) => void;
   },
 ): Promise<ClientBackend> {
   try {
@@ -928,7 +942,7 @@ export async function connectClientBackend(
     };
     const unserved = opts.subject === undefined ? [] : unservedOffers(inner);
     if (unserved.length > 0) {
-      console.error(`MCPack: ${opts.subject} also offers ${joinWords(unserved)}; MCPack serves only its tools.`);
+      (opts.log ?? ((line: string) => console.error(line)))(`MCPack: ${opts.subject} also offers ${joinWords(unserved)}; MCPack serves only its tools.`);
     }
     return { backend, toolDefinitions, listed, serverInfo };
   } catch (error: unknown) {
