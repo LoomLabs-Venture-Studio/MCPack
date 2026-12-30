@@ -25,6 +25,7 @@ import { PERSISTED_LIMITS, RESERVED_TOOLS } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
 import { escapeForDisplay, jsonForDisplay } from '../display.js';
 import { octal, showPath } from '../enforce/walk.js';
+import { KEPT_UPSTREAM_IDS_TEXT, isKeptUpstreamId } from '../http-upstream.js';
 import { readCheckedFile } from '../keys/file-provider.js';
 import type { FileFinding } from '../keys/file-provider.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
@@ -657,7 +658,8 @@ function pinRefusal(message: string): Error {
  *
  * Refused with `MCPack: …`, naming the tool by its index (`tools[3]`) and
  * never repeating a value:
- * - `upstream` isn't `local`, `wrap` or a valid upstream ID;
+ * - `upstream` isn't `local`, `wrap` or a valid upstream ID (`prototype`,
+ *   `constructor` and every ID that starts with `mcpack` are kept);
  * - `tools` isn't an array, or one of them isn't an object or can't be read;
  * - a name that isn't a non-empty string of at most 128 bytes in UTF-8
  *   (`toolNameBytes`) without a lone surrogate;
@@ -684,6 +686,10 @@ export function manifestToolPins(
       'upstream must be "local" (build mode), "wrap" (wrap mode) or a proxy upstream\'s ID: a lowercase letter, ' +
         'then up to 63 lowercase letters, digits, "-" or "_"',
     );
+  }
+  // `local` and `wrap` are build and wrap mode's own pin sources; every other kept ID is no upstream's.
+  if (upstream !== 'local' && upstream !== 'wrap' && isKeptUpstreamId(upstream)) {
+    throw pinRefusal(`upstream can't be ${q(upstream)}: ${KEPT_UPSTREAM_IDS_TEXT}`);
   }
   if (!Array.isArray(tools)) throw pinRefusal(`tools must be an array of tools as tools/list lists them, but it is ${kindOf(tools)}`);
   const first = new Map<string, number>();

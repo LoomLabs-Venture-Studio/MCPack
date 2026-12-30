@@ -43,7 +43,7 @@ await serveStdio();
 
 | Entry key | What it is |
 |---|---|
-| `id` | A lowercase letter, then up to 63 lowercase letters, digits, `-` or `_`. Evidence records about the upstream's tools carry it as `upstream`. |
+| `id` | A lowercase letter, then up to 63 lowercase letters, digits, `-` or `_`. `local`, `wrap`, `prototype`, `constructor` and every ID that starts with `mcpack` are kept by MCPack and refused. Evidence records about the upstream's tools carry it as `upstream`. |
 | `transport` | `'stdio'`. A [remote server](#a-remote-tool-server) is `'http'` and has other keys. |
 | `command` | The program to run, without a shell. A name is looked up on `PATH`; otherwise give a path. |
 | `args` | Optional. Strings, passed exactly as written: nothing is expanded or interpreted. |

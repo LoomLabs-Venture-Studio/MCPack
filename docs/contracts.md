@@ -2776,7 +2776,8 @@ export interface ManifestToolEntry {
  *
  * Refused with `MCPack: …`, naming the tool by its index (`tools[3]`) and
  * never repeating a value:
- * - `upstream` isn't `local`, `wrap` or a valid upstream ID;
+ * - `upstream` isn't `local`, `wrap` or a valid upstream ID (`prototype`,
+ *   `constructor` and every ID that starts with `mcpack` are kept);
  * - `tools` isn't an array, or one of them isn't an object or can't be read;
  * - a name that isn't a non-empty string of at most 128 bytes in UTF-8
  *   (`toolNameBytes`) without a lone surrogate;
@@ -2810,6 +2811,7 @@ export function manifestToolPins(
   - a description isn't a string;
   - a schema, when given, isn't an object (startup refuses one), isn't JSON (NaN or an infinity included) or can't be canonicalised (a lone surrogate);
   - `upstream` isn't `local`, `wrap` or a valid upstream ID.
+- **IDs MCPack keeps.** No upstream may take `local`, `wrap`, `prototype`, `constructor` or an ID that starts with `mcpack`: the configuration, `manifestToolPins` and `mcpack manifest pins` refuse them. `local` and `wrap` stay right where they name MCPack's own pin sources (`--tools … --upstream local`, build and wrap mode).
 - **Output.** It is the same computation startup uses to pin a tool, with the schema before MCPack adds `plan_handle`. Every entry it returns is one a deployment can start with: the manifest accepts it, and startup doesn't refuse its name.
 
 ### 15.3 `mcpack keys init` **[PUBLIC, STABLE]**

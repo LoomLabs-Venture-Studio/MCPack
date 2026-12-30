@@ -101,6 +101,7 @@ import { manifestCheck, manifestHash, type ManifestOutcome } from '../manifest/c
 import { pinsFromUrl, urlUpstream } from '../manifest/pins-url.js';
 import type { HttpUpstream } from '../http-upstream.js';
 import { isManifestUpstream } from '../manifest/manifest.js';
+import { KEPT_UPSTREAM_IDS_TEXT, isKeptUpstreamId } from '../http-upstream.js';
 import { isEnvName, pinsFromFile, pinsFromUpstream, PINS_DEFAULT_TIMEOUT_MS, PINS_MAX_TIMEOUT_MS, type PinsOutcome } from '../manifest/pins.js';
 import { runEnforceCheckCommand } from '../enforce/cli.js';
 import type { EnforceCheckArgs } from '../enforce/cli.js';
@@ -600,6 +601,7 @@ function pinsUsage(values: Values, command: readonly string[] | undefined): stri
     if (!isManifestUpstream(values.upstream)) {
       return '--upstream must be the upstream\'s ID, as in config.upstreams[0].id: a lowercase letter, then up to 63 lowercase letters, digits, - or _';
     }
+    if (isKeptUpstreamId(values.upstream)) return `--upstream is an ID MCPack keeps: ${KEPT_UPSTREAM_IDS_TEXT}`;
     return timeoutUsage(values);
   }
   if (values.tools !== undefined) {
@@ -610,6 +612,9 @@ function pinsUsage(values: Values, command: readonly string[] | undefined): stri
     if (!isManifestUpstream(values.upstream)) {
       return '--upstream must be local (build mode), wrap (wrap mode) or a proxy upstream\'s ID: a lowercase letter, then up to 63 lowercase letters, digits, - or _';
     }
+    if (values.upstream !== 'local' && values.upstream !== 'wrap' && isKeptUpstreamId(values.upstream)) {
+      return `--upstream is an ID MCPack keeps: ${KEPT_UPSTREAM_IDS_TEXT}`;
+    }
     return undefined;
   }
   if (command === undefined) return 'manifest pins needs the upstream\'s command after --, or --tools <file>';
@@ -618,6 +623,7 @@ function pinsUsage(values: Values, command: readonly string[] | undefined): stri
   if (!isManifestUpstream(values.upstream)) {
     return '--upstream must be the upstream\'s ID, as in config.upstreams[0].id: a lowercase letter, then up to 63 lowercase letters, digits, - or _';
   }
+  if (isKeptUpstreamId(values.upstream)) return `--upstream is an ID MCPack keeps: ${KEPT_UPSTREAM_IDS_TEXT}`;
   if (!(values.env ?? []).every(isEnvName)) {
     return '--env takes the name of a variable to copy from this environment ([A-Z_][A-Z0-9_]*), never its value';
   }
