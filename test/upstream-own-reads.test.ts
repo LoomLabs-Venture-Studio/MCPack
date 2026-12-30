@@ -29,7 +29,7 @@ function inherit(key: string, value: unknown): void {
 }
 
 const entry = (extra: Record<string, unknown> = {}) => ({
-  id: 'local',
+  id: 'files',
   transport: 'stdio',
   command: process.execPath,
   args: [FIXTURE, `--log=${join(dir, 'up.log')}`],
@@ -67,7 +67,7 @@ describe('nothing on Object.prototype reaches a stdio upstream', () => {
 });
 
 describe("an upstream entry's id that can't be read", () => {
-  const enforce = { declaredPrograms: [{ upstream: 'local', program: '/usr/bin/x', code: ['/usr/bin/x'] }] } as unknown as Parameters<
+  const enforce = { declaredPrograms: [{ upstream: 'files', program: '/usr/bin/x', code: ['/usr/bin/x'] }] } as unknown as Parameters<
     typeof checkDeclaredUpstreams
   >[0];
   const throwing = (): never => {
@@ -79,7 +79,7 @@ describe("an upstream entry's id that can't be read", () => {
     ['a Proxy trap that throws', new Proxy({}, { getOwnPropertyDescriptor: throwing })],
   ])('%s: the refusal is MCPack\'s own, without the error', (_name, upstream) => {
     expect(() => checkDeclaredUpstreams(enforce, [upstream])).toThrow(
-      /^MCPack: config\.enforce\.declaredPrograms\[0\]\.upstream names "local", which is no config\.upstreams entry's id\.$/,
+      /^MCPack: config\.enforce\.declaredPrograms\[0\]\.upstream names "files", which is no config\.upstreams entry's id\.$/,
     );
   });
 });

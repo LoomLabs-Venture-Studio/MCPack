@@ -140,7 +140,7 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       expect(response.tools.map((t) => t.name)).toContain('create_customer');
     });
 
-    it('routes to keyword-with-role-after-rank when hasVectors() is false', async () => {
+    it('routes to the keyword path when hasVectors() is false', async () => {
       // No embeddings → hasVectors() returns false → keyword fallback path.
       const tools = [
         makeTool('create_customer', 'Create a new customer'),
@@ -188,9 +188,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
     });
   });
 
-  // ─── Group 3: hybrid output — role-filter-after-rank pivot ─────────────
+  // ─── Group 3: hybrid output — the role's tools only ────────────────────
 
-  describe('hybrid ranking — role-filter-after-rank pivot (REQ-v11-role-filter-after-rank)', () => {
+  describe("hybrid ranking — over the role's tools only", () => {
     it('role-filtered tools never appear in hybrid output regardless of score', async () => {
       const tools = [
         makeTool('allowed_one', 'allowed customer tool'),
@@ -222,10 +222,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       expect(anyAllowedReturned).toBe(true);
     });
 
-    it('rank reflects FULL tool surface but output is role-filtered (rank-then-filter)', async () => {
-      // 5 tools, role 'restricted' allows 3 of them. Hybrid path scores all 5,
-      // sorts, then filters to allowed surface. Demonstrates: a role-blocked
-      // tool's high hybrid score does NOT push role-allowed tools out of the limit.
+    it('only the tools of the role are ranked and counted', async () => {
+      // 5 tools, role 'restricted' allows 3 of them. A hidden tool that would
+      // score high is not scored at all and takes no place under the limit.
       const tools = [
         makeTool('allowed_alpha', 'customer query target'),
         makeTool('blocked_beta', 'customer query target'), // would also rank high
@@ -576,9 +575,7 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
 
   describe('session invariants — schemas-loaded references', () => {
     it('first call loads schemas (schema present); second call returns {loaded: true} (schema absent) — hybrid path', async () => {
-      // Two tools give min-max normalization a range to discriminate (single-tool
-      // surface degenerates to all-zero hybrid score per DEC-v11-08-02 — see
-      // hybrid-scoring.test.ts minMaxNormalize single-element case).
+      // Two tools give min-max normalization a range to discriminate.
       const tools = [
         makeTool('create_customer', 'Create a customer'),
         makeTool('unrelated_tool', 'Does something unrelated'),
@@ -793,17 +790,17 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       );
       const response = parseSearchResponse(result);
       const returnedNames = response.tools.map((t) => t.name);
-      // Both keyword-matching tools returned. 'unrelated_tool' has 0 keyword
-      // score → after min-max, hybrid score is 0 → filtered by score>0.
+      // Both keyword-matching tools returned. 'unrelated_tool' has no raw
+      // score above 0 on either track, so it is left out.
       expect(returnedNames).toContain('customer');
       expect(returnedNames).toContain('getCustomer');
       expect(returnedNames).not.toContain('unrelated_tool');
     });
   });
 
-  // ─── Group 7b: CR-01 regression — rank-then-filter must score full surface ─
+  // ─── Group 7b: CR-01 regression — no inner cap before the limit ────────
 
-  describe('CR-01 regression — keyword fallback rank-then-filter against full surface', () => {
+  describe('CR-01 regression — the keyword path finds a low-scored tool of the role', () => {
     it('CR-01: with >10 keyword matches where top-10 are role-blocked, role-allowed lower-scored tools STILL appear', async () => {
       // Reproduces the exact CR-01 scenario from REVIEW.md:
       //   - 10 tools with HIGH keyword score, ALL role-blocked
@@ -814,8 +811,8 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       //   filter → []. Caller saw 0 results — silent correctness regression vs v1.0.
       //
       // Post-fix behavior: scoreAndRank honors Infinity sentinel — returns full
-      //   ranked surface. Role filter then keeps the 1 allowed tool. Caller
-      //   sees 1 result.
+      //   ranked surface. Since 2026-12-30 only the role's tools are ranked;
+      //   the caller sees 1 result.
       //
       // No embeddings configured → keyword fallback path (the path with the bug).
 
@@ -868,7 +865,7 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       // of the MAX_LIMIT=10 cap. Finite limits still get clamped (v1.0 contract).
       // This is exercised end-to-end via the keyword fallback path: with 15 tools
       // all matching the query, keyword fallback (which calls scoreAndRank with
-      // Infinity) must rank ALL 15 internally so role filter sees them all.
+      // Infinity) returns all 15; the engine applies the limit.
       const tools = Array.from({ length: 15 }, (_, i) =>
         makeTool(`tool_match_${i}`, 'matches the customer query'),
       );

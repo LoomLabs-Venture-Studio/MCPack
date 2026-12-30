@@ -174,7 +174,7 @@ describe('HU-E1: the upstream check and the files', () => {
   });
 
   it('a stdio upstream still needs upstreamCode; one given beside a remote server is judged', () => {
-    const stdio = { id: 'local', transport: 'stdio', command: '/usr/bin/node' };
+    const stdio = { id: 'files', transport: 'stdio', command: '/usr/bin/node' };
     expect(check(stdio).upstream).toMatchObject({ status: 'fail', detail: UPSTREAM_DETAIL.noCode });
     const given = { ...enforce, upstreamCode: ['/opt/tool'] };
     expect(check(entry(URL_), given).upstream!.status).toBe('declared');

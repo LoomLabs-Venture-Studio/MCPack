@@ -346,7 +346,7 @@ describe('metrics().upstream counts each tools/call once', () => {
 
   it('is null for a server that MCPack starts', async () => {
     const upstream = fileURLToPath(new URL('./support/proxy-upstream.mjs', import.meta.url));
-    const proxy = await createMCPackProxy({ allowAll: true, upstreams: [{ id: 'local', transport: 'stdio', command: process.execPath, args: [upstream] }] });
+    const proxy = await createMCPackProxy({ allowAll: true, upstreams: [{ id: 'files', transport: 'stdio', command: process.execPath, args: [upstream] }] });
     cleanups.push(() => proxy.handle.destroy());
     expect(proxy.handle.metrics().upstream).toBeNull();
   }, 30_000);

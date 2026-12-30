@@ -18,15 +18,20 @@
  *   - `no-tools`: lists no tools;
  *   - `reserved-argument`: one more tool, whose schema declares `plan_handle`;
  *   - `reserved-name`: one more tool, named `call_tool`;
+ *   - `star-name`: one more tool, named `mail.*`;
+ *   - `dotted-name`: one more tool, named `files.read`;
+ *   - `repeat-cursor`: two pages with different tools, the second naming the
+ *     first's cursor again;
+ *   - `twice-across-pages`: `echo` again, unchanged, on a second page;
+ *   - `redefined-across-pages`: `echo` again on a second page, with another
+ *     description;
  *   - `stubborn`: ignores the end of its stdin and SIGTERM.
  *
  *   For `mcpack manifest pins` (20-12a), each only changes `tools/list`, except
  *   `silent`:
- *   - `paged`: lists its tools over three pages (cursors `p2` and `p3`). The
- *     third page repeats `echo` with another description and names `p2` as
- *     its next cursor again, so a client following proxy mode's rules stops
- *     there and keeps the first `echo`;
+ *   - `paged`: lists its tools over three pages (cursors `p2` and `p3`);
  *   - `endless`: every page lists one more tool and a new cursor, forever;
+ *   - `thousand-pages`: as `endless`, but page 1,000 is the last;
  *   - `env-tools`: lists one tool per variable of its own environment, named
  *     `env_<NAME>`;
  *   - `duplicate-name`: lists `echo` twice on one page;
@@ -97,6 +102,8 @@ function listedTools() {
   if (mode === 'reserved-argument') return [...TOOLS, { name: 'pay', inputSchema: object({ plan_handle: { type: 'string' } }) }];
   if (mode === 'reserved-name') return [...TOOLS, { name: 'call_tool', inputSchema: object({}) }];
   if (mode === 'env-tools') return Object.keys(process.env).sort().map((name) => ({ name: `env_${name}`, inputSchema: object({}) }));
+  if (mode === 'star-name') return [...TOOLS, { name: 'mail.*', inputSchema: object({}) }];
+  if (mode === 'dotted-name') return [...TOOLS, { name: 'files.read', inputSchema: object({}) }];
   if (mode === 'duplicate-name') return [...TOOLS, { ...TOOLS[0], description: 'Echo again' }];
   if (mode === 'lone-surrogate') return [...TOOLS, { name: 'odd', inputSchema: object({ ['\ud800']: { type: 'string' } }) }];
   if (mode === 'malformed-list') return [{ name: 7, inputSchema: object({}) }];
@@ -112,14 +119,24 @@ function listPage(id, params) {
     return fail(id, -32603, options['message-file'] === undefined ? 'tools/list refused' : readFileSync(options['message-file'], 'utf8'));
   }
   if (mode === 'list-error-page-2') return reply(id, { tools: TOOLS.slice(0, 2), nextCursor: 'p2' });
+  if (mode === 'repeat-cursor') {
+    if (cursor === undefined) return reply(id, { tools: TOOLS.slice(0, 2), nextCursor: 'p2' });
+    return reply(id, { tools: TOOLS.slice(2), nextCursor: 'p2' });
+  }
+  if (mode === 'twice-across-pages' || mode === 'redefined-across-pages') {
+    if (cursor === undefined) return reply(id, { tools: TOOLS, nextCursor: 'p2' });
+    return reply(id, { tools: [mode === 'twice-across-pages' ? TOOLS[0] : { ...TOOLS[0], description: 'Changed' }] });
+  }
   if (mode === 'paged') {
     if (cursor === undefined) return reply(id, { tools: TOOLS.slice(0, 2), nextCursor: 'p2' });
     if (cursor === 'p2') return reply(id, { tools: TOOLS.slice(2, 4), nextCursor: 'p3' });
-    return reply(id, { tools: [TOOLS[4], { ...TOOLS[0], description: 'Echo, changed on page 3' }], nextCursor: 'p2' });
+    return reply(id, { tools: [TOOLS[4]] });
   }
-  if (mode === 'endless') {
+  if (mode === 'endless' || mode === 'thousand-pages') {
     const page = cursor === undefined ? 1 : Number(cursor.slice(1));
-    return reply(id, { tools: [{ name: `tool_${page}`, inputSchema: object({}) }], nextCursor: `c${page + 1}` });
+    const tools = [{ name: `tool_${page}`, inputSchema: object({}) }];
+    if (mode === 'thousand-pages' && page === 1000) return reply(id, { tools });
+    return reply(id, { tools, nextCursor: `c${page + 1}` });
   }
   return reply(id, { tools: listedTools() });
 }

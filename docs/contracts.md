@@ -2762,7 +2762,7 @@ mcpack manifest pins --tools <file> --upstream <local|wrap|id> [--json]
 mcpack manifest pins --upstream <id> --url <https-url> [--bearer <file>] [--secret-header <Name>[:<scheme>]=<file>]... [--header <Name>=<value>]... [--ca <file>] [--timeout-ms N] [--json]
 ```
 
-- **The first form** starts `<command>` as proxy mode starts an upstream (`PATH` plus each `--env` variable). It lists the command's tools through every page of `tools/list`, prints the manifest's `tools` array, and stops the command. `--timeout-ms` is a whole number from 1 to 600,000 (default 30,000).
+- **The first form** starts `<command>` as proxy mode starts an upstream (`PATH` plus each `--env` variable). It lists the command's tools through every page of `tools/list`. It refuses, as proxy mode's startup does, a repeated cursor and a name listed twice. It prints the manifest's `tools` array, and stops the command. `--timeout-ms` is a whole number from 1 to 600,000 (default 30,000).
 - **The second form** reads a JSON array of tools in their `tools/list` wire form: `{ name, description?, inputSchema? }`, other members ignored. It covers build mode (`local`) and wrap mode (`wrap`).
 - **The third form** is for a remote server over HTTPS. `--secret-header Authorization:Token=/path` sends `Authorization: Token <content>`; without `:<scheme>` the file's content is sent as it is; `--bearer <file>` is short for `Authorization:Bearer`. The URL, headers and files follow proxy mode's rules, and the connection and the list are read through the same code as the gate. No login test runs and no tool is called: it opens a session, lists every page and ends the session.
   - `--timeout-ms` limits the whole run, from the first connection through `initialize` to the last page of the list. The 10 s limit on each connection stays. In the first form it stays a limit per request.
@@ -2778,7 +2778,7 @@ mcpack manifest pins --upstream <id> --url <https-url> [--bearer <file>] [--secr
   |---|---|
   | 0 | Printed |
   | 2 | Usage error |
-  | 3 | Something can't be pinned: a schema that isn't JSON, a duplicate or invalid name, a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list. With `--url` also a repeated cursor, two definitions for one name, a list over its limits, or a repeated credential |
+  | 3 | Something can't be pinned: a schema that isn't JSON, a duplicate or invalid name, a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list. With a command or `--url` also a repeated cursor and two different definitions for one name; with a command also one name listed twice with the same definition, or a list of more than 1,000 pages; with `--url` also a list over its limits, or a repeated credential |
   | 4 | The command couldn't start or didn't answer within `--timeout-ms` (default 30,000), or the `--tools` file couldn't be read. With `--url`: a file that can't be read or trusted, or a connection, certificate, redirect, HTTP status or timeout problem (an HTTP status counts before the body is looked at) |
 
 **Code helper** (main entry):
@@ -2820,13 +2820,15 @@ export interface ManifestToolEntry {
  *
  * Refused with `MCPack: …`, naming the tool by its index (`tools[3]`) and
  * never repeating a value:
- * - `upstream` isn't `local`, `wrap` or a valid upstream ID;
+ * - `upstream` isn't `local`, `wrap` or a valid upstream ID (`prototype`,
+ *   `constructor` and every ID that starts with `mcpack` are kept);
  * - `tools` isn't an array, or one of them isn't an object or can't be read;
  * - a name that isn't a non-empty string of at most 128 bytes in UTF-8
  *   (`toolNameBytes`) without a lone surrogate;
  * - a name that is an `Object.prototype` member name (a rulebook can't name
  *   it) or one of the standard surface's (`search_tools`, `declare_intent`,
  *   `call_tool`);
+ * - a name with a `*`;
  * - a name listed twice;
  * - a description that isn't a string, when given;
  * - a schema that isn't an object, when given (startup refuses one);
@@ -2850,10 +2852,12 @@ export function manifestToolPins(
 - **Validation.** It throws `MCPack: …`, naming the tool by its index, when:
   - a name isn't a non-empty string of at most 128 bytes (`toolNameBytes`) without a lone surrogate;
   - a name is an `Object.prototype` member name, or one of `RESERVED_TOOLS` (`search_tools`, `declare_intent`, `call_tool`);
+  - a name has a `*`;
   - a name appears twice;
   - a description isn't a string;
   - a schema, when given, isn't an object (startup refuses one), isn't JSON (NaN or an infinity included) or can't be canonicalised (a lone surrogate);
   - `upstream` isn't `local`, `wrap` or a valid upstream ID.
+- **IDs MCPack keeps.** No upstream may take `local`, `wrap`, `prototype`, `constructor` or an ID that starts with `mcpack`: the configuration, `manifestToolPins` and `mcpack manifest pins` refuse them. `local` and `wrap` stay right where they name MCPack's own pin sources (`--tools … --upstream local`, build and wrap mode).
 - **Output.** It is the same computation startup uses to pin a tool, with the schema before MCPack adds `plan_handle`. Every entry it returns is one a deployment can start with: the manifest accepts it, and startup doesn't refuse its name.
 
 ### 15.3 `mcpack keys init` **[PUBLIC, STABLE]**

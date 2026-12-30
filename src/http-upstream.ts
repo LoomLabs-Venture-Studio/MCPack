@@ -18,6 +18,18 @@ import { decodeUtf8Strict } from './transport/ingress.js';
 /** An upstream ID: a lowercase letter, then up to 63 lowercase letters, digits, `-` or `_`. */
 const UPSTREAM_ID = /^[a-z][a-z0-9_-]{0,63}$/;
 
+/** IDs no upstream may take, besides those that start with `mcpack`: MCPack's two pin sources and two JavaScript names. */
+const KEPT_UPSTREAM_IDS: ReadonlySet<string> = new Set(['local', 'wrap', 'prototype', 'constructor']);
+
+/** Which IDs are kept, and why: the end of each refusal of one. */
+export const KEPT_UPSTREAM_IDS_TEXT =
+  'MCPack keeps "local" and "wrap" for its own tool pins, "prototype" and "constructor" for JavaScript, and every ID that starts with "mcpack" for itself';
+
+/** Whether `id` is one MCPack keeps: no upstream may take it. */
+export function isKeptUpstreamId(id: string): boolean {
+  return KEPT_UPSTREAM_IDS.has(id) || id.startsWith('mcpack');
+}
+
 /** The keys an HTTP upstream entry accepts. */
 const HTTP_KEYS: readonly string[] = ['id', 'transport', 'url', 'headers', 'secretHeaders', 'caFile', 'idleTimeoutMs'];
 
@@ -132,6 +144,7 @@ export function readUpstreamId(id: unknown, label: string): string {
   if (typeof id !== 'string' || !UPSTREAM_ID.test(id)) {
     throw new Error(`MCPack: ${label}.id must be a lowercase letter followed by up to 63 lowercase letters, digits, "-" or "_".`);
   }
+  if (isKeptUpstreamId(id)) throw new Error(`MCPack: ${label}.id can't be ${JSON.stringify(id)}: ${KEPT_UPSTREAM_IDS_TEXT}.`);
   return id;
 }
 
