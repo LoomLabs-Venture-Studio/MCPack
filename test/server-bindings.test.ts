@@ -144,6 +144,8 @@ interface Start {
   readonly generation?: number;
   readonly servers?: readonly ServerInput[];
   readonly own?: readonly string[];
+  /** What each server lists; default the names of {@link RULES}. */
+  readonly lists?: readonly string[];
   /** Content keys, the active one first; the others are retired. */
   readonly content?: readonly LoadedKey[];
   /** No rulebook, but a risk engine that holds every call. */
@@ -174,7 +176,7 @@ async function serve(h: JournalHome, table: ReturnType<typeof lockTable>, start:
         return (args as Fields)['n'] === STUCK ? new Promise<string>(() => undefined) : 'done';
       },
     }) as BuildToolDefinition;
-  const kinds = Object.keys(RULES) as (keyof typeof RULES)[];
+  const kinds = (start.lists ?? Object.keys(RULES)) as (keyof typeof RULES)[];
   const each = <T>(of: (id: string, kind: keyof typeof RULES) => T): T[] => servers.flatMap(({ id }) => kinds.map((kind) => of(id, kind)));
   const rulebook = {
     version: 1, planApproverRole: 'approver', admission: { openPlans: 50, pendingHolds: 50, perMinute: 600, burst: 100, deploymentWide: 1000 },
@@ -371,6 +373,29 @@ describe("the design's table over a real journal: what a change ends, and what i
     const g = await serve(h, table, only);
     expect(await holdOf(g, call)).toMatchObject({ status: 'expired', refusal: 'upstream_changed' });
     expect(await changedRecords(h)).toHaveLength(1);
+  });
+
+  it("a hold from before the names had the server's ID, whose tool's own name reads today as another tool's full one, ends before anybody can approve it", async () => {
+    const { h, table } = await home();
+    // The server `files` lists `pay` and `files.pay`, and that build used those names as they are. No rulebook tells the two builds apart.
+    const lists = ['pay', 'files.pay'];
+    const first = await serve(h, table, { engineOnly: true, servers: [], own: lists });
+    const older = keyedDigest(ring(C1), UPSTREAM_BINDING_LABEL, Buffer.from(canonicalise({
+      v: 1, transport: 'stdio', command: '/opt/files', args: [], env: ['ACCOUNT'], cwd: null, environment: { PATH: '/usr/bin', ACCOUNT: 'one' }, secretFiles: [],
+    }), 'utf8'));
+    const calls = [await held(first, 'pay', { n: 1 }), await held(first, 'files.pay', { n: 1 })];
+    for (const call of calls) await rewrite(first, holdKeyOf(ring(C1), call), (value) => ({ ...value, binding: older }));
+    const { policyHash } = first;
+    await stop(first);
+
+    const g = await serve(h, table, { generation: 2, engineOnly: true, servers: [local('files')], own: [], lists });
+    expect([g.policyHash, [...g.toolNames]]).toEqual([policyHash, ['files.pay', 'files.files.pay']]);
+    for (const call of calls) {
+      expect(await holdOf(g, call)).toMatchObject({ status: 'expired', refusal: 'upstream_changed' });
+      expect(await approve(g, call)).toEqual({ ok: false, reason: 'already_decided' });
+    }
+    expect((await changedRecords(h)).map((r) => [r['phase'], r['tool'], r['rulesFired']])).toEqual(expect.arrayContaining(['pay', 'files.pay'].map((name) => ['expired', name, ['hold.upstream_changed']])));
+    expect(g.calls).toEqual([]);
   });
 });
 
