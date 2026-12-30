@@ -575,6 +575,11 @@ export interface StoredResult {
 /** The dedupe index entry. */
 export interface DedupeEntry {
   readonly holdKey: string;
+  /**
+   * The decision that held the call: the one its `held` record names, and the one a repeat of the call is told.
+   * An entry written by an earlier development build has none.
+   */
+  readonly decisionId?: string;
 }
 
 /**
