@@ -55,7 +55,7 @@ Sources: **20** is `20-PHASE-GATE.md`'s Phase 22 list; **21A** is `21A-PHASE-GAT
 
 | Item | Source | What users live with |
 |---|---|---|
-| A content-key change that would carry more than about 95 usage windows or 90 people's counters | 21A 5, ST | The start with the new key is refused and changes nothing. A window is kept per person, tool **and target** (`src/pipeline/reserve.ts:781`), so one person acting on 96 targets of a tool with an approval threshold is enough. A busy deployment can't change its content key in 2.0. **Question 3** |
+| A content-key change that would carry more than about 95 usage windows or 90 people's counters | 21A 5, ST | The start with the new key is refused and changes nothing. A window is kept per person, tool **and target** (`src/pipeline/reserve.ts:781`), so one person acting on 96 targets of a tool with an approval threshold is enough. A busy deployment can't change its content key in 2.0. **Question 3**. **Note of 2026-12-29:** lifted before 2.0: about 22,000 names fit from journal format 3 on (19-FORMAT-DRAFT §2.1) |
 | Creation-rate debt isn't carried across that change | 21A 5 | A person who used up their rate gets a full one |
 | A lock for the file sink across processes; a sink file replaced while open | 20 item 1, 21A 2, ST | Don't move or replace the newest evidence file while MCPack runs. A write that hangs through a shutdown can leave a record in the files twice |
 | `destroy()` doesn't take a free drain duty | 21A 1 | After the last copy stops, the sink can be a few records behind until a copy starts. Nothing is lost |

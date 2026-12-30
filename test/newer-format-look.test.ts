@@ -49,7 +49,7 @@ describe('the look for a newer format, without a lock', () => {
 
   it.each<[string, Uint8Array]>([
     ['after older batches', newer.bytes],
-    ['the first batch: its own journal, or its compaction', withHeader(small.batches[0]!.bytes, { format: 4 })],
+    ['the first batch: its own journal, or its compaction', withHeader(small.batches[0]!.bytes, { format: FORMAT_VERSION + 1 })],
     ['its header whole and its payload cut short', newer.bytes.subarray(0, newer.newer.offset + HEADER_BYTES + 5)],
     ['behind a damaged batch', flipByte(newer.bytes, damagedAt)],
     ['behind a torn batch', Buffer.concat([newer.bytes.subarray(0, third.offset + 30), newer.bytes.subarray(newer.newer.offset)])],

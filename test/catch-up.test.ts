@@ -25,7 +25,7 @@ import { catchUpFailedLine, createFileStateStore, JOURNAL_FILE, OTHERS_ACTIVE_MS
 import type { FileStateStore, FileStoreOptions, WriterIdentity } from '../src/journal/file-store.js';
 import { createFileOps, JournalFailedError } from '../src/journal/fileops.js';
 import type { FileOps } from '../src/journal/fileops.js';
-import { decodeRecord, encodeBatch, encodeRecord } from '../src/journal/format.js';
+import { decodeRecord, encodeBatch, encodeRecord, FORMAT_VERSION } from '../src/journal/format.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import { openJournalLocks, probeChildEnv, probeExclusiveInChild } from '../src/journal/locks.js';
 import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
@@ -603,7 +603,7 @@ describe('catch-up puts a copy in the failed state', () => {
     const batches: Uint8Array[] = [];
     for (let at = 0; at < raw.length; ) {
       const end = at + 44 + raw.readUInt32LE(at + 24);
-      batches.push(withHeader(raw.subarray(at, end), { format: 4 }));
+      batches.push(withHeader(raw.subarray(at, end), { format: FORMAT_VERSION + 1 }));
       at = end;
     }
     writeFileSync(`${s.path}.new`, Buffer.concat(batches));
@@ -675,7 +675,7 @@ describe('catch-up puts a copy in the failed state', () => {
         const size = statSync(s.path).size;
         const next = await nextBatch(s.path, 2, 2, stop === 'a batch in its own name' ? a.store.writerNumber! : 99);
         if (stop === 'a damaged batch') appendFileSync(s.path, Buffer.concat([next, next]));
-        else if (stop === 'a newer first batch') writeFileSync(s.path, withHeader(readFileSync(s.path), { format: 4 }));
+        else if (stop === 'a newer first batch') writeFileSync(s.path, withHeader(readFileSync(s.path), { format: FORMAT_VERSION + 1 }));
         else appendFileSync(s.path, next);
         if (stop === 'a disk error') failing = size;
 
