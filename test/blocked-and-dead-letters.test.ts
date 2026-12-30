@@ -431,7 +431,7 @@ describe('the pass itself', () => {
       'hold/1': item('call'), 'hold/2': item('plan'), 'plan/1': plan(), 'plan/2': plan({ status: 'pending' }),
       'hold/3': item('call', { policyHash: NOW }), 'hold/4': item('call', { expiresAt: 100 }), 'hold/5': item('call', { status: 'executing' }), 'hold/6': item('plan', { status: 'approved' }), 'hold/7': item('call', { status: 'denied' }),
       'plan/3': plan({ policyHash: NOW }), 'plan/4': plan({ expiresAt: 100 }), 'plan/5': plan({ status: 'closed' }), 'plan/6': plan({ watch: { wouldBe: null } }),
-      'hold/a': item('call', letter), 'hold/b': item('call', { ...letter, deadLetterUntil: 100 }), 'hold/c': item('call', { ...letter, tool: 'pay' }), 'hold/d': item('call', { ...letter, status: 'completed' }), 'hold/e': item('call', { tool: 'gone', policyHash: NOW }),
+      'hold/a': item('call', letter), 'hold/b': item('call', { ...letter, deadLetterUntil: 100 }), 'hold/c': item('call', { ...letter, tool: 'pay' }), 'hold/d': item('call', { ...letter, status: 'completed' }), 'hold/e': item('call', { tool: 'gone', policyHash: NOW }), 'hold/f': item('call', { ...letter, status: 'executing' }),
     }, RULES_NOW);
     expect(report).toEqual({ holds: 0, planHolds: 0, plans: 0, blocked: { holds: 1, planHolds: 1, plans: 2 }, unsettleable: 1 });
   });
