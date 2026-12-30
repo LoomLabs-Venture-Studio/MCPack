@@ -73,18 +73,19 @@ PASS  setup     mcpack keys init: key IDs request r1, requestState s1, content c
 PASS  agent     connected to the gate over stdio (MCPack started the counting upstream)
 PASS  gate      ready: handle.metrics().copy.mode is 'watch' (the gate came up in the mode this run's line says)
 PASS  agent     tools/list: search_tools, declare_intent, call_tool (no schema dump)
-PASS  agent     search_tools "refund an invoice": issue_refund, lookup_invoice, with schemas
-PASS  agent     lookup_invoice inv_1002 (needs no plan): ran, {"invoice_id":"inv_1002","customer":"cus_grace","amount":31000,"paid":true}
-PASS  agent     issue_refund inv_1001 1500 cents without a plan: forwarded, "Refunded 1500 cents on inv_1001 (delivery 2 at this upstream)." (enforce mode would refuse it; watch records that)
-PASS  agent     declare_intent (issue_refund, at most 2 calls and 27500 cents): approved by rule
-PASS  agent     issue_refund inv_1001 2500 cents under the plan: ran, "Refunded 2500 cents on inv_1001 (delivery 3 at this upstream)."
-PASS  agent     issue_refund inv_1002 25000 cents (over 10000): forwarded at once, not held, "Refunded 25000 cents on inv_1002 (delivery 4 at this upstream)." (enforce mode would hold it for finance; watch records that)
+PASS  agent     search_tools "refund an invoice": counting.issue_refund, counting.lookup_invoice, with schemas
+PASS  agent     counting.lookup_invoice inv_1002 (needs no plan): ran, {"invoice_id":"inv_1002","customer":"cus_grace","amount":31000,"paid":true}
+PASS  agent     counting.issue_refund inv_1001 1500 cents without a plan: forwarded, "Refunded 1500 cents on inv_1001 (delivery 2 at this upstream)." (enforce mode would refuse it; watch records that)
+PASS  agent     declare_intent (counting.issue_refund, at most 2 calls and 27500 cents): approved by rule
+PASS  agent     counting.issue_refund inv_1001 2500 cents under the plan: ran, "Refunded 2500 cents on inv_1001 (delivery 3 at this upstream)."
+PASS  agent     counting.issue_refund inv_1002 25000 cents (over 10000): forwarded at once, not held, "Refunded 25000 cents on inv_1002 (delivery 4 at this upstream)." (enforce mode would hold it for finance; watch records that)
 PASS  agent     delete_invoice (not a tool of the agent's role): "Unknown tool: delete_invoice", nothing delivered (watch mode still denies on role)
 ```
 
 - `tools/list` gives MCPack's three tools, not the upstream's schemas. `search_tools` returns the role's tools that match the query, with their schemas.
-- `lookup_invoice` needs no plan (`"needsPlan": false` in the rulebook), so it runs at once.
-- `issue_refund` needs a plan. In enforce mode a call without one is refused with `PLAN_REQUIRED`. A watch gate forwards it, and its `authorized` record says `wouldBe: { outcome: 'deny', stage: 'plan' }`.
+- The gate has the upstream's ID, `counting`, in front of each of its tools' names ([tool names](proxy.md#tool-names)). The upstream itself, and so its ledger below, knows only `lookup_invoice` and `issue_refund`.
+- `counting.lookup_invoice` needs no plan (`"needsPlan": false` in the rulebook), so it runs at once.
+- `counting.issue_refund` needs a plan. In enforce mode a call without one is refused with `PLAN_REQUIRED`. A watch gate forwards it, and its `authorized` record says `wouldBe: { outcome: 'deny', stage: 'plan' }`.
 - `declare_intent` names the tool and the plan's limits: 2 calls and 27,500 cents. They fit the rulebook's automatic caps for any role (`planCaps["*"]`: 5 calls and 50,000 cents), so the plan is approved by rule.
 - A 2,500-cent refund under the plan runs. A 25,000-cent one is over the rulebook's `approvalThreshold` of 10,000 cents: enforce mode would hold it for role `finance`, and a watch gate forwards it at once and records `wouldBe: { outcome: 'hold', stage: 'rules' }`.
 - A name outside the caller's role gets `Unknown tool`, as in enforce mode, and nothing is delivered. Watch mode blocks nothing *on risk*; identity, role and the always-on argument checks still refuse.

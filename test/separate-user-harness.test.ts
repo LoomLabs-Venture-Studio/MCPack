@@ -410,7 +410,7 @@ describe('the separate-user job', () => {
     const text = job('separate-user');
     expect(text).toContain('test "$code" -eq 1');
     expect(text).toContain(`grep -qF "FAIL  approver  the approver's view of the hold is the sealed request" "$log"`);
-    expect(text).toContain(`grep -qF 'the view shows request {"tool":"issue_refund","args":{"amount":2500,"invoice_id":"inv_1002"}}' "$log"`);
+    expect(text).toContain(`grep -qF 'the view shows request {"tool":"counting.issue_refund","args":{"amount":2500,"invoice_id":"inv_1002"}}' "$log"`);
   });
 
   it('the macOS spike never gates CI, and is the only job that may fail as a whole', () => {
@@ -539,7 +539,7 @@ describe.runIf(process.platform === 'linux')('a full dry run under a staging roo
         const fault = run(tsx('enforce-example.ts', 'run', '--leg', 'flow', '--fault', 'view-differs', '--dry-run', '--root', stage));
         expect(fault.status, fault.stdout).toBe(1);
         expect(fault.stdout).toContain("FAIL  approver  the approver's view of the hold is the sealed request");
-        expect(fault.stdout).toContain('the view shows request {"tool":"issue_refund","args":{"amount":2500,"invoice_id":"inv_1002"}}');
+        expect(fault.stdout).toContain('the view shows request {"tool":"counting.issue_refund","args":{"amount":2500,"invoice_id":"inv_1002"}}');
 
         const declared = run(tsx('enforce-example.ts', 'run', '--leg', 'declared', '--dry-run', '--root', stage));
         expect(declared.status, declared.stdout).toBe(0);

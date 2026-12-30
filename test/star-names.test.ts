@@ -78,7 +78,7 @@ describe('no "*" in names', () => {
   it(
     'a stdio upstream\'s tool name with "*" is refused',
     async () => {
-      await expect(proxy('star-name')).rejects.toThrow('tool name "mail.*" contains "*"');
+      await expect(proxy('star-name')).rejects.toThrow('MCPack: upstream "files": tools[5].name has a "*", which no tool name may hold');
     },
     SPAWN_TIMEOUT,
   );
@@ -90,7 +90,7 @@ describe('no "*" in names', () => {
   it(
     'the entry \'*\' and a dotted tool name start, in all three modes',
     async () => {
-      const roles: RoleConfig = { admin: '*', all: { tools: '*' }, reader: { tools: ['files.read'] } };
+      const roles: RoleConfig = { admin: '*', all: { tools: '*' }, reader: { tools: ['files.read', 'files.files.read'] } };
       const built = await build(roles);
       cleanups.push(() => built.handle.destroy());
       const inProcess = await mcpack(wrapped(), { roles });

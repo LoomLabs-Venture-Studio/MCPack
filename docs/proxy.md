@@ -19,12 +19,12 @@ import { createMCPackProxy } from '@llvs/mcpack';
 
 const { handle, serveStdio } = await createMCPackProxy({
   roles: {
-    agent: { tools: ['list_issues', 'create_issue'] },
+    agent: { tools: ['tracker.list_issues', 'tracker.create_issue'] },  // <id>.<the server's own name>
     admin: '*',
   },
   defaultRole: 'agent',
   upstreams: [{
-    id: 'tracker',            // names the upstream in evidence records and refusals
+    id: 'tracker',            // stands in front of each of its tools' names; names it in evidence and refusals
     transport: 'stdio',       // required; a remote server is 'http' (below)
     command: 'node',          // run without a shell: looked up on PATH, or a path
     args: ['tracker-server.js'],
@@ -43,13 +43,27 @@ await serveStdio();
 
 | Entry key | What it is |
 |---|---|
-| `id` | A lowercase letter, then up to 63 lowercase letters, digits, `-` or `_`. `local`, `wrap`, `prototype`, `constructor` and every ID that starts with `mcpack` are kept by MCPack and refused. Evidence records about the upstream's tools carry it as `upstream`. |
+| `id` | A lowercase letter, then up to 63 lowercase letters, digits, `-` or `_`. `local`, `wrap`, `prototype`, `constructor` and every ID that starts with `mcpack` are kept by MCPack and refused. It stands in front of each of the upstream's [tool names](#tool-names). Evidence records about those tools carry it as `upstream`. |
 | `transport` | `'stdio'`. A [remote server](#a-remote-tool-server) is `'http'` and has other keys. |
 | `command` | The program to run, without a shell. A name is looked up on `PATH`; otherwise give a path. |
 | `args` | Optional. Strings, passed exactly as written: nothing is expanded or interpreted. |
 | `env` | Optional. Names of variables to copy from MCPack's own environment (below). |
 | `cwd` | Optional. The upstream's working directory; default MCPack's own. |
 | `secretFiles` | Optional. Up to 16 variable names, each mapped to the absolute path of a file that holds the value (below). |
+
+## Tool names
+
+**An upstream's tool is named `<id>.<name>`:** the entry's `id`, a dot, and the name as the server lists it. `create_issue` of the upstream `tracker` is `tracker.create_issue`, and a tool that the server `files` calls `files.read` is `files.files.read`. You choose the `id`, so a server can't give a tool a name that catches a rule or a role meant for something else.
+
+| Who | Sees |
+|---|---|
+| The agent (`search_tools`, `call_tool`, a direct call, the text of a failed call), roles, the rulebook, plans, holds and what an approver signs, evidence, sessions, a risk engine, analytics, operator lines | `tracker.create_issue` |
+| The server itself; a manifest's pin, beside its `upstream` | `create_issue` |
+
+- **A call by the name without the ID** gets `Unknown tool: create_issue`, as any unknown name does.
+- **A rulebook that has the name without the ID** refuses the start, and the refusal says which name to write. **A role isn't checked that way:** a role that lists `create_issue` starts and simply doesn't get the tool.
+- **Which names a server's tools may have.** At most 128 bytes in UTF-8 with the ID and the dot in front; no `*`; no invisible, control or BiDi character, and no space but the ordinary one; no lone surrogate; not the name of an `Object.prototype` member, such as `constructor`. One tool that breaks this refuses the start, and `mcpack manifest pins` refuses the same names. `search_tools`, `declare_intent` and `call_tool` are fine: with the ID in front they collide with nothing.
+- **Search** splits a name at its dots, so an agent finds a tool by its server's ID too. If several tools do similar things, tell the agent to name the server.
 
 ## An upstream's credentials: `secretFiles`
 
@@ -121,7 +135,8 @@ Waiting approvals and open plans are bound to the upstream they were made for. A
 MCPack: ended 2 call holds, 1 plan: the tool server's address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.
 ```
 
-- **What ends nothing:** an unchanged restart, a secret file at another path with the same content, a trailing line break added to one or removed, and another `id`.
+- **What ends nothing:** an unchanged restart, a secret file at another path with the same content, a trailing line break added to one or removed.
+- **Another `id`** ends nothing at the start, but it renames every tool of the upstream. What waits has the old names, so none of it can run or be used any more: decide what is waiting first, and settle dead letters: under another `id` nobody sees them.
 - **Reordering the names in `env` counts as a change,** though the upstream gets the same variables: keep the order.
 - **A new key for the same account ends them too,** and so does an upgrade that changes the command line: MCPack can't tell either from another account. Decide what is waiting first.
 - **The change is noticed at startup only.** MCPack reads the files and variables once, and a start with other values needs a higher `deployment.generation`.
@@ -149,7 +164,7 @@ Watch mode (no `enforce`) blocks nothing on risk. It is the way to try a server 
 import { createMCPackProxy } from '@llvs/mcpack';
 
 const { serveStdio } = await createMCPackProxy({
-  roles: { agent: { tools: ['lookup_invoice', 'issue_refund'] } },
+  roles: { agent: { tools: ['billing.lookup_invoice', 'billing.issue_refund'] } },
   defaultRole: 'agent',
   upstreams: [{
     id: 'billing',
@@ -175,7 +190,7 @@ import { createMCPackProxy, fileKeyProvider } from '@llvs/mcpack';
 
 const priv = '/srv/mcpack-gate/private';
 const { serveStdio } = await createMCPackProxy({
-  roles: { agent: { tools: ['lookup_invoice', 'issue_refund'] }, finance: { tools: [] } },
+  roles: { agent: { tools: ['billing.lookup_invoice', 'billing.issue_refund'] }, finance: { tools: [] } },
   defaultRole: 'agent',
   upstreams: [{
     id: 'billing',
@@ -219,7 +234,7 @@ Review the tools, paste the printed array into `"tools"`, then [hash and pin](ma
 
 | Key | What it is |
 |---|---|
-| `id` | As a stdio upstream's: it names the server in evidence records, pins and refusals. |
+| `id` | As a stdio upstream's: it stands in front of each of the server's [tool names](#tool-names), and names the server in evidence records, pins and refusals. |
 | `transport` | `'http'`. |
 | `url` | An `https://` URL, on this machine too, of at most 2,048 visible ASCII characters. It is written with `https://` and then the host, the host without percent-encoding. No user name, password or `#`. It isn't private: **never put a credential in it.** MCPack refuses common credential names in the query, and any name ending in `key`, `token`, `secret`, `password` or `signature` (letter case, `-`, `_` and `.` aside), but can't recognise an unusual name, or a credential in the path. |
 | `headers` | Optional. Up to 16 request headers that aren't secret. A name that looks like a credential is refused; one MCPack or HTTP sets itself (`Host`, `Content-Type`, `Mcp-*`, `Proxy-*` and the like) too. In a header name `_` counts as `-`, here and in `secretHeaders`: `Content_Length` is refused as `Content-Length` is, and `X_Org` beside `X-Org` is one header given twice. |
@@ -330,7 +345,8 @@ After the upstream started (it is stopped before the promise rejects):
 | It can't be started | `MCPack: upstream "<id>" could not be started (ENOENT).` (Node's error code only) |
 | It exits, closes its output or answers with an error before the handshake completes | `MCPack: upstream "<id>" did not complete the MCP initialize handshake: it exited, closed its output or refused.` Its own reason, if any, is on its stderr. |
 | It lists no tools | `MCPack: no tools found on upstream "<id>".` |
-| The usual setup checks fail against its tools | The same `MCPack: …` texts as build and wrap mode: reserved tool names, a tool schema declaring `plan_handle` or `hold_id`, roles, identity, the rulebook, the store guard, the keys. |
+| It lists a tool whose [name](#tool-names) no tool may have | `MCPack: upstream "<id>": tools[<n>].name …`, with the reason: `<n>` is the tool's place in the list, from 0. The name isn't printed. |
+| The usual setup checks fail against its tools | The same `MCPack: …` texts as build and wrap mode: a tool schema declaring `plan_handle` or `hold_id`, roles, identity, the rulebook, the store guard, the keys. |
 
 ## Not in this release
 

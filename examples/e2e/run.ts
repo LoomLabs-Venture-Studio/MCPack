@@ -107,10 +107,19 @@ type Fault = keyof typeof FAULTS;
 /** The faults the upstream itself plays (counting-upstream.mjs): the gate passes MCPACK_E2E_FAULT on to it. */
 const UPSTREAM_FAULTS: ReadonlySet<Fault> = new Set<Fault>(['deliver-twice', 'deliver-at-shutdown', 'evidence-after-delivery', 'fresh-run-key', 'stderr-error-line']);
 
+/**
+ * The upstream's ID in the gate's configuration (`gate.ts`). The agent, the rulebook and the evidence call its tools
+ * `counting.<name>`; the upstream itself, and so its ledger, knows only `<name>`.
+ */
+const UPSTREAM_ID = 'counting';
+const LOOKUP_TOOL = `${UPSTREAM_ID}.lookup_invoice`;
+const REFUND_TOOL = `${UPSTREAM_ID}.issue_refund`;
+
+const REFUND_LIMITS = { max_calls: 2, max_measure: 27_500 };
 const PLAN = {
   goal: 'Refund two invoices for one customer',
-  tools: ['issue_refund'],
-  limits: { issue_refund: { max_calls: 2, max_measure: 27_500 } },
+  tools: [REFUND_TOOL],
+  limits: { [REFUND_TOOL]: REFUND_LIMITS },
   expires_in_seconds: 600,
 };
 
@@ -465,9 +474,9 @@ try {
     requests += 1;
     // The agent's keys, and two of MCPack's own with values it chose: the gate must pass none of MCPack's on.
     const meta = { ...agentMeta(requests), ...agentOwnKeys(requests) };
-    if (name === 'lookup_invoice' || name === 'issue_refund') {
+    if (name === LOOKUP_TOOL || name === REFUND_TOOL) {
       const { plan_handle: _planHandle, ...forwarded } = args;
-      sentToUpstream.push({ tool: name, arguments: forwarded, meta: forwardedMeta(meta) });
+      sentToUpstream.push({ tool: name.slice(`${UPSTREAM_ID}.`.length), arguments: forwarded, meta: forwardedMeta(meta) });
     }
     const result = (await agent!.callTool({ name, arguments: args, _meta: meta }, { timeout: WAIT_MS })) as ToolResult;
     answers.push(result);
@@ -490,26 +499,26 @@ try {
   const found = bodyOf(await call('search_tools', { query: 'refund an invoice' }));
   const foundTools = Array.isArray(found.tools) ? (found.tools as { name?: unknown; schema?: unknown }[]) : [];
   check(
-    foundTools.some((tool) => tool.name === 'issue_refund' && tool.schema !== undefined),
+    foundTools.some((tool) => tool.name === REFUND_TOOL && tool.schema !== undefined),
     'agent',
     `search_tools "refund an invoice": ${foundTools.map((tool) => String(tool.name)).join(', ')}, with schemas`,
     JSON.stringify(found),
   );
 
-  const lookup = await call('lookup_invoice', LOOKUP);
+  const lookup = await call(LOOKUP_TOOL, LOOKUP);
   check(
     lookup.isError !== true && bodyOf(lookup).invoice_id === LOOKUP.invoice_id && deliveries() === 1,
     'agent',
-    `lookup_invoice ${LOOKUP.invoice_id} (needs no plan): ran, ${textOf(lookup)}`,
+    `${LOOKUP_TOOL} ${LOOKUP.invoice_id} (needs no plan): ran, ${textOf(lookup)}`,
     textOf(lookup),
   );
 
   // Enforce mode refuses this call (PLAN_REQUIRED). Watch forwards it and records what enforce would have done.
-  const unplanned = await call('issue_refund', UNPLANNED_REFUND);
+  const unplanned = await call(REFUND_TOOL, UNPLANNED_REFUND);
   check(
     unplanned.isError !== true && textOf(unplanned).startsWith(`Refunded ${UNPLANNED_REFUND.amount} cents on ${UNPLANNED_REFUND.invoice_id}`) && deliveries() === 2,
     'agent',
-    `issue_refund ${UNPLANNED_REFUND.invoice_id} ${UNPLANNED_REFUND.amount} cents without a plan: forwarded, "${textOf(unplanned)}" (enforce mode would refuse it; watch records that)`,
+    `${REFUND_TOOL} ${UNPLANNED_REFUND.invoice_id} ${UNPLANNED_REFUND.amount} cents without a plan: forwarded, "${textOf(unplanned)}" (enforce mode would refuse it; watch records that)`,
     textOf(unplanned),
   );
 
@@ -518,24 +527,24 @@ try {
   check(
     plan.status === 'approved' && typeof planHandle === 'string',
     'agent',
-    `declare_intent (issue_refund, at most ${PLAN.limits.issue_refund.max_calls} calls and ${PLAN.limits.issue_refund.max_measure} cents): approved by rule`,
+    `declare_intent (${REFUND_TOOL}, at most ${REFUND_LIMITS.max_calls} calls and ${REFUND_LIMITS.max_measure} cents): approved by rule`,
     JSON.stringify(plan),
   );
 
-  const small = await call('issue_refund', { ...SMALL_REFUND, plan_handle: planHandle });
+  const small = await call(REFUND_TOOL, { ...SMALL_REFUND, plan_handle: planHandle });
   check(
     small.isError !== true && textOf(small).startsWith(`Refunded ${SMALL_REFUND.amount} cents on ${SMALL_REFUND.invoice_id}`) && deliveries() === 3,
     'agent',
-    `issue_refund ${SMALL_REFUND.invoice_id} ${SMALL_REFUND.amount} cents under the plan: ran, "${textOf(small)}"`,
+    `${REFUND_TOOL} ${SMALL_REFUND.invoice_id} ${SMALL_REFUND.amount} cents under the plan: ran, "${textOf(small)}"`,
     textOf(small),
   );
 
   // Enforce mode holds this call for finance. Watch forwards it at once and records `wouldBe` hold.
-  const large = await call('issue_refund', { ...LARGE_REFUND, plan_handle: planHandle });
+  const large = await call(REFUND_TOOL, { ...LARGE_REFUND, plan_handle: planHandle });
   check(
     large.isError !== true && textOf(large).startsWith(`Refunded ${LARGE_REFUND.amount} cents on ${LARGE_REFUND.invoice_id}`) && bodyOf(large).status !== 'held' && deliveries() >= 4,
     'agent',
-    `issue_refund ${LARGE_REFUND.invoice_id} ${LARGE_REFUND.amount} cents (over 10000): forwarded at once, not held, "${textOf(large)}" (enforce mode would hold it for finance; watch records that)`,
+    `${REFUND_TOOL} ${LARGE_REFUND.invoice_id} ${LARGE_REFUND.amount} cents (over 10000): forwarded at once, not held, "${textOf(large)}" (enforce mode would hold it for finance; watch records that)`,
     textOf(large),
   );
 
@@ -662,8 +671,8 @@ try {
   const ofTool = (tool: string, phase: string): CallerEvidenceRecord[] => caller.filter((record) => record.tool === tool && record.phase === phase);
   /** What enforce mode would have done with a call, as the watch record says it: `wouldBe`, or '-' for a call enforce would have allowed. */
   const wouldBeOf = (record: CallerEvidenceRecord | undefined): string => (record?.wouldBe === undefined ? '-' : `${record.wouldBe.outcome} at ${record.wouldBe.stage}`);
-  const [lookupRecord] = ofTool('lookup_invoice', 'authorized');
-  const [unplannedRecord, smallRecord, largeRecord, ...moreRefunds] = ofTool('issue_refund', 'authorized');
+  const [lookupRecord] = ofTool(LOOKUP_TOOL, 'authorized');
+  const [unplannedRecord, smallRecord, largeRecord, ...moreRefunds] = ofTool(REFUND_TOOL, 'authorized');
   // The view-differs self-test: the large refund's record is read with another measure, as a defect in what the evidence says could show it.
   const largeShown =
     fault === 'view-differs' && largeRecord?.facts !== null && largeRecord?.facts !== undefined
@@ -714,7 +723,7 @@ try {
       authorized.evidenceSeq < completed[0]!.evidenceSeq
     );
   };
-  const upstreamRecords = caller.filter((record) => record.tool === 'issue_refund' || record.tool === 'lookup_invoice');
+  const upstreamRecords = caller.filter((record) => record.tool === REFUND_TOOL || record.tool === LOOKUP_TOOL);
   // Every record is accounted for: the deployment's first checkpoint and the gate's start, the only gate records (no
   // gap, alarm_gap, clock or later checkpoint record), then the caller records: the 4 forwarded calls' two each, the
   // plan's one and the denied call's one.
@@ -742,7 +751,7 @@ try {
       deniedRecords[0]!.outcome === 'deny' &&
       deniedRecords[0]!.rulesFired.length === 1 &&
       deniedRecords[0]!.rulesFired[0] === 'tool.unknown' &&
-      upstreamRecords.every((record) => record.upstream === 'counting') &&
+      upstreamRecords.every((record) => record.upstream === UPSTREAM_ID) &&
       caller.length === expectedCallerRecords &&
       firstRecord?.phase === 'checkpoint' &&
       firstRecord.reason === 'first' &&
@@ -801,7 +810,7 @@ try {
         record.holdId === authorized.holdId &&
         record.evidenceSeq > authorized.evidenceSeq,
     );
-    if (authorized === undefined || completed === undefined || authorized.tool !== delivery.tool) {
+    if (authorized === undefined || completed === undefined || authorized.tool !== `${UPSTREAM_ID}.${delivery.tool}`) {
       evidenceProblems.push(`${what}: no authorized and completed record of its own, in delivery order`);
       continue;
     }

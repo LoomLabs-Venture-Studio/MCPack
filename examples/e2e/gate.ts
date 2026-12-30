@@ -45,9 +45,9 @@ import { createMCPackProxy, fileKeyProvider } from '@llvs/mcpack';
 import type { HttpUpstreamConfig, MCPackServer, StaticPrincipalConfig, UpstreamConfig } from '@llvs/mcpack';
 
 /** What `mcpack manifest hash examples/e2e/manifest.json` prints (test/e2e-manifest.test.ts checks it). */
-const MANIFEST_HASH = 'sha384:bfc82b509901c68a000f785759886a3621676e11c94220fedde5c3023be3b248289deca6e5692440c642103544e103c7';
+const MANIFEST_HASH = 'sha384:b64f712bde612214219c5e1282fb9747e040391661d25238a83c3e242a1e124d3bc97cee61c68f226c792e08459c7bc0';
 
-/** The upstream's ID: its tools are pinned under it, and evidence records about them carry it. */
+/** The upstream's ID: its tools' names carry it in front, they are pinned under it, and evidence records about them name it. */
 const UPSTREAM_ID = 'counting';
 
 const AGENT_ROLE = 'agent';
@@ -137,7 +137,7 @@ let gate: MCPackServer;
 try {
   gate = await createMCPackProxy({
     roles: {
-      [AGENT_ROLE]: { tools: ['lookup_invoice', 'issue_refund'] },
+      [AGENT_ROLE]: { tools: [`${UPSTREAM_ID}.lookup_invoice`, `${UPSTREAM_ID}.issue_refund`] },
       [APPROVER_ROLE]: { tools: [] },
     },
     upstreams: [upstream],

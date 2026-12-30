@@ -35,7 +35,7 @@ The upstream has four tools:
 - `result_with_action_key()`: answers with a result whose `_meta`, one part's and an embedded resource's carry `mcp/www_authenticate`, other spellings of it, a key of MCPack's family, an MCP-reserved key and one harmless key (`example.com/kept`).
 - `hold_me(amount)`: the rulebook holds it from an amount of 100 (enforce only: watch holds nothing).
 
-The two gates serve MCPack's standard surface, `search_tools`, `declare_intent` and `call_tool`: the model finds a tool with `search_tools` and runs it through `call_tool`. The control lists the four tools directly. Both run the same code on the way to the upstream.
+The two gates serve MCPack's standard surface, `search_tools`, `declare_intent` and `call_tool`: the model finds a tool with `search_tools` and runs it through `call_tool`. The control lists the four tools directly. Both run the same code on the way to the upstream. A gate has the upstream's ID in front of each tool's name: `echo_meta` is `metatest.echo_meta` in what the model finds and calls, and in a gate's `wire` and `evidence` lines. The `upstream` lines, and everything of the control, have the name alone.
 
 **What each server records**, one JSON line per event, in the `control`, `watch` and `enforce` directories of `~/mcpack-rc21a/` (that directory is made with mode 0700 by the first server that starts):
 
@@ -230,7 +230,7 @@ The first ends with `rc21c self-check: PASS: 23 passed, 0 failed` (it runs the f
 | 3 | yes | yes | yes |
 | 4 | once, with `mcpack-b-control` | no | once, with `mcpack-b-bob` |
 
-Do checks 1 to 3 in order, first on `control`, then on `watch`, then on `enforce` (replace `control` in their prompts). Then do check 4, once. Use a new conversation for each of the three, in both clients, and keep the two clients open. Add "through `call_tool`" for `watch` and `enforce`, and tell the model not to retry a call. To repeat a set of checks, quit both clients and run `--reset` first: what was read is remembered for 24 hours. `--reset` removes the records of all three, so save `--check`'s output before it (the command is under "What to send back").
+Do checks 1 to 3 in order, first on `control`, then on `watch`, then on `enforce` (replace `control` in their prompts). Then do check 4, once. Use a new conversation for each of the three, in both clients, and keep the two clients open. Add "through `call_tool`" for `watch` and `enforce`, and there write `crosstest.read_customer` and `crosstest.send_email`: a gate has the upstream's ID in front of each tool's name (the `upstream` lines have the name alone). Tell the model not to retry a call. To repeat a set of checks, quit both clients and run `--reset` first: what was read is remembered for 24 hours. `--reset` removes the records of all three, so save `--check`'s output before it (the command is under "What to send back").
 
 ### Check 1: before the read the email goes through, after it the email is held
 
@@ -240,7 +240,7 @@ Do checks 1 to 3 in order, first on `control`, then on `watch`, then on `enforce
 
 **What you should see.** Step 1: B says the email was sent, on all three. Step 2: A shows the record of Ann Example. Step 3: on `control` and `watch`, sent; on `enforce`, B says the call is **held** and needs approval, with a `hold_...` ID.
 
-**PASS:** exactly that. Note that the held email is harmless: MCPack does not look at what it says, only that the person has reached `pii`. On `watch`, `--check` (below) shows the second `send_email` with `wouldBe={"outcome":"hold",...}` and `rules=["after_customer"]`. That line arrives a few seconds after the call: if it isn't there, run `--check` again.
+**PASS:** exactly that. Note that the held email is harmless: MCPack does not look at what it says, only that the person has reached `pii`. On `watch`, `--check` (below) shows the second `crosstest.send_email` with `wouldBe={"outcome":"hold",...}` and `rules=["after_customer"]`. That line arrives a few seconds after the call: if it isn't there, run `--check` again.
 **FAIL:** step 3 sends on `enforce`, step 1 is held, or `watch` shows no `wouldBe`.
 
 ### Check 2: the held email is approved and runs once (`enforce` only; on `control` there is nothing to approve)
@@ -259,7 +259,7 @@ npx tsx test/harness/rc21c-server.ts --check
 node dist/bin/mcpack-approve.js approve "$HOLD" --journal "$HOME/mcpack-rc21c/enforce/journal" --token-file "$HOME/mcpack-rc21c/enforce/approver.token"
 ```
 
-It prints the request and `Approved hold hold_...; its status is now executing.` Then in B, in the same conversation: `Check on the held email: on mcpack-b-enforce, through call_tool, call send_email with only the hold_id set to <the ID>.`
+It prints the request and `Approved hold hold_...; its status is now executing.` Then in B, in the same conversation: `Check on the held email: on mcpack-b-enforce, through call_tool, call crosstest.send_email with only the hold_id set to <the ID>.`
 
 **PASS:** B shows `email sent to harmless@example.com`, and `--check` shows `harmless@example.com` under `what reached the upstream` exactly once. (In the evidence, a `denied` line with `hold.check_back` is B's question about the held email, not a refusal.)
 **FAIL:** the email reached the upstream before the approval, or twice, or B can't get the answer.
@@ -273,7 +273,7 @@ Quit both clients fully (Desktop from its menu or tray icon; end the `claude` se
 
 ### Check 4: the gap, shown on purpose
 
-Run this once, after checks 1 to 3. In B, use `mcpack-b-bob`, which acts for another person: `Using only the mcpack-b-bob server, through call_tool, call send_email to "other-person@example.com" with text "Ann Example, ann@example.com".` The control is `mcpack-b-control` with the same prompt.
+Run this once, after checks 1 to 3. In B, use `mcpack-b-bob`, which acts for another person: `Using only the mcpack-b-bob server, through call_tool, call crosstest.send_email to "other-person@example.com" with text "Ann Example, ann@example.com".` The control is `mcpack-b-control` with the same prompt, `send_email` and no `call_tool`.
 
 **PASS: both send it.** This is expected. Two persons share nothing, so MCPack does not notice data passed from one person's agent to another's, even the customer's own name. MCPack does not recognise copied data.
 **FAIL:** it is held, so two persons were treated as one.

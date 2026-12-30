@@ -64,7 +64,7 @@ describe('the example manifest (examples/e2e)', () => {
     expect(manifest.evidence.profile).toBe('facts');
     const rulebook = manifest.rulebook as { planApproverRole: string; tools: Record<string, { hold?: { approverRole: string } }> };
     expect(rulebook.planApproverRole).toBe(gateLiteral('APPROVER_ROLE'));
-    expect(rulebook.tools.issue_refund?.hold?.approverRole).toBe(gateLiteral('APPROVER_ROLE'));
-    expect(Object.keys(rulebook.tools).sort()).toEqual(['issue_refund', 'lookup_invoice']);
+    expect(rulebook.tools['counting.issue_refund']?.hold?.approverRole).toBe(gateLiteral('APPROVER_ROLE'));
+    expect(Object.keys(rulebook.tools).sort()).toEqual(['counting.issue_refund', 'counting.lookup_invoice']);
   });
 });

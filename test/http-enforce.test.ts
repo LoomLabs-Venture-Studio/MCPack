@@ -140,7 +140,7 @@ async function call(surface: MCPackServer): Promise<string> {
   const served = await surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
   const client = new Client({ name: 'http-enforce-test', version: '1.0.0' });
   await client.connect(pair.client);
-  const result = (await client.callTool({ name: 'ok', arguments: {} })) as CallToolResult;
+  const result = (await client.callTool({ name: 'remote.ok', arguments: {} })) as CallToolResult;
   await client.close();
   await served.close();
   return result.content[0]?.type === 'text' ? result.content[0].text : '';
@@ -649,7 +649,7 @@ describe('HU-E3: the address rule', () => {
     expect(await refusal(start(entry(upstream.url, { secretHeaders: {} })))).toBe(NO_HEADERS_REFUSAL);
   });
 
-  const NOT_SENT = 'Tool "ok" failed: MCPack could not verify the tool server; nothing was sent.';
+  const NOT_SENT = 'Tool "remote.ok" failed: MCPack could not verify the tool server; nothing was sent.';
 
   it.each<[string, Login, Record<string, unknown>]>([
     ['that failed the login test', { wrong: lets }, {}],
@@ -731,7 +731,7 @@ describe('HU-E3: the address rule', () => {
     let ended = false;
     const upstream = await server({}, { ok: (sent) => (ended ? void sent.response.end(sent.answer) : ((ended = true), status(404)(sent))) });
     const surface = await start(entry(upstream.url));
-    expect(await call(surface)).toBe('Tool "ok" failed: the tool server answered HTTP 404 instead of a result; the call may have run.');
+    expect(await call(surface)).toBe('Tool "remote.ok" failed: the tool server answered HTTP 404 instead of a result; the call may have run.');
     const before = upstream.received.length;
     connectedTo(undefined);
     expect(await call(surface)).toBe(NOT_SENT);

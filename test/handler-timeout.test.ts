@@ -148,6 +148,8 @@ function alive(pid: number): boolean {
 interface Upstream {
   readonly backend: ToolBackend;
   readonly toolDefinitions: readonly ToolDefinition[];
+  /** What stands in front of each tool's name at the gate: the server's ID and a dot in proxy mode, else nothing. */
+  readonly prefix?: string;
   /** Calls of `tool` the tool's side received. */
   calls(tool: string): number;
   /** Cancellations that reached the tool's side (build mode: aborted handler signals). */
@@ -259,6 +261,7 @@ async function proxyUpstream(tool: string, behaviour: Behaviour): Promise<Upstre
   return {
     backend: proxied.backend,
     toolDefinitions: proxied.toolDefinitions,
+    prefix: 'payments.',
     calls,
     cancelled: () => events(log).filter((event) => event.event === 'cancelled').length,
     release: () => undefined,
@@ -272,8 +275,8 @@ async function proxyUpstream(tool: string, behaviour: Behaviour): Promise<Upstre
         { timeout: 20_000, interval: 10 },
       );
       // The upstream answers in order: once a later call's answer is back, MCPack has read the late one too.
-      const ctx: GateHandlerContext = Object.freeze({ toolName: 'note', principal: ALICE, role: 'agent', signal: new AbortController().signal });
-      expect(textOf(await proxied.backend.call('note', {}, ctx))).toBe('noted');
+      const ctx: GateHandlerContext = Object.freeze({ toolName: 'payments.note', principal: ALICE, role: 'agent', signal: new AbortController().signal });
+      expect(textOf(await proxied.backend.call('payments.note', {}, ctx))).toBe('noted');
       await quiet();
     },
     async exit() {
@@ -295,11 +298,13 @@ type ToolRule = Rulebook['tools'][string];
 
 /** A real gate over the in-memory store with `upstream` as its backend; `rules` change the two tools' rules. */
 function fixture(upstream: Upstream, rules: Readonly<Record<string, Partial<ToolRule>>> = {}) {
-  const roles = snapshotRoleConfig({ agent: { tools: NAMES }, finance: { tools: [] } }, NAMES, { mode: 'enforce', allowAll: false });
+  const full = (name: string): string => `${upstream.prefix ?? ''}${name}`;
+  const names = NAMES.map(full);
+  const roles = snapshotRoleConfig({ agent: { tools: names }, finance: { tools: [] } }, names, { mode: 'enforce', allowAll: false });
   // The proxy fixture's other tools (never called) need an entry too.
-  const others = upstream.toolDefinitions.filter((tool) => !NAMES.includes(tool.name)).map((tool) => [tool.name, { needsPlan: false }] as const);
-  const changed = Object.entries(rules).map(([name, rule]) => [name, { ...RULEBOOK.tools[name], ...rule } as ToolRule] as const);
-  const rulebook: Rulebook = { ...RULEBOOK, tools: { ...RULEBOOK.tools, ...Object.fromEntries(others), ...Object.fromEntries(changed) } };
+  const others = upstream.toolDefinitions.filter((tool) => !names.includes(tool.name)).map((tool) => [tool.name, { needsPlan: false }] as const);
+  const served = NAMES.map((name) => [full(name), { ...RULEBOOK.tools[name], ...rules[name] } as ToolRule] as const);
+  const rulebook: Rulebook = { ...RULEBOOK, tools: Object.fromEntries([...served, ...others]) };
   const rb = normaliseRulebook(rulebook, { tools: upstream.toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
   const engine = new MCPackEngine(upstream.toolDefinitions, { roles });
   let t = Date.UTC(2026, 11, 11, 9);
@@ -312,9 +317,9 @@ function fixture(upstream: Upstream, rules: Readonly<Record<string, Partial<Tool
     roles,
     roleOf: (p) => ROLE_OF[p.subject],
     backend: upstream.backend,
-    toolNames: new Set(NAMES),
+    toolNames: new Set(names),
     serverInfo: { name: 'timeout-test', version: '0.0.0' },
-    schemas: new Map(Object.entries(SCHEMAS)),
+    schemas: new Map(NAMES.map((name) => [full(name), SCHEMAS[name]!])),
     rulebook: rb,
     policyHash: policyHash(rb),
     store: memory,
@@ -337,9 +342,9 @@ function fixture(upstream: Upstream, rules: Readonly<Record<string, Partial<Tool
     },
     /** One pass of the hold sweep, as the sweep duty runs it. */
     sweep: () => createHoldStore({ store: memory, contentKey: () => content, principalKey: () => principal, requestKey: () => request, now: () => t }).sweep(),
-    /** A call; `caller` is the caller's signal (default: one never aborted). */
+    /** A call of a tool by its server's own name; `caller` is the caller's signal (default: one never aborted). */
     call: (principal: Principal, tool: string, args: Record<string, unknown>, operationId?: string, caller: AbortSignal = signal): Promise<CallToolResult> =>
-      gate.callTool(principal, tool, args, caller, operationId === undefined ? {} : { operationId }),
+      gate.callTool(principal, full(tool), args, caller, operationId === undefined ? {} : { operationId }),
     async operation(operationId: string): Promise<OperationRecord | undefined> {
       return (await memory.get<OperationRecord>(operationKeyOf(content, ALICE, operationId)))?.value;
     },
@@ -353,7 +358,7 @@ function fixture(upstream: Upstream, rules: Readonly<Record<string, Partial<Tool
       const out: CallerEvidenceRecord[] = [];
       for await (const [, entry] of memory.scan('evidence/')) {
         const record = entry.value as CallerEvidenceRecord;
-        if (record.tool === tool) out.push(record);
+        if (record.tool === full(tool)) out.push(record);
       }
       return out;
     },
@@ -698,7 +703,7 @@ describe('20-FIX-3: the connection to the tool is lost mid-call (the wrapped ser
         expect(retry).not.toContain('failed');
         expect(upstream.calls('echo')).toBe(1);
         // A later call never reaches the tool. Only proxy mode's own transport can say so (21D): test/upstream-gone.test.ts.
-        const [said, status] = mode === 'proxy' ? [stoppedText('echo'), 'failed'] : [QUOTA_TEXTS.uncertain, 'uncertain'];
+        const [said, status] = mode === 'proxy' ? [stoppedText('payments.echo'), 'failed'] : [QUOTA_TEXTS.uncertain, 'uncertain'];
         expect(plain(textOf(await f.call(ALICE, 'echo', { text: 'again' }, 'op-2')))).toBe(said);
         expect((await f.operation('op-2'))?.status).toBe(status);
         expect(upstream.calls('echo')).toBe(1);

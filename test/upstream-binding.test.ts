@@ -113,6 +113,8 @@ async function serve(h: JournalHome, table: ReturnType<typeof lockTable>, start:
       return start.answers === true || (args as Fields)['amount'] === ANSWERED ? 'done' : new Promise<string>(() => undefined);
     },
   })) as BuildToolDefinition[];
+  // As the server lists them: a name of 128 bytes has the ID in front, and its pin doesn't.
+  const listed = tools.map((tool) => ({ ...tool, name: tool.name.replace(/^up\./, '') }));
   const file = join(h.root, `manifest-${generation}.json`);
   const dead = start.small === true ? { deadLetter: { role: 'approver', overrideRole: 'lead' } } : {};
   const rulebook = {
@@ -127,7 +129,7 @@ async function serve(h: JournalHome, table: ReturnType<typeof lockTable>, start:
     },
   };
   const pinned = upstream?.id ?? (start.wrap === true ? 'wrap' : 'local');
-  writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'binding', generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook, tools: tools.map((t) => manifestToolEntry(t, pinned)) }));
+  writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'binding', generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook, tools: listed.map((t) => manifestToolEntry(t, pinned)) }));
   const only = (...names: readonly string[]) => {
     const [active, ...retired] = names.map((name) => ({ id: KEYS[name]!.id, key: KEYS[name]!.key }));
     return { active: active!, retired };
@@ -139,7 +141,7 @@ async function serve(h: JournalHome, table: ReturnType<typeof lockTable>, start:
     manifest: { file, hash: loadManifest(file).hash }, journal: { dir: h.dir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
   } as MCPackConfig;
   const input: AssembleInput = {
-    ...createBuildBackend(tools), serverInfo: { name: 'binding', version: '1.0.0' }, holdSweepMs: 0, enforceIo: HEALTHY_IO,
+    ...createBuildBackend(tools), listed, serverInfo: { name: 'binding', version: '1.0.0' }, holdSweepMs: 0, enforceIo: HEALTHY_IO,
     ...(upstream === null ? {} : { upstream }), ...(start.wrap === true ? { toolUpstream: 'wrap' } : {}),
     journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', locks: table.provider(), compactionTimers: false, wall: () => h.clock.t, exit: () => undefined, ...(start.raw === undefined ? {} : { raw: start.raw }) },
     evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, log: (line: string) => h.logs.push(line) },
@@ -404,7 +406,7 @@ describe('HU-R7: the other deployments, and items without a binding', () => {
 
 describe('HU-R7: the largest records still fit', () => {
   it('with a 32-character key ID: the largest plan declare_intent accepts and a hold of a tool at the startup limit are stored, and the pass ends both', async () => {
-    const names = Array.from({ length: 10 }, (_, i) => `t${i}`.padEnd(128, 'x'));
+    const names = Array.from({ length: 10 }, (_, i) => `up.t${i}`.padEnd(128, 'x'));
     // Alternates that bring `wire`'s largest stored hold to exactly the limit, as startup counts it.
     const alternates: string[] = [];
     const roles = ['agent', 'approver'];

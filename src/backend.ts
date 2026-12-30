@@ -14,6 +14,7 @@ import { UpstreamNotSentError, UpstreamUnknownError } from './transport/upstream
 import type { NotSentReason } from './transport/upstream-http.js';
 import { WITHHELD_TEXT, withheldBy } from './transport/upstream-secrets.js';
 import { UpstreamGoneError } from './transport/upstream-stdio.js';
+import { fullToolName, toolNameProblem } from './upstream-names.js';
 import type { MCPackHandlerContext, ToolDefinition } from './types.js';
 
 // ─── Contracts ──────────────────────────────────────────────────────────────────
@@ -720,13 +721,17 @@ export async function listAllTools(inner: Client, strictFor?: string): Promise<T
 
 /**
  * What a client-side backend gives `assemble`: the backend, the frozen tool
- * snapshot, and the server's name and version (wrap and proxy mode).
+ * snapshot, and the server's name and version (wrap and proxy mode). In proxy
+ * mode `toolDefinitions` and `backend.call` have the tools' full names,
+ * `<id>.<name>`; `listed` has the names the server gave them, which is what a
+ * manifest pins and a later list is compared with.
  *
  * @since v2.0 (Phase 18)
  */
 export interface ClientBackend {
   backend: ToolBackend;
   toolDefinitions: readonly ToolDefinition[];
+  listed: readonly ToolDefinition[];
   serverInfo: { name: string; version: string };
 }
 
@@ -768,6 +773,21 @@ function joinWords(words: readonly string[]): string {
 }
 
 /**
+ * Each of a server's tools by its full name, with the server's own: the only way back from one to the other, so nothing
+ * takes a full name apart. The first name that no tool may have refuses the server (`tools[i]` is the i-th tool listed,
+ * from 0, over all pages).
+ */
+function ownNames(upstream: string, listed: readonly ToolDefinition[]): ReadonlyMap<string, string> {
+  return new Map(
+    listed.map(({ name }, index) => {
+      const problem = toolNameProblem(upstream, name);
+      if (problem !== undefined) throw new Error(`MCPack: upstream ${JSON.stringify(upstream)}: tools[${index}].name ${problem}.`);
+      return [fullToolName(upstream, name), name];
+    }),
+  );
+}
+
+/**
  * The client half that wrap mode and proxy mode (18-18) share: connect
  * `inner` over `transport`, snapshot the server's tools and forward allowed
  * calls through it.
@@ -778,7 +798,9 @@ function joinWords(words: readonly string[]): string {
  *    `fallbackTools` stand in when page 1 fails or lists nothing (v1.1.1);
  *    with neither, throw `opts.noTools`. `notifications/tools/list_changed`
  *    is ignored: the snapshot never changes, and the gate refuses any name
- *    outside it (D-17-36).
+ *    outside it (D-17-36). With `opts.upstream` (proxy mode) each name is
+ *    checked and gets the server's ID in front; a call by that full name
+ *    reaches the server under its own, and every text here has the full one.
  * 3. The server's name and version, else `opts.defaultServerInfo`.
  * 4. Forward an allowed call as `callTool({ name, arguments, _meta })` with a
  *    structured clone of the arguments, no auth info and no token (D-17-19);
@@ -818,6 +840,8 @@ export async function connectClientBackend(
   inner: Client,
   transport: Transport,
   opts: {
+    /** Proxy mode: the server's ID, which its tools' names carry in front. */
+    readonly upstream?: string;
     readonly fallbackTools?: readonly ToolDefinition[] | undefined;
     /**
      * What the startup line calls the server: `the wrapped server`, or `upstream "<id>"`. None, and no line, for a later
@@ -843,10 +867,14 @@ export async function connectClientBackend(
     // The snapshot never changes; a list_changed notification does nothing.
     inner.setNotificationHandler('notifications/tools/list_changed', () => undefined);
 
-    const listed = await (opts.listTools ?? listAllTools)(inner);
-    const tools = listed.length > 0 ? listed : [...(opts.fallbackTools ?? [])];
+    const read = await (opts.listTools ?? listAllTools)(inner);
+    const tools = read.length > 0 ? read : [...(opts.fallbackTools ?? [])];
     if (tools.length === 0) throw new Error(opts.noTools);
-    const toolDefinitions = Object.freeze(tools.map(frozenCopy));
+    const listed = Object.freeze(tools.map(frozenCopy));
+    const { upstream } = opts;
+    const own = upstream === undefined ? undefined : ownNames(upstream, listed);
+    const toolDefinitions =
+      upstream === undefined ? listed : Object.freeze(listed.map((tool) => Object.freeze({ ...tool, name: fullToolName(upstream, tool.name) })));
 
     const version = inner.getServerVersion();
     const serverInfo =
@@ -856,12 +884,15 @@ export async function connectClientBackend(
 
     const backend: ToolBackend = {
       async call(name, args, ctx, callerKeys) {
+        const ownName = own === undefined ? name : own.get(name);
+        // The gate only forwards names of its snapshot, which comes from this same list.
+        if (ownName === undefined) throw new Error(`MCPack: no tool ${jsonForDisplay(name)} on this upstream.`);
         let result: unknown;
         try {
           const meta = outgoingMeta(callerKeys, ctx);
           result = await inner.callTool(
             {
-              name,
+              name: ownName,
               ...(args === undefined ? {} : { arguments: structuredClone(args) }),
               ...(meta === undefined ? {} : { _meta: meta }),
             },
@@ -899,7 +930,7 @@ export async function connectClientBackend(
     if (unserved.length > 0) {
       console.error(`MCPack: ${opts.subject} also offers ${joinWords(unserved)}; MCPack serves only its tools.`);
     }
-    return { backend, toolDefinitions, serverInfo };
+    return { backend, toolDefinitions, listed, serverInfo };
   } catch (error: unknown) {
     await inner.close().catch(() => undefined);
     throw error;

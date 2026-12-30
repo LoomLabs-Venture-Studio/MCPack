@@ -111,7 +111,7 @@ describe('the wire log', () => {
 
 describe('the deployment and the arguments', () => {
   it('the rulebook has a rule for exactly the upstream tools, and the manifest names them', () => {
-    expect(Object.keys((RULEBOOK as { tools: object }).tools).sort()).toEqual(TOOLS.map((tool) => tool.name).sort());
+    expect(Object.keys((RULEBOOK as { tools: object }).tools).sort()).toEqual(TOOLS.map((tool) => `metatest.${tool.name}`).sort());
   });
 
   it('a root has its own files under <dir>/<name>', () => {

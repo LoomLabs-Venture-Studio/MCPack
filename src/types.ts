@@ -428,7 +428,8 @@ export interface MCPackServerConfig extends MCPackConfig {
  * starts it as a child process and speaks MCP with it over its stdin and
  * stdout.
  *
- * - `id`: names the upstream in evidence records and refusals. A lowercase
+ * - `id`: names the upstream in evidence records and refusals, and stands in
+ *   front of each of its tools' names: `<id>.<name>`. A lowercase
  *   letter, then up to 63 lowercase letters, digits, `-` or `_`.
  * - `transport`: `'stdio'`. A server reached by URL is an
  *   {@link HttpUpstreamConfig}.

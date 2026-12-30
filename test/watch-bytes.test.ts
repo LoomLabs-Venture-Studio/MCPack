@@ -11,7 +11,7 @@
  * `1e999` can be written on the wire, which an SDK client can't.
  *
  * 3.9's scope:
- * - `params.name`: equal.
+ * - `params.name`: equal in the ledgers. The client calls the gate with the upstream's ID in front (`counting.`).
  * - `params.arguments`: `JSON.stringify` equal, key order and absence included (the ledger's `arguments ?? null`).
  * - `params._meta`: equal after removing, on both sides, `progressToken`, the keys rules 1 to 4 drop or strip (2a
  *   included), the keys rules 10 and 11 drop and the SDK's per-request envelope keys (`io.modelcontextprotocol/*`).
@@ -135,11 +135,12 @@ class RawClient {
 /** What each hop's reply said, for a failure message. */
 const brief = (reply: Record<string, unknown>): string => JSON.stringify(reply).slice(0, 300);
 
-async function sendScript(client: RawClient, requests: readonly Request[]): Promise<void> {
+/** `prefix`: what the gate has in front of the upstream's own tool names; nothing with the gate off. */
+async function sendScript(client: RawClient, requests: readonly Request[], prefix = ''): Promise<void> {
   await client.initialize();
   for (const request of requests) {
     const reply = await client.request('tools/call', {
-      name: request.tool,
+      name: `${prefix}${request.tool}`,
       ...(request.arguments === undefined ? {} : { arguments: request.arguments }),
       _meta: request.meta,
     });
@@ -170,7 +171,7 @@ async function runGated(dir: string, requests: readonly Request[]): Promise<{ le
   const keys = spawnSync(process.execPath, [MCPACK_BIN, 'keys', 'init', join(run, 'keys.json'), '--json'], { encoding: 'utf8' });
   expect(keys.status, keys.stderr).toBe(0);
   const client = new RawClient(process.execPath, ['--import', 'tsx', GATE, run]);
-  await sendScript(client, requests);
+  await sendScript(client, requests, 'counting.');
   await client.close();
   return { ledger: ledgerOf(join(run, 'ledger.jsonl')), stderr: client.stderr };
 }

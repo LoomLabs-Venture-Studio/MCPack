@@ -72,14 +72,15 @@ interface Options {
   readonly log?: (line: string) => void;
 }
 let manifests = 0;
-function sealed(parts: Pick<ClientBackend, 'toolDefinitions'>, { rulebook = null, engine }: { readonly rulebook?: object | null; readonly engine?: RiskEngine | undefined }) {
+type Parts = Pick<ClientBackend, 'toolDefinitions'> & Partial<Pick<ClientBackend, 'listed'>>;
+function sealed(parts: Parts, { rulebook = null, engine }: { readonly rulebook?: object | null; readonly engine?: RiskEngine | undefined }) {
   const file = join(dir, `manifest-${(manifests += 1)}.json`);
-  const tools = parts.toolDefinitions.map((definition) => manifestToolEntry(definition, 'local'));
+  const tools = (parts.listed ?? parts.toolDefinitions).map((definition) => manifestToolEntry(definition, 'local'));
   const hooks = engine === undefined ? {} : { riskEngine: engine.version };
   writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'answers', generation: 1 }, evidence: { profile: 'facts' }, hooks, rulebook, tools }));
   return { file, hash: loadManifest(file).hash };
 }
-async function served(parts: Pick<ClientBackend, 'backend' | 'toolDefinitions'>, options: Options = {}) {
+async function served(parts: Parts & Pick<ClientBackend, 'backend'>, options: Options = {}) {
   const store = options.store ?? createTestMemoryStateStore();
   const lines: string[] = [];
   const config = {
@@ -165,12 +166,12 @@ describe('one person, data read, then another call: each mode of a server, enfor
   it.each([
     ['build', async () => build(HANDLERS), 'ok'],
     ['wrap', () => wrapped(HANDLERS), 'ok'],
-    ['HTTP upstream', () => remote(), 'ok'],
-    ['stdio upstream', stdio, 'echo'],
+    ['HTTP upstream', () => remote(), 'remote.ok'],
+    ['stdio upstream', stdio, 'child.echo'],
     // A run whose answer repeated MCPack's credential: its own fixed text is stored, and nothing of it is checked.
-    ['HTTP upstream, a withheld answer', () => remote({ echoes: (x) => ((ahead += 120_000), FAULTS['echoes']!(x)) }), 'echoes'],
+    ['HTTP upstream, a withheld answer', () => remote({ echoes: (x) => ((ahead += 120_000), FAULTS['echoes']!(x)) }), 'remote.echoes'],
   ] as const)('%s', { timeout: 30_000 }, async (_name, start, name) => {
-    const checks = name === 'echoes' ? 0 : 1;
+    const checks = name === 'remote.echoes' ? 0 : 1;
     const { now } = Date;
     vi.spyOn(Date, 'now').mockImplementation(() => now() + ahead);
     for (const mode of ['enforce', 'watch'] as const) {
@@ -209,8 +210,8 @@ describe('RH-2: exactly one run for a direct answer that somebody can receive', 
   it.each([
     ['build', async () => build(HANDLERS), ['ok', 'own_error', 'throws', 'forged']],
     ['wrap', () => wrapped(HANDLERS), ['ok', 'own_error', 'throws', 'forged']],
-    ['HTTP upstream', () => remote(), ['ok', 'own_error', 'throws', 'forged']],
-    ['stdio upstream', stdio, ['echo']],
+    ['HTTP upstream', () => remote(), ['remote.ok', 'remote.own_error', 'remote.throws', 'remote.forged']],
+    ['stdio upstream', stdio, ['child.echo']],
   ] as const)('%s', { timeout: 30_000 }, async (_name, start, names) => {
     for (const mode of ['enforce', 'watch'] as const) {
       const { engine, seen } = detector();
@@ -236,22 +237,22 @@ describe('RH-2: exactly one run for a direct answer that somebody can receive', 
     const { engine, seen } = detector();
     let release = (): void => undefined;
     const parts = await remote({ late: ({ response, message }) => void (release = () => response.end(reply(message, said('too late')))) });
-    const rulebook = rulebookOf(Object.fromEntries(parts.toolDefinitions.map(({ name }) => [name, { needsPlan: false, effect: 'x', sideEffects: 'once', ...(name === 'late' ? { handlerTimeoutMs: 300 } : {}) }])));
+    const rulebook = rulebookOf(Object.fromEntries(parts.toolDefinitions.map(({ name }) => [name, { needsPlan: false, effect: 'x', sideEffects: 'once', ...(name === 'remote.late' ? { handlerTimeoutMs: 300 } : {}) }])));
     const d = await served(parts, { engine, rulebook });
-    expect(textOf(await d.call('late'))).toContain('Outcome unknown');
+    expect(textOf(await d.call('remote.late'))).toContain('Outcome unknown');
     release();
-    for (const name of ['refused', 'lost']) expect(textOf(await d.call(name))).toContain('Outcome unknown');
-    expect(await d.call('echoes')).toEqual(said(WITHHELD_TEXT));
-    expect(await d.call('echoes_error')).toEqual(said(WITHHELD_TEXT, { isError: true }));
+    for (const name of ['remote.refused', 'remote.lost']) expect(textOf(await d.call(name))).toContain('Outcome unknown');
+    expect(await d.call('remote.echoes')).toEqual(said(WITHHELD_TEXT));
+    expect(await d.call('remote.echoes_error')).toEqual(said(WITHHELD_TEXT, { isError: true }));
     await d.call('search_tools', { query: 'late' });
     await d.call('declare_intent', {});
     await d.call('no_such_tool');
     await parts.upstream.close();
-    expect(textOf(await d.call('ok'))).toContain('Not run');
+    expect(textOf(await d.call('remote.ok'))).toContain('Not run');
     expect(seen).toHaveLength(0);
     // The tools ran, so they joined; nothing was marked, and a withheld answer settles as before.
-    expect(await d.session()).toMatchObject({ tools: expect.arrayContaining(['echoes', 'late']), scores: {}, unscreened: {} });
-    const settled = (await d.completed()).filter((record) => record.tool!.startsWith('echoes')).sort((a, b) => (a.tool! < b.tool! ? -1 : 1));
+    expect(await d.session()).toMatchObject({ tools: expect.arrayContaining(['remote.echoes', 'remote.late']), scores: {}, unscreened: {} });
+    const settled = (await d.completed()).filter((record) => record.tool!.startsWith('remote.echoes')).sort((a, b) => (a.tool! < b.tool! ? -1 : 1));
     expect(settled.map(({ rulesFired, toolError }) => [rulesFired, toolError])).toEqual([[['quota.completed'], undefined], [['quota.completed'], true]]);
     expect([d.handle.metrics().responses, d.lines]).toEqual([{ checked: 0, unscreened: 0, withheldFailed: 0, withheldSlow: 0 }, []]);
   });
@@ -259,15 +260,15 @@ describe('RH-2: exactly one run for a direct answer that somebody can receive', 
   it('a withheld answer has no session part, however late it is: nothing waits, and a server that sends the same text is checked', async () => {
     const { engine, seen } = detector();
     const d = await served(await remote(), { engine });
-    await d.call('echoes');
+    await d.call('remote.echoes');
     const joined = await d.session();
-    await d.call('forged');
+    await d.call('remote.forged');
     expect([joined!.scores, (await d.session())!.scores, seen.length]).toEqual([{}, { pii: 0.5 }, 1]);
     // Its record can't be written: MCPack's text is given all the same, as before 21C, and a checked answer isn't.
     const store = altered((inner) => ({ commit: async (batch, options) => (Object.keys(batch.put).some((key) => key.endsWith('/completed')) ? { ok: false, conflict: 'journal_failed' } : inner.commit(batch, options)) }));
     const failing = await served(await remote(), { engine, store });
-    expect(await failing.call('echoes')).toEqual(said(WITHHELD_TEXT));
-    expect(textOf(await failing.call('forged'))).toMatch(/^The call ran, but MCPack couldn't confirm/);
+    expect(await failing.call('remote.echoes')).toEqual(said(WITHHELD_TEXT));
+    expect(textOf(await failing.call('remote.forged'))).toMatch(/^The call ran, but MCPack couldn't confirm/);
     expect(failing.handle.metrics().responses).toMatchObject({ checked: 1, withheldFailed: 1 });
   });
 

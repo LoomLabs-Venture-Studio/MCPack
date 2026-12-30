@@ -65,7 +65,7 @@ const declaration = {
 };
 
 const config = {
-  roles: { agent: { tools: ['lookup_invoice', 'issue_refund'] }, finance: { tools: [] } },
+  roles: { agent: { tools: ['counting.lookup_invoice', 'counting.issue_refund'] }, finance: { tools: [] } },
   upstreams: [{ id: 'counting', transport: 'stdio', command: process.execPath, args: [join(here, 'counting-upstream.mjs')] }],
   manifest: { file: join(priv, 'manifest.json'), hash: readFileSync(join(here, 'manifest.sha384'), 'utf8').trim() },
   keys: fileKeyProvider({ path: join(priv, 'keys.json') }),

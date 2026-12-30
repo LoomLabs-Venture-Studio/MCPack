@@ -37,6 +37,7 @@ import {
   readManifestConfig,
   sealManifest,
 } from '../src/manifest/manifest.js';
+import { fullToolName } from '../src/upstream-names.js';
 import type { Manifest } from '../src/manifest/manifest.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { Rulebook } from '../src/rulebook/types.js';
@@ -523,7 +524,9 @@ describe('manifest: sealing in enforce mode (SL-1)', () => {
 function drifts(entries: ReturnType<typeof pins>, upstream: string) {
   const [first, second] = entries as [ReturnType<typeof pins>[number], ReturnType<typeof pins>[number]];
   const old = sha384('an older schema');
-  const named = `tool ${JSON.stringify(second.name)} from upstream ${JSON.stringify(upstream)}`;
+  // The words name a tool as the rulebook does; the entry to paste, as its server does.
+  const shown = (name: string): string => JSON.stringify(fullToolName(upstream, name));
+  const named = `tool ${shown(second.name)} from upstream ${JSON.stringify(upstream)}`;
   return [
     {
       label: 'a missing tool',
@@ -534,7 +537,7 @@ function drifts(entries: ReturnType<typeof pins>, upstream: string) {
       label: 'an extra tool',
       tools: [...entries, { ...first, name: 'void_invoice' }],
       message:
-        `MCPack: tool surface drift: the manifest pins tool "void_invoice" from upstream ${JSON.stringify(upstream)}, which this deployment ` +
+        `MCPack: tool surface drift: the manifest pins tool ${shown('void_invoice')} from upstream ${JSON.stringify(upstream)}, which this deployment ` +
         `doesn't serve. After review, remove this manifest entry: ${JSON.stringify({ ...first, name: 'void_invoice' })}`,
     },
     {
@@ -579,7 +582,7 @@ describe('manifest: the drift refusal shows a tool name with its invisible chara
     expect(message).toContain('tool surface drift');
     expect(message).not.toMatch(raw);
     expect(message).not.toContain('\n');
-    expect(message).toContain('"pay\\u{202e}yap\\u0007\\u{200b}\\"\\n\\u{e0041}x"');
+    expect(message).toContain('"remote.pay\\u{202e}yap\\u0007\\u{200b}\\"\\n\\u{e0041}x"');
     // The entry to paste or remove still names the same tool.
     const entry = JSON.parse(message.slice(message.indexOf('manifest entry: ') + 'manifest entry: '.length)) as { name: string };
     expect(entry.name).toBe(hostile);

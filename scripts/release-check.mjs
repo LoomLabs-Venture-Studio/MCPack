@@ -531,7 +531,7 @@ ${SERVE}`;
 const PROXY_SERVER = `
 import { createMCPackProxy } from '@llvs/mcpack';
 const { handle, serveStdio } = await createMCPackProxy({
-  ${ROLES('ping')},
+  ${ROLES('up.ping')},
   upstreams: [{ id: 'up', transport: 'stdio', command: process.execPath, args: ['upstream.mjs'] }],
 });
 ${SERVE}`;
@@ -739,7 +739,7 @@ function smoke(packages, which, work, retryWait) {
   for (const [mode, server, call, what, imports] of [
     ['build', BUILD_SERVER, sum, 'packages import, a server starts, a tool is called', keys.flatMap((key) => IMPORTS[key]).join('\n')],
     ['wrap', WRAP_SERVER, ping, 'mcpack() wraps a server and a tool is called'],
-    ['proxy', PROXY_SERVER, ping, 'createMCPackProxy() starts and a tool is called'],
+    ['proxy', PROXY_SERVER, ['up.ping', {}, 'pong'], 'createMCPackProxy() starts and a tool is called'],
     ['journal', JOURNAL_SERVER, sum, 'a call with keys, a manifest and the journal'],
   ]) {
     script(`${mode}-server.mjs`, server);

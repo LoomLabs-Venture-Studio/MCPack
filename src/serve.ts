@@ -651,6 +651,8 @@ export interface AssembleInternals {
 export interface AssembleInput extends AssembleInternals {
   readonly backend: ToolBackend;
   readonly toolDefinitions: readonly ToolDefinition[];
+  /** Proxy mode: the same tools under the names the server gave them, which is what the manifest pins. */
+  readonly listed?: readonly ToolDefinition[];
   readonly serverInfo: { readonly name: string; readonly version: string };
   /** The top-level config keys this entry point accepts; default {@link BUILD_CONFIG_KEYS}. */
   readonly configKeys?: readonly string[];
@@ -820,6 +822,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
           roles,
           mode: ADMISSION_MODE,
           keys: config.keys !== undefined,
+          upstream: input.upstream?.id,
           responseHook: riskEngine?.evaluateResponse !== undefined,
           path: config.rulebook === undefined ? 'manifest.rulebook' : 'config.rulebook',
         });
@@ -833,7 +836,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
     upstream: input.upstream?.id ?? input.toolUpstream ?? 'local',
     ...upstreamRoute(input.upstream),
   });
-  if (sealed !== undefined) checkToolSurface(sealed.manifest, input.toolDefinitions, toolSource.upstream);
+  if (sealed !== undefined) checkToolSurface(sealed.manifest, input.listed ?? input.toolDefinitions, toolSource.upstream);
 
   if (config.defaultRole !== undefined && config.identity !== undefined) {
     throw new Error('MCPack: use identity.static.role instead of defaultRole when identity is configured.');

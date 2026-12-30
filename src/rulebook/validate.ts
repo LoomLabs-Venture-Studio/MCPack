@@ -20,6 +20,7 @@ import { isReservedRuleId } from '../engine/risk-engine.js';
 import { isAlwaysStrippedMetaKey, isValidMetaKeySyntax } from '../meta/keys.js';
 import { compileMetaChars, META_MAX_BYTES_LIMIT } from '../meta/rule-format.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
+import { fullNameHint } from '../upstream-names.js';
 import type { RoleConfig, ToolDefinition } from '../types.js';
 import { compileRegex, groupCount, MAX_ROLLING_CAPS_PER_TOOL, orderSteps, pointerTokens, toPointer } from './target.js';
 import { CANONICALISE_ORDER, DEFAULT_ADMISSION } from './types.js';
@@ -53,6 +54,8 @@ export interface RulebookContext {
    * rulebook is `manifest.rulebook` (19-06).
    */
   readonly path?: string;
+  /** Proxy mode: the ID of the server the tools come from, for a refusal that says which name to write. */
+  readonly upstream?: string | undefined;
   /** Whether the risk engine has `evaluateResponse`; without it an `unscreened` condition draws a warning. */
   readonly responseHook?: boolean;
 }
@@ -296,6 +299,8 @@ interface Ctx {
   /** The rulebook's own path: `config.rulebook`, or `manifest.rulebook` (19-06). */
   readonly path: string;
   readonly responseHook: boolean;
+  /** Proxy mode: the end of a refusal of a name that no tool has, when a tool has it after its server's ID. */
+  readonly nameHint: (name: string) => string;
 }
 
 /** A role reference: a defined role (rule 2); a tenant-qualified name is cross-tenant (rule 7, AP-15). */
@@ -783,7 +788,7 @@ function readPlanCaps(
   const capTools: Record<string, { calls: number; measure?: number }> = Object.create(null);
   for (const [tool, value] of readRecord(c.tools, `${path}.tools`, 'a tool name')) {
     const tpath = key(`${path}.tools`, tool);
-    if (!Object.hasOwn(tools, tool)) fail(tpath, `names ${q(tool)}, which has no entry in ${ctx.path}.tools.`);
+    if (!Object.hasOwn(tools, tool)) fail(tpath, `names ${q(tool)}, which has no entry in ${ctx.path}.tools${ctx.nameHint(tool)}.`);
     const rule = tools[tool]!;
     if (!rule.needsPlan) fail(tpath, `names ${q(tool)}, which has needsPlan: false, so no plan ever names it.`);
     if (role !== '*' && rule.forbiddenFor.includes(role)) {
@@ -838,7 +843,7 @@ function readRollingCaps(
       const tpath = `${cpath}.tools[${j}]`;
       readString(tool, tpath);
       if (!Object.hasOwn(tools, tool as string)) {
-        fail(tpath, `names ${q(tool as string)}, which has no entry in ${ctx.path}.tools.`);
+        fail(tpath, `names ${q(tool as string)}, which has no entry in ${ctx.path}.tools${ctx.nameHint(tool as string)}.`);
       }
       if (capTools.indexOf(tool) !== j) fail(tpath, `repeats ${q(tool as string)}.`);
       const count = (perTool.get(tool as string) ?? 0) + 1;
@@ -912,11 +917,13 @@ function readAdmission(raw: unknown, path: string, ctx: Ctx): NormalisedRulebook
  */
 export function normaliseRulebook(raw: unknown, context: RulebookContext): NormalisedRulebook {
   const path = context.path ?? 'config.rulebook';
+  const defs = new Map(context.tools.map((def) => [def.name, def]));
   const ctx: Ctx = {
     roles: context.roles,
     warn: context.warn ?? ((message) => console.warn(message)),
     path,
     responseHook: context.responseHook === true,
+    nameHint: (name) => (context.upstream === undefined ? '' : fullNameHint(name, [context.upstream], defs)),
   };
   const top = readObject(raw, path, ['version', 'tools', 'planCaps', 'planApproverRole', 'rollingCaps', 'admission']);
   // Canonical JSON refuses a lone surrogate, so the policy hash would: name the field, never the string (D-20-16).
@@ -929,12 +936,11 @@ export function normaliseRulebook(raw: unknown, context: RulebookContext): Norma
   }
   if (top.version !== 1) fail(`${path}.version`, `must be 1, but it is ${describeValue(top.version)}.`);
 
-  const defs = new Map(context.tools.map((def) => [def.name, def]));
   const tools: Record<string, NormalisedToolRule> = Object.create(null);
   for (const [name, value] of readRecord(top.tools, `${path}.tools`, 'a tool name')) {
     const tpath = key(`${path}.tools`, name);
     const def = defs.get(name);
-    if (def === undefined) fail(tpath, `is a rule for ${q(name)}, which is not a tool this server serves.`);
+    if (def === undefined) fail(tpath, `is a rule for ${q(name)}, which is not a tool this server serves${ctx.nameHint(name)}.`);
     tools[name] = readToolRule(name, value, tpath, def, ctx);
   }
   Object.freeze(tools);

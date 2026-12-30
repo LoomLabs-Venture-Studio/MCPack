@@ -24,6 +24,7 @@
  */
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
+import { fullNameHint, fullToolName } from '../upstream-names.js';
 import { MANIFEST_MAX_BYTES, parseManifest, type Manifest } from './manifest.js';
 
 /**
@@ -114,8 +115,9 @@ function readBounded(file: string): Uint8Array | Exclude<ManifestOutcome, { stat
 /**
  * The rulebook checks that need no tool schemas and no roles (§9 `manifest
  * check`), in `normaliseRulebook`'s words and paths: only its known keys;
- * `version` 1; `tools` an object whose every key is a tool the manifest pins
- * and every value an object; `planApproverRole` a non-empty string; and
+ * `version` 1; `tools` an object whose every key is the full name of a tool the
+ * manifest pins ({@link fullToolName}) and every value an object;
+ * `planApproverRole` a non-empty string; and
  * `planCaps`, `rollingCaps` and `admission`, when present, an object, an
  * array and an object. A `null` rulebook passes. Throws `MCPack: <path> …
  * (in the manifest file <where>).` at the first problem.
@@ -139,11 +141,13 @@ export function checkRulebookShape(manifest: Manifest, where: string): void {
   if (rulebook.version !== 1) fail(`${path}.version`, `must be 1, but it is ${describeValue(rulebook.version)}`);
   const tools = rulebook.tools;
   if (!isObject(tools)) fail(`${path}.tools`, `must be an object, but it is ${describeValue(tools)}`);
-  const pinned = new Set(manifest.tools.map((tool) => tool.name));
+  const pinned = new Set(manifest.tools.map((tool) => fullToolName(tool.upstream, tool.name)));
   for (const name of Object.keys(tools as Record<string, unknown>)) {
     const tpath = `${path}.tools[${q(name)}]`;
     if (isPrototypeMemberName(name)) fail(tpath, `is not allowed: ${q(name)} is an Object.prototype member name and cannot be a tool name`);
-    if (!pinned.has(name)) fail(tpath, `is a rule for ${q(name)}, which is not a tool the manifest pins`);
+    if (!pinned.has(name)) {
+      fail(tpath, `is a rule for ${q(name)}, which is not a tool the manifest pins${fullNameHint(name, manifest.tools.map((tool) => tool.upstream), pinned)}`);
+    }
     const rule = (tools as Record<string, unknown>)[name];
     if (!isObject(rule)) fail(tpath, `must be an object, but it is ${describeValue(rule)}`);
   }

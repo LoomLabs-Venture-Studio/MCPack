@@ -85,6 +85,9 @@ function server() {
 }
 type Server = ReturnType<typeof server>;
 
+/** The name the rulebook, roles and callers use for a tool of the server `files`. */
+const full = (name: string): string => `files.${name}`;
+
 const key = () => ({ active: { id: `k-${randomBytes(4).toString('hex')}`, key: randomBytes(32) } });
 /** Each tool has side effects but `read`, counts in one rolling cap, and is held from 900 on. */
 const ENFORCED = {
@@ -95,10 +98,10 @@ const ENFORCED = {
     version: 1,
     planApproverRole: 'finance',
     planCaps: { '*': { tools: {}, maxExpiresInSeconds: 86_400 } },
-    rollingCaps: [{ id: 'day', tools: [...TOOLS], windowSeconds: 86_400, calls: 100_000 }],
+    rollingCaps: [{ id: 'day', tools: TOOLS.map(full), windowSeconds: 86_400, calls: 100_000 }],
     tools: Object.fromEntries(
       TOOLS.map((name) => [
-        name,
+        full(name),
         {
           needsPlan: false,
           effect: 'pay',
@@ -119,7 +122,7 @@ async function gate(upstream: Server, config: object = ENFORCED) {
   const lines: string[] = [];
   const internal: AssembleInternals = { store, enforceIo: HEALTHY_IO, evidenceIo: { log: (line) => void lines.push(line) } };
   const surface = await startProxy(
-    { roles: { agent: { tools: [...TOOLS] }, finance: { tools: ['read'] }, ops: { tools: ['read'] } }, defaultRole: 'agent', upstreams: [upstream.config], ...config } as unknown as MCPackProxyConfig,
+    { roles: { agent: { tools: TOOLS.map(full) }, finance: { tools: [full('read')] }, ops: { tools: [full('read')] } }, defaultRole: 'agent', upstreams: [upstream.config], ...config } as unknown as MCPackProxyConfig,
     internal,
   );
   cleanups.push(() => surface.handle.destroy({ timeoutMs: 0 }));
@@ -152,10 +155,10 @@ async function gate(upstream: Server, config: object = ENFORCED) {
       return upstreams['files']!;
     },
     call: async (name: string, n: number, extra: object = {}, options: object = {}) =>
-      noted(n, (await client.callTool({ name, arguments: { n, ...extra } }, options)) as CallToolResult),
+      noted(n, (await client.callTool({ name: full(name), arguments: { n, ...extra } }, options)) as CallToolResult),
     through: async (name: string, n: number) =>
-      noted(n, (await client.callTool({ name: 'call_tool', arguments: { name, arguments: { n } } })) as CallToolResult),
-    hold: async (name: string, n: number) => (JSON.parse(textOf((await client.callTool({ name, arguments: { n } })) as CallToolResult)) as { hold_id: string }).hold_id,
+      noted(n, (await client.callTool({ name: 'call_tool', arguments: { name: full(name), arguments: { n } } })) as CallToolResult),
+    hold: async (name: string, n: number) => (JSON.parse(textOf((await client.callTool({ name: full(name), arguments: { n } })) as CallToolResult)) as { hold_id: string }).hold_id,
     /** Approve a held call, and wait until its run has ended. */
     async approve(holdId: string) {
       const { statementDigest } = (await approvals.get(BOB, holdId))!;
@@ -169,7 +172,7 @@ async function gate(upstream: Server, config: object = ENFORCED) {
       return answer;
     },
     approvals,
-    checkBack: async (name: string, holdId: string) => (await client.callTool({ name, arguments: { hold_id: holdId } })) as CallToolResult,
+    checkBack: async (name: string, holdId: string) => (await client.callTool({ name: full(name), arguments: { hold_id: holdId } })) as CallToolResult,
     /** The last record of each call and run: its phase and rules. */
     async final() {
       const records = (await values<CallerEvidenceRecord>('evidence/')).filter((r) => r.phase === 'completed' || r.phase === 'uncertain');
@@ -227,9 +230,9 @@ describe('GW-F: a call is never sent only when its server had gone before the wr
     expect(g.metrics()).toEqual({ transport: 'stdio', state: 'serving', answered: 1, refused: 0, notSent: 0, unknown: 0, sessions: 0, withheld: 0 });
     await g.call('leave', 2);
     await stopped(g);
-    expect(plain(await g.call('work', 3))).toBe(stoppedText('work'));
-    expect(plain(await g.through('work', 4))).toBe(stoppedText('work'));
-    expect(plain(await g.call('read', 5))).toBe(stoppedText('read'));
+    expect(plain(await g.call('work', 3))).toBe(stoppedText('files.work'));
+    expect(plain(await g.through('work', 4))).toBe(stoppedText('files.work'));
+    expect(plain(await g.call('read', 5))).toBe(stoppedText('files.read'));
     expect(upstream.received()).toEqual([1, 2]);
     expect((await g.final()).filter((record) => record === NEVER)).toHaveLength(3);
     expect(g.metrics()).toEqual({ transport: 'stdio', state: 'exited', answered: 2, refused: 0, notSent: 3, unknown: 0, sessions: 0, withheld: 0 });
@@ -247,7 +250,7 @@ describe('GW-F: a call is never sent only when its server had gone before the wr
     expect(plain(await running)).toBe(QUOTA_TEXTS.uncertain);
     await stopped(g);
     expect(g.told).toEqual([]);
-    expect(plain(await g.call('work', 3))).toBe(stoppedText('work'));
+    expect(plain(await g.call('work', 3))).toBe(stoppedText('files.work'));
     expect(upstream.received()).toEqual([1, 2]);
     expect((await g.final()).sort()).toEqual([NEVER, LOST, LOST]);
     expect(g.lines()).toEqual([EXITED]);
@@ -266,13 +269,13 @@ describe('GW-F: a call is never sent only when its server had gone before the wr
     expect(plain(await g.call('work', 3))).toBe(QUOTA_TEXTS.uncertain);
     expect(g.metrics().state).toBe('exited');
     expect(g.told).toEqual([]);
-    expect(plain(await g.call('work', 4))).toBe(stoppedText('work'));
+    expect(plain(await g.call('work', 4))).toBe(stoppedText('files.work'));
     upstream.release();
     expect(textOf(await running)).toBe('did 1');
     expect(upstream.received()).toEqual([1, 2]);
     // Killed later: the operator has been told.
     upstream.kill();
-    expect(plain(await g.call('work', 5))).toBe(stoppedText('work'));
+    expect(plain(await g.call('work', 5))).toBe(stoppedText('files.work'));
     expect(g.lines()).toEqual([DEAF]);
     await agree(g, upstream, 5);
   }, TIMEOUT);
@@ -284,7 +287,7 @@ describe('GW-F: a call is never sent only when its server had gone before the wr
     expect(plain(await g.call('work', 2, { pad: 'x'.repeat(3 * 1024 * 1024) }))).toBe(QUOTA_TEXTS.uncertain);
     expect(upstream.events().filter((each) => each.event === 'partial').map((each) => each.whole)).toEqual([false]);
     await stopped(g);
-    expect(plain(await g.call('work', 3))).toBe(stoppedText('work'));
+    expect(plain(await g.call('work', 3))).toBe(stoppedText('files.work'));
     expect(upstream.received()).toEqual([1]);
     expect((await g.final()).sort()).toEqual([NEVER, 'completed allow: quota.completed', LOST].sort());
     expect(g.lines()).toHaveLength(1);
@@ -297,10 +300,10 @@ describe('GW-F: a call is never sent only when its server had gone before the wr
     await g.call('fork', 1);
     await stopped(g);
     await upstream.wrote('grandchild');
-    expect(plain(await g.call('work', 2))).toBe(stoppedText('work'));
+    expect(plain(await g.call('work', 2))).toBe(stoppedText('files.work'));
     // Past the 2 s for which the transport still reads what the server left behind.
     await new Promise((resolve) => setTimeout(resolve, 2_500));
-    expect(plain(await g.call('work', 3))).toBe(stoppedText('work'));
+    expect(plain(await g.call('work', 3))).toBe(stoppedText('files.work'));
     expect(upstream.events().map((each) => each.event)).toEqual(['start', 'call', 'grandchild']);
     await agree(g, upstream, 3);
   }, TIMEOUT);
@@ -339,15 +342,16 @@ describe('GW-F: a call is never sent only when its server had gone before the wr
     await agree(g, upstream, 2, 1);
   }, TIMEOUT);
 
-  it('watch mode: the tool reads as failed, and the call is no use of it in the analytics', async () => {
+  it('watch mode, no rulebook entry: the tool reads as failed under its full name, and the call is no use of it in the analytics', async () => {
     const upstream = server();
     const g = await gate(upstream, {});
     await g.call('leave', 1);
     await stopped(g);
-    expect(textOf(await g.call('work', 2))).toBe(stoppedText('work'));
-    expect(g.metrics()).toMatchObject({ answered: 1, notSent: 1, unknown: 0 });
+    expect(textOf(await g.call('work', 2))).toBe(stoppedText('files.work'));
+    expect(textOf(await g.through('work', 3))).toBe(stoppedText('files.work'));
+    expect(g.metrics()).toMatchObject({ answered: 1, notSent: 2, unknown: 0 });
     expect(await g.final()).toEqual(expect.arrayContaining(['completed allow: call.not_sent']));
-    expect(g.surface.handle.getAnalytics().calls.map((each) => each.tool)).toEqual(['leave']);
+    expect(g.surface.handle.getAnalytics().calls.map((each) => each.tool)).toEqual(['files.leave']);
   }, TIMEOUT);
 
   it('a server killed at any moment under load: no call recorded as never sent was received', async () => {
@@ -381,7 +385,7 @@ describe('GW-F: the transport between the question and the write', () => {
     const lines: string[] = [];
     const proxied = await createProxyBackend(readUpstreams([upstream.config]) as ProxyUpstream, { log: (line) => void lines.push(line), transport });
     cleanups.push(() => proxied.backend.close!());
-    return { ...proxied, lines, call: (n: number, extra = 0, signal = new AbortController().signal) => proxied.backend.call('work', { n, extra }, context(signal)) };
+    return { ...proxied, lines, call: (n: number, extra = 0, signal = new AbortController().signal) => proxied.backend.call('files.work', { n, extra }, context(signal)) };
   }
 
   it('a server that goes after the question and before the write: `send` refuses, which means the same', async () => {
@@ -392,7 +396,7 @@ describe('GW-F: the transport between the question and the write', () => {
     expect(transport.gone).toBe(false);
     void transport.close();
     const result = await asked;
-    expect([isNotSent(result), isNoAnswer(result), textOf(result)]).toEqual(['stopped', true, stoppedText('work')]);
+    expect([isNotSent(result), isNoAnswer(result), textOf(result)]).toEqual(['stopped', true, stoppedText('files.work')]);
     expect(monitor.metrics()).toMatchObject({ notSent: 1, unknown: 0 });
     expect(upstream.received()).toEqual([]);
   }, TIMEOUT);
@@ -415,7 +419,7 @@ describe('GW-F: the transport between the question and the write', () => {
   it('each call is written once, also when the server asks for it again: a refused second write would hide the first', async () => {
     const upstream = server();
     const { backend: proxied } = await backend(upstream);
-    const result = await proxied.call('work', { n: 1, ask: true }, context(new AbortController().signal));
+    const result = await proxied.call('files.work', { n: 1, ask: true }, context(new AbortController().signal));
     expect(textOf(result)).toBe('did 1');
     expect(upstream.received()).toEqual([1]);
   }, TIMEOUT);

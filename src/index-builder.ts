@@ -14,13 +14,13 @@ export const STOP_WORDS = new Set([
 
 /**
  * Tokenize a string by splitting on camelCase boundaries, underscores,
- * hyphens, and whitespace. Returns lowercase tokens.
+ * hyphens, dots, and whitespace. Returns lowercase tokens.
  */
 export function tokenize(text: string): string[] {
   return text
     .replace(/([A-Z])/g, ' $1')
     .toLowerCase()
-    .split(/[_\-\s]+/)
+    .split(/[_\-.\s]+/)
     .filter(Boolean);
 }
 

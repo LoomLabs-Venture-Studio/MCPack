@@ -23,7 +23,9 @@ import type { CallerEvidenceRecord, EvidenceRecord, HoldView } from '@llvs/mcpac
 import { checkDelivery, parseLedger } from '../../../examples/e2e/ledger.js';
 import { LARGE_REFUND, LOOKUP, SMALL_REFUND } from '../../../examples/e2e/requests.js';
 import {
+  LOOKUP_TOOL,
   PLAN,
+  REFUND_TOOL,
   WAIT_MS,
   asAccount,
   bodyOf,
@@ -517,20 +519,20 @@ async function legToolUser(ctx: Ctx, fault: ToolFault | undefined): Promise<void
   const deliveries = (): ReturnType<typeof parseLedger> => (existsSync(TOOL.ledger) ? parseLedger(readFileSync(TOOL.ledger, 'utf8')) : []);
   const call = async (name: string, args: Record<string, unknown>) => resultOf(await agent.request({ op: 'call', name, arguments: args }));
   const lookup = async (): Promise<string> => {
-    const result = await call('lookup_invoice', LOOKUP);
+    const result = await call(LOOKUP_TOOL, LOOKUP);
     return `${result.isError === true ? 'refused' : 'ran'}: ${textOf(result)}`;
   };
   const ran = (answer: string): boolean => answer.startsWith('ran: ') && answer.includes(LOOKUP.invoice_id);
   const first = await lookup();
   const plan = bodyOf(await call('declare_intent', PLAN));
-  const small = await call('issue_refund', { ...SMALL_REFUND, plan_handle: plan.plan_handle });
-  const held = bodyOf(await call('issue_refund', { ...LARGE_REFUND, plan_handle: plan.plan_handle }));
+  const small = await call(REFUND_TOOL, { ...SMALL_REFUND, plan_handle: plan.plan_handle });
+  const held = bodyOf(await call(REFUND_TOOL, { ...LARGE_REFUND, plan_handle: plan.plan_handle }));
   check(ran(first) && small.isError !== true && held.status === 'held' && deliveries().length === 2, 'TU-3', `a lookup and a small refund ran on the tool server; the large refund is held as ${String(held.hold_id)}`, JSON.stringify([first, plan, small, held]));
   const view = (await api('GET', `/v0/holds/${String(held.hold_id)}`, 'approver')).json as HoldView | null;
   const decided = (await api('POST', `/v0/holds/${String(held.hold_id)}/decision`, 'approver', { decision: 'approve', statementDigest: view?.statementDigest })).json as { ok?: boolean } | null;
-  let answer = await call('issue_refund', { hold_id: held.hold_id });
+  let answer = await call(REFUND_TOOL, { hold_id: held.hold_id });
   await until(async () => {
-    if (bodyOf(answer).status === 'held') answer = await call('issue_refund', { hold_id: held.hold_id });
+    if (bodyOf(answer).status === 'held') answer = await call(REFUND_TOOL, { hold_id: held.hold_id });
     return bodyOf(answer).status !== 'held';
   });
   check(decided?.ok === true && textOf(answer).startsWith(`Refunded ${LARGE_REFUND.amount} cents`), 'TU-3', `mcpack-approver approved it, and the agent reads the result: "${textOf(answer)}"`, JSON.stringify([decided, answer]));

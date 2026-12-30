@@ -208,15 +208,15 @@ describe('HU-O1: each outcome through the whole gate, with one tools/call at mos
   it.each<[string, string, boolean | undefined, string]>([
     ['answered', 'ok', undefined, 'done'],
     ["answered with the tool's own error", 'declined', true, 'declined by the tool'],
-    ['answered with a JSON-RPC error', 'rpc', true, 'Tool "rpc" failed: no such account'],
-    ['unknown, an HTTP status', 'unavailable', true, 'Tool "unavailable" failed: the tool server answered HTTP 503 instead of a result; the call may have run.'],
-    ['unknown, a refused credential', 'unauthorized', true, 'Tool "unauthorized" failed: the tool server answered HTTP 401 instead of a result; the call may have run.'],
-    ['unknown, the connection lost', 'reset', true, 'Tool "reset" failed: no answer from the tool server; the call may have run.'],
+    ['answered with a JSON-RPC error', 'rpc', true, 'Tool "remote.rpc" failed: no such account'],
+    ['unknown, an HTTP status', 'unavailable', true, 'Tool "remote.unavailable" failed: the tool server answered HTTP 503 instead of a result; the call may have run.'],
+    ['unknown, a refused credential', 'unauthorized', true, 'Tool "remote.unauthorized" failed: the tool server answered HTTP 401 instead of a result; the call may have run.'],
+    ['unknown, the connection lost', 'reset', true, 'Tool "remote.reset" failed: no answer from the tool server; the call may have run.'],
     ['answered, and withheld', 'echoes', undefined, WITHHELD_TEXT],
   ])('%s', async (_name, name, isError, text) => {
     const upstream = await server(faults);
     const client = await connect(await start(entry(upstream.url)));
-    const result = await client.callTool({ name, arguments: {} });
+    const result = await client.callTool({ name: `remote.${name}`, arguments: {} });
     expect([result.isError, textOf(result)]).toEqual([isError, text]);
     expect(upstream.messages('tools/call')).toHaveLength(1);
   });
@@ -225,15 +225,15 @@ describe('HU-O1: each outcome through the whole gate, with one tools/call at mos
     const upstream = await server(faults);
     const client = await connect(await start(entry(upstream.url)));
     await upstream.close();
-    const result = await client.callTool({ name: 'ok', arguments: {} });
-    expect([result.isError, textOf(result)]).toEqual([true, 'Tool "ok" failed: the tool server could not be reached; nothing was sent.']);
+    const result = await client.callTool({ name: 'remote.ok', arguments: {} });
+    expect([result.isError, textOf(result)]).toEqual([true, 'Tool "remote.ok" failed: the tool server could not be reached; nothing was sent.']);
     expect(upstream.messages('tools/call')).toEqual([]);
   });
 
   it('a server that answers input_required gets one request only', async () => {
     const upstream = await server(faults);
     const client = await connect(await start(entry(upstream.url)));
-    const result = await client.callTool({ name: 'asksInput', arguments: {} });
+    const result = await client.callTool({ name: 'remote.asksInput', arguments: {} });
     expect(result.isError).toBe(true);
     await vi.waitFor(() => expect(upstream.open()).toBe(0));
     expect(upstream.messages('tools/call')).toHaveLength(1);
@@ -346,7 +346,7 @@ describe('HU-L1: the startup refusals (§2.7)', () => {
     const upstream = await server({ 'tools/list': listOf(tool('silent')), silent: () => {} });
     const client = await connect(await start(entry(upstream.url, { idleTimeoutMs: 1_000 })));
     const from = performance.now();
-    expect((await client.callTool({ name: 'silent', arguments: {} })).isError).toBe(true);
+    expect((await client.callTool({ name: 'remote.silent', arguments: {} })).isError).toBe(true);
     expect(performance.now() - from).toBeGreaterThan(900);
   }, 30_000);
 
@@ -381,9 +381,9 @@ describe('HU-L1: the startup refusals (§2.7)', () => {
 
   it('a gate that cannot be assembled closes the backend', async () => {
     const closed = vi.spyOn(UpstreamHttpTransport.prototype, 'close');
-    // `search_tools` is MCPack's own name, so assembly refuses the list after the handshake.
-    const upstream = await server({ 'tools/list': listOf(tool('search_tools')) });
-    expect(await refusal(start(entry(upstream.url)))).toContain('search_tools');
+    // No schema may declare `hold_id`, so assembly refuses the list after the handshake.
+    const upstream = await server({ 'tools/list': listOf(tool('t', { inputSchema: { type: 'object', properties: { hold_id: {} } } })) });
+    expect(await refusal(start(entry(upstream.url)))).toContain('hold_id');
     expect(closed).toHaveBeenCalled();
     closed.mockRestore();
   });
@@ -407,7 +407,7 @@ describe('HU-L1: the startup refusals (§2.7)', () => {
       ),
     });
     const client = await connect(await start(entry(upstream.url)));
-    expect(textOf(await client.callTool({ name: 't1998', arguments: {} }))).toBe('done');
+    expect(textOf(await client.callTool({ name: 'remote.t1998', arguments: {} }))).toBe('done');
   });
 
   it('a handshake and list that take 30 s are given up, and nothing stays open', async () => {
@@ -483,7 +483,7 @@ describe('HU-V1: the protocol versions', () => {
     });
     const surface = await start(entry(`https://127.0.0.1:${(https.address() as AddressInfo).port}/mcp`));
     const client = await connect(surface);
-    expect(textOf(await client.callTool({ name: 'early', arguments: {} }))).toBe('late');
+    expect(textOf(await client.callTool({ name: 'remote.early', arguments: {} }))).toBe('late');
     expect([offered, calls]).toEqual([['2025-06-18'], 1]);
     // The SDK's server takes the `DELETE` that ends its session (§3.7).
     expect(closed).toBe(0);
@@ -625,7 +625,7 @@ async function enforced(url: string, extra: Record<string, unknown>, internal: R
   const proxied = await createHttpBackend(read, readFiles, { identity: { name: 'mcpack-proxy', version: '0.0.0' }, peerMissing: PROXY_PEER_MISSING });
   cleanups.push(() => proxied.backend.close?.());
   const config = {
-    roles: { agent: { tools: ['pay'] }, finance: { tools: ['other'] }, ops: { tools: ['other'] } },
+    roles: { agent: { tools: ['remote.pay'] }, finance: { tools: ['remote.other'] }, ops: { tools: ['remote.other'] } },
     defaultRole: 'agent',
     roleMapping: (principal: { subject: string }) => ({ 'person-b': 'finance' })[principal.subject],
     ...extra,
@@ -634,6 +634,7 @@ async function enforced(url: string, extra: Record<string, unknown>, internal: R
     assembleEnforcing(config, {
       backend: proxied.backend,
       toolDefinitions: proxied.toolDefinitions,
+      listed: proxied.listed,
       serverInfo: proxied.serverInfo,
       configKeys: PROXY_CONFIG_KEYS,
       upstream: {
@@ -658,7 +659,7 @@ const RULEBOOK = {
   planApproverRole: 'finance',
   planCaps: {},
   tools: {
-    pay: {
+    'remote.pay': {
       needsPlan: false,
       effect: 'pay',
       measure: { arg: '/amount', unit: 'cents' },
@@ -689,7 +690,7 @@ describe('HU-F1: a hold ends when the server changes', () => {
     };
     const first = await enforced(upstream.url, ...(await options(1)));
     const client = await connect(first.surface);
-    const held = JSON.parse(textOf(await client.callTool({ name: 'pay', arguments: { amount: 500 } }))) as { hold_id: string };
+    const held = JSON.parse(textOf(await client.callTool({ name: 'remote.pay', arguments: { amount: 500 } }))) as { hold_id: string };
     expect((await first.assembled.gate.approvals.get(BOB, held.hold_id))?.status).toBe('pending');
     await client.close();
     await first.surface.handle.destroy();
@@ -733,7 +734,7 @@ describe('HU-M1: _meta and progress over HTTP', () => {
     });
     const client = await connect(await start(entry(upstream.url)));
     const progress: unknown[] = [];
-    const result = await client.callTool({ name: 'slow', arguments: {}, _meta: { ...FORGED } }, { onprogress: (update) => void progress.push(update) });
+    const result = await client.callTool({ name: 'remote.slow', arguments: {}, _meta: { ...FORGED } }, { onprogress: (update) => void progress.push(update) });
     expect(result._meta).toEqual({ 'example.com/page': 'p' });
     await vi.waitFor(() => expect(progress).toHaveLength(2));
     expect(progress).toEqual([
@@ -749,8 +750,8 @@ describe('HU-M1: _meta and progress over HTTP', () => {
     const upstream = await server({ 'tools/list': listOf(PAY) });
     const { assembled, surface } = await enforced(upstream.url, { keys: KEYS, rulebook: RULEBOOK }, { store: createTestMemoryStateStore() });
     const client = await connect(surface);
-    await client.callTool({ name: 'pay', arguments: { amount: 5 }, _meta: { ...FORGED } });
-    const held = JSON.parse(textOf(await client.callTool({ name: 'pay', arguments: { amount: 500 }, _meta: { ...FORGED } }))) as { hold_id: string };
+    await client.callTool({ name: 'remote.pay', arguments: { amount: 5 }, _meta: { ...FORGED } });
+    const held = JSON.parse(textOf(await client.callTool({ name: 'remote.pay', arguments: { amount: 500 }, _meta: { ...FORGED } }))) as { hold_id: string };
     expect(held).toMatchObject({ status: 'held' });
     const view = await assembled.gate.approvals.get(BOB, held.hold_id);
     await assembled.gate.approvals.decide(BOB, held.hold_id, { decision: 'approve', statementDigest: view!.statementDigest });
@@ -787,10 +788,10 @@ describe('the credential and the session ID (AC5)', () => {
     const surface = await start(entry(upstream.url), { keys: KEYS });
     const client = await connect(surface);
     const results = [];
-    for (const name of ['echoes', 'unavailable', 'reset']) results.push(await client.callTool({ name, arguments: {} }));
+    for (const name of ['echoes', 'unavailable', 'reset']) results.push(await client.callTool({ name: `remote.${name}`, arguments: {} }));
     const metrics = surface.handle.metrics();
     await upstream.close();
-    results.push(await client.callTool({ name: 'reset', arguments: {} }));
+    results.push(await client.callTool({ name: 'remote.reset', arguments: {} }));
     const all = inspect([written, results, metrics, made.texts], { depth: 12, maxStringLength: Infinity, maxArrayLength: Infinity });
     expect(made.texts).not.toEqual([]);
     expect(all).not.toContain(TOKEN);

@@ -115,7 +115,8 @@ const stop = (gate: MCPackServer) => gate.handle.destroy({ timeoutMs: 60_000 });
 async function toolsOf(entry: object): Promise<readonly ToolDefinition[]> {
   const backend = await createProxyBackend(readUpstreams([entry]) as ProxyUpstream);
   await backend.backend.close?.();
-  return backend.toolDefinitions;
+  // The server's own names, which is what its pins hold.
+  return backend.listed;
 }
 /** A deployment in front of the stdio server `files`. */
 async function stdioDeployment(id?: string) {

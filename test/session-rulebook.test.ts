@@ -288,31 +288,31 @@ const upstream = {
 };
 
 const ENTRIES = [
-  ['createMCPackServer', 'local', (c: object) => createMCPackServer({ name: 'sc1', version: '1.0.0', tools: [echo], ...c })],
-  ['mcpack', 'wrap', (c: object) => mcpack(wrapped(), c)],
-  ['createMCPackProxy', 'sc1', (c: object) => createMCPackProxy({ upstreams: [upstream], ...c })],
+  ['createMCPackServer', 'local', 'echo', (c: object) => createMCPackServer({ name: 'sc1', version: '1.0.0', tools: [echo], ...c })],
+  ['mcpack', 'wrap', 'echo', (c: object) => mcpack(wrapped(), c)],
+  ['createMCPackProxy', 'sc1', 'sc1.echo', (c: object) => createMCPackProxy({ upstreams: [upstream], ...c })],
 ] as const;
 
 describe('SC-1: every public entry takes the new keys', () => {
   const definitions = async (source: string): Promise<readonly ToolDefinition[]> => {
     if (source !== 'sc1') return [source === 'wrap' ? { name: 'echo', inputSchema: object } : echo];
-    const { backend, toolDefinitions } = await createProxyBackend(readUpstreams([upstream]) as never);
+    const { backend, listed } = await createProxyBackend(readUpstreams([upstream]) as never);
     await backend.close?.();
-    return toolDefinitions;
+    return listed;
   };
 
-  it.each(ENTRIES)('%s: labels and session conditions, in a sealed rulebook', { timeout: 30_000 }, async (_name, source, start) => {
+  it.each(ENTRIES)('%s: labels and session conditions, in a sealed rulebook', { timeout: 30_000 }, async (_name, source, echoName, start) => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const tools = await definitions(source);
-    const rules = Object.fromEntries(tools.map(({ name }) => [name, name === 'echo' ? { ...LABELLED, denyIf: [UNSCREENED] } : { needsPlan: false }]));
+    const rules = Object.fromEntries(tools.map(({ name }) => (name === 'echo' ? [echoName, { ...LABELLED, denyIf: [UNSCREENED] }] : [`${source}.${name}`, { needsPlan: false }])));
     const server = await start(sealed(rulebookOf(rules), tools, source));
     cleanups.push(() => server.handle.destroy());
     expect(server.handle.metrics().responses).toEqual({ checked: 0, unscreened: 0, withheldFailed: 0, withheldSlow: 0 });
   });
 
-  it.each(ENTRIES)('%s: a label that no tool lists stops startup', { timeout: 30_000 }, async (_name, _source, start) => {
+  it.each(ENTRIES)('%s: a label that no tool lists stops startup', { timeout: 30_000 }, async (_name, _source, echoName, start) => {
     const typo = { id: 'typo', session: 'reached', dataClass: 'costumer' };
-    await expect(start(sealed(rulebookOf({ echo: { ...LABELLED, denyIf: [typo] } })))).rejects.toThrow(`which no tool's dataClasses lists`);
+    await expect(start(sealed(rulebookOf({ [echoName]: { ...LABELLED, denyIf: [typo] } })))).rejects.toThrow(`which no tool's dataClasses lists`);
   });
 
   const local = { name: 'sc1', version: '1.0.0', tools: [echo], roles: ROLES, defaultRole: 'privacy' };

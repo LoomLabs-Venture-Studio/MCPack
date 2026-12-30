@@ -366,7 +366,8 @@ export interface ProxyBackend extends ClientBackend {
  * `initialize`, the client's default), and share wrap mode's client half
  * ({@link connectClientBackend}): the paged tools snapshot, the caller's
  * `_meta` keys the gate let through with MCPack's own last, no timeout of
- * MCPack's own and checked results.
+ * MCPack's own and checked results. `toolDefinitions` and `call` have the full
+ * names, `<id>.<name>`.
  *
  * Refused, with the child stopped (`close` resolves once it has exited):
  * - `@modelcontextprotocol/client` missing ({@link PROXY_PEER_MISSING}),
@@ -375,7 +376,8 @@ export interface ProxyBackend extends ClientBackend {
  *   (<code>)`;
  * - a child that exits, closes its output or answers with an error before
  *   the handshake completes;
- * - no tools: `no tools found on upstream "<id>"`.
+ * - no tools: `no tools found on upstream "<id>"`;
+ * - a tool name that no tool of a server may have (`upstream-names.ts`).
  *
  * The backend's `close` closes the client and stops the child. A child that
  * exits later, or no longer takes messages, is not restarted. A call in
@@ -422,6 +424,7 @@ export async function createProxyBackend(
   let built: ClientBackend;
   try {
     built = await connectClientBackend(inner, transport, {
+      upstream: upstream.id,
       listTools: (client) => listAllTools(client, upstream.id),
       subject: `upstream ${JSON.stringify(upstream.id)}`,
       noTools: `MCPack: no tools found on upstream ${JSON.stringify(upstream.id)}.`,
@@ -453,6 +456,7 @@ export async function createProxyBackend(
   return Object.freeze({
     backend: Object.freeze({ call, close }),
     toolDefinitions: built.toolDefinitions,
+    listed: built.listed,
     serverInfo: built.serverInfo,
     upstream: Object.freeze({ id: upstream.id }),
     forwardedEnv: Object.freeze({ ...forwardedEnv }),
@@ -473,7 +477,7 @@ export async function createProxyBackend(
  *
  * ```ts
  * const proxy = await createMCPackProxy({
- *   roles: { agent: ['create_issue'] },
+ *   roles: { agent: ['tracker.create_issue'] },
  *   defaultRole: 'agent',
  *   upstreams: [{ id: 'tracker', transport: 'stdio', command: 'node', args: ['server.js'], env: ['TRACKER_TOKEN'] }],
  * });
@@ -493,7 +497,9 @@ export async function createProxyBackend(
  *    give, read by MCPack after the separate-OS-user check (21A-13a), its
  *    stderr inherited. MCPack
  *    connects to it with the SDK `Client`, reads its tools page by page and
- *    freezes them, as wrap mode does with a wrapped server.
+ *    freezes them, as wrap mode does with a wrapped server. Each tool's name
+ *    is then `<id>.<name>` everywhere but at the upstream itself and in a
+ *    manifest pin (docs/contracts.md §4.1).
  * 3. The configuration is validated against those tools exactly as in build
  *    and wrap mode (roles, rulebook, identity, reserved and duplicate tool
  *    names, and no tool schema declaring `plan_handle` or `hold_id`), and
@@ -545,6 +551,7 @@ async function startHttpProxy(snapshot: MCPackConfig, upstream: HttpUpstream, in
         ...internal,
         backend: proxied.backend,
         toolDefinitions: proxied.toolDefinitions,
+        listed: proxied.listed,
         serverInfo: proxied.serverInfo,
         configKeys: PROXY_CONFIG_KEYS,
         upstream: {
@@ -607,6 +614,7 @@ export async function startProxy(config: MCPackProxyConfig, internal: AssembleIn
         ...internal,
         backend: proxied.backend,
         toolDefinitions: proxied.toolDefinitions,
+        listed: proxied.listed,
         serverInfo: proxied.serverInfo,
         configKeys: PROXY_CONFIG_KEYS,
         // The validated entry: its ID names evidence and the manifest's pins; its route is in the fingerprint (19-06),

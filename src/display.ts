@@ -29,6 +29,11 @@ function hexEscape(ch: string): string {
   return `\\u{${(ch.codePointAt(0) as number).toString(16)}}`;
 }
 
+/** Whether `s` holds a character that {@link escapeForDisplay} makes visible: invisible, control or BiDi, or a space that isn't U+0020. */
+export function hasInvisible(s: string): boolean {
+  return s.search(INVISIBLE) !== -1;
+}
+
 /**
  * Escape a string for an approval screen. Backslashes are doubled first, so
  * a literal `\u{202e}` in the input can't pass for an escape.

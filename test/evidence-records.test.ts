@@ -888,7 +888,7 @@ describe('EVD-8: wrap-mode records carry upstream "wrap", proxy records the upst
 
   // Each deployment is assembled as mcpack() and createMCPackServer() assemble it, with an injected test store in
   // the journal's place: a role-only deployment keeps no evidence (D-19-04; test/no-evidence.test.ts).
-  async function served(assembled: Assembled, store: StateStore) {
+  async function served(assembled: Assembled, store: StateStore, tool = 'echo') {
     const surface = servingSurface(assembled);
     cleanups.push(() => surface.handle.destroy());
     const pair = createStdioPair();
@@ -899,7 +899,7 @@ describe('EVD-8: wrap-mode records carry upstream "wrap", proxy records the upst
       await client.close();
       await conn.close();
     });
-    await client.callTool({ name: 'echo', arguments: {} });
+    await client.callTool({ name: tool, arguments: {} });
     await client.callTool({ name: 'nope', arguments: {} });
     const out: CallerEvidenceRecord[] = [];
     for await (const [, entry] of store.scan('evidence/')) out.push(entry.value as CallerEvidenceRecord);
@@ -942,12 +942,12 @@ describe('EVD-8: wrap-mode records carry upstream "wrap", proxy records the upst
     const store = createTestMemoryStateStore();
     const assembled = await startAssembled(
       assemble(
-        { roles: { agent: { tools: ['echo'] } }, defaultRole: 'agent' },
+        { roles: { agent: { tools: ['payments.echo'] } }, defaultRole: 'agent' },
         { backend: proxied.backend, toolDefinitions: proxied.toolDefinitions, serverInfo: proxied.serverInfo, configKeys: PROXY_CONFIG_KEYS, upstream: proxied.upstream, store },
       ),
     );
-    const records = await served(assembled, store);
-    expect(records.filter((e) => e.tool === 'echo').map((e) => [e.phase, e.upstream]).sort()).toEqual([
+    const records = await served(assembled, store, 'payments.echo');
+    expect(records.filter((e) => e.tool === 'payments.echo').map((e) => [e.phase, e.upstream]).sort()).toEqual([
       ['authorized', 'payments'],
       ['completed', 'payments'],
     ]);
