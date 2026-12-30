@@ -32,6 +32,7 @@ The check reads what the machine says: user IDs, groups, file owners and modes, 
 | `startedOnlyThroughLauncher` | The gate is started only through `launcher`. |
 | `toolsCannotActAsGateUser` | No tool the gate serves lets an agent read or change the gate's files, or run code, as the gate's user. A proxy upstream and a build-mode handler run as that user, so a filesystem or shell tool served through the gate could otherwise reach the journal and the key file within the rulebook's rules. |
 | `approvalsFromElsewhere` | Approvals come from another device, or an account no agent uses. |
+| `stdioServersTrustedAsGate` | Required when MCPack starts a tool server itself (a stdio upstream), one or more: you trust each like MCPack itself. It runs as the gate's user, so it could read every key and credential, approve calls and change the record. If you don't, use the server's HTTPS address or [give it its own user](#the-tool-server-as-its-own-user). |
 | `windowsSideTrusted` | WSL only, and required there: every Windows account that can start processes in this distribution is trusted. Enforce mode on WSL is **experimental, not verified on a real machine**. |
 
 Limits you should know before you rely on it:
@@ -39,7 +40,7 @@ Limits you should know before you rely on it:
 - **The gate user's account is the boundary.** If an administrator can lie to the machine's own answers (a kernel that hides WSL's marks, a PID namespace that hides the starter, a tool that reports the wrong owner), the check believes the lie. The check is an audit of a correctly set-up machine. It isn't proof against someone with administrator rights, who by definition can do what the agent mustn't. Admins keep control through administrator rights, which the agent must not have.
 - **Declared is the operator's word.** `declared` and `unreadable` are never shown as `pass`. They don't refuse a start on their own, because the `declaration` check, which must pass, covers them.
 - **It checks the launch, not what the upstream does.** The upstream's tool pins check what it says, the `upstream` check checks what runs. A proxy upstream's start and its `initialize` and `tools/list` happen before the generation check and the pins can be judged (they need the running upstream), with its credentials. **An upstream whose start or discovery acts on something outside itself (a send, a write, a charge) isn't supported in enforce mode.** MCPack can't check this, as it can't check the tools themselves.
-- **Upstreams of different trust belong behind different gates.** A shared upstream connection sees every inner request of every caller of that gate.
+- **Give a stdio server you don't trust like the gate [its own user](#the-tool-server-as-its-own-user).** A gate of its own isn't enough: a server MCPack starts can read that gate's keys and change its journal. An upstream also sees every inner request of every caller of its gate.
 - **Evidence files aren't yours to rotate by hand.** Don't rotate, move or replace files in the evidence directory while MCPack runs: the sink doesn't notice a replaced file and keeps appending to the old one. In enforce mode the agent's user can't write there (it is in the private set, below).
 
 ## The reference layout
@@ -114,12 +115,14 @@ sudo -u mcpack-gate /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llv
 exec /usr/bin/env -i PATH=/opt/mcpack-node/bin:/usr/bin:/bin HOME=/srv/mcpack-gate /bin/sh -c '
 umask 077
 cd /srv/mcpack-gate || exit 1
-exec /usr/bin/env -u OLDPWD -u PWD -u SHLVL /opt/mcpack-node/bin/node /opt/mcpack-gate/gate.mjs'
+exec /usr/bin/env -u OLDPWD -u PWD -u SHLVL /opt/mcpack-node/bin/node --disable-sigusr1 /opt/mcpack-gate/gate.mjs'
 ```
 
 ```sh
 sudo install -o root -g root -m 0755 mcpack-gate-launcher /usr/local/sbin/mcpack-gate-launcher
 ```
+
+`--disable-sigusr1` stops another process of the gate's user from opening Node's debugger with `kill -USR1`, and so running code in the gate. It doesn't contain a hostile tool server: one that runs as the gate's user can still read the gate's files and memory ([its own user](#the-tool-server-as-its-own-user) does). Node has the option from 22.14.0 and 23.7.0; on an earlier Node (22.13.0 is MCPack's minimum) take it out of both the launcher and `launcher.command`, or Node won't start.
 
 What it does: `env -i` drops whatever `sudo`, `doas` or a service manager passed (before any shell of the gate's reads a variable), and the final `env -u` removes the `PWD`, `OLDPWD` and `SHLVL` that `dash` and `bash` export after `cd`. It holds no secret. A caller's argument makes it exit 64.
 
@@ -178,7 +181,7 @@ const { serveStdio } = await createMCPackProxy({
     launcher: {
       wrapper: '/usr/local/sbin/mcpack-gate-launcher',
       cwd: '/srv/mcpack-gate',
-      command: ['/opt/mcpack-node/bin/node', '/opt/mcpack-gate/gate.mjs'],
+      command: ['/opt/mcpack-node/bin/node', '--disable-sigusr1', '/opt/mcpack-gate/gate.mjs'],
       env: { PATH: '/opt/mcpack-node/bin:/usr/bin:/bin', HOME: '/srv/mcpack-gate' },
     },
     upstreamCode: ['/opt/mcpack-upstream'],
@@ -188,6 +191,8 @@ const { serveStdio } = await createMCPackProxy({
       startedOnlyThroughLauncher: true,
       toolsCannotActAsGateUser: true,
       approvalsFromElsewhere: true,
+      // This gate starts `billing` itself, as the gate's own user: you trust that server like MCPack.
+      stdioServersTrustedAsGate: true,
     },
   },
 });
@@ -248,7 +253,7 @@ Every other check fails closed. A file that may legitimately not exist and doesn
 | `sudo` | A grant lets another user run anything but `launcher.wrapper` with no arguments and none of the caller's environment as the gate's user; a launcher grant has no applicable `secure_path`; a line can't be judged ([the reader](#the-sudo-and-doas-reader)) | `declared`: a run-as list `ALL` or root, or `doas` `as root` (an administrator's right). `unreadable`: a file that exists and can't be read (the gate usually can't read `/etc/sudoers`, mode 0440 root), or a `sudoers:` source other than `files` |
 | `wsl` | The machine is WSL (a kernel release or `/proc/version` naming `WSL` or `microsoft`, a `WSLInterop` entry in `binfmt_misc`, or `/run/WSL`) and `windowsSideTrusted` isn't `true`; `/proc` can't be read | `declared`: WSL with `windowsSideTrusted` |
 | `developer_approver` | `config.developerApprover` is set. The option is inert in 2.0: enforce refuses to start with it, and a watch copy makes no holds, so it approves nothing. It is kept for 2.1's same-user work | |
-| `declaration` | `config.enforce` isn't given, or a required statement isn't `true` | |
+| `declaration` | `config.enforce` isn't given, or a required statement isn't `true`; `stdioServersTrustedAsGate` is required when MCPack starts a tool server itself | |
 
 Enforce mode on WSL is **experimental, not verified on a real machine** ([Platforms](#platforms)). `wsl` is `pass` on macOS. Native Windows is refused before any check runs. A gate reparented to PID 1 (or a subreaper) shows no starter, and one in a PID namespace sees only that namespace: the declaration covers both.
 
@@ -268,7 +273,7 @@ The detail is fixed text. Operator paths are display-escaped, and no secret or e
 | `sudo` | `<file>:<line> lets another user run something other than the launcher with no arguments as the gate's user` / `<file>:<line> can't be judged` / `<file>:<line> includes <path>, which doesn't exist` / `<file>:<line> grants an administrator's right` (`declared`) / `<path> can't be read` (`unreadable`) / `/etc/nsswitch.conf:<line> names a sudoers source other than files` (`unreadable`) / `/etc/sudo.conf:<line> names a sudo policy other than /etc/sudoers` (`unreadable`) / `/etc/sudo.conf:<line> developer_mode lets sudo load plugins root doesn't own` |
 | `wsl` | `this is WSL, and config.enforce.declaration.windowsSideTrusted isn't true` / `/proc can't be read` / `/run/WSL can't be examined` |
 | `developer_approver` | `config.developerApprover is set; the developer approver is a same-user convenience` |
-| `declaration` | `config.enforce isn't given` / `not every statement of config.enforce.declaration is true` |
+| `declaration` | `config.enforce isn't given` / `not every statement of config.enforce.declaration is true` / `config.enforce.declaration.stdioServersTrustedAsGate isn't true, and MCPack would start tool server "<id>" as the gate's own user: it could read every key and credential, approve calls and change the record. Give the server's HTTPS address instead, run it under its own user, or set the statement if you trust it like MCPack itself` |
 
 **When an upstream's argument names a path that doesn't exist yet,** MCPack judges the [nearest existing directory](#a-proxy-upstreams-launch), and a failure found there, or in a directory or link above it, names the argument. `upstream` has its own text, in the table. `owner` and `mode` add this after their `belongs to user`, `is writable by group or others` and `has an ACL entry` texts:
 
@@ -301,9 +306,11 @@ The list only grows. The agent's account must stay out of all of them too: `agen
 
 The gate's own `launcher.command`, and a Node upstream's command, may give Node only these options before the script. Any other option is refused, in either spelling (`--x v`, `--x=v`) and as a short flag:
 
-`--enable-source-maps`, `--no-warnings`, `--no-deprecation`, `--trace-warnings`, `--trace-uncaught`, `--disable-warning=<code>`, `--max-old-space-size=<n>`, `--max-semi-space-size=<n>`, `--stack-size=<n>`, `--unhandled-rejections=<mode>`, `--title=<text>`, and `--`, which ends them.
+`--enable-source-maps`, `--no-warnings`, `--no-deprecation`, `--trace-warnings`, `--trace-uncaught`, `--disable-warning=<code>`, `--max-old-space-size=<n>`, `--max-semi-space-size=<n>`, `--stack-size=<n>`, `--unhandled-rejections=<mode>`, `--title=<text>`, `--disable-sigusr1` (only where Node has it: 22.14.0 and later in the 22 line, 23.7.0 and later; elsewhere it is refused, and the check says so), and `--`, which ends them.
 
 So `--require`, `--import`, `--loader`, `-e`, `-p`, the REPL, `--env-file`, `--test`, `--run`, `--openssl-config`, `--snapshot-blob`, `--experimental-sea-config`, the inspector and Node's underscore spelling and negations are refused. The list only grows.
+
+`--disable-sigusr1` closes one way in: another process of the same user can otherwise make a running Node open its debugger with a signal, and run code in it. It doesn't contain a hostile tool server, which can still read what its user can read. A Node upstream that runs a different Node from the gate's is judged by the gate's version; if the option is on the list but that Node doesn't have it, the upstream fails to start.
 
 ### Launch-sensitive names
 
@@ -334,7 +341,7 @@ Rotating a credential is a new configuration generation: the fingerprint holds e
 
 In enforce mode MCPack must be able to verify what an upstream runs. The `upstream` check judges each upstream before it starts, so before any secret file is read:
 
-- `config.enforce.upstreamCode` is required, 1 to 16 paths. A directory is walked as a code tree; a file names a program.
+- `config.enforce.upstreamCode` is required, 1 to 64 paths. A directory is walked as a code tree; a file names a program.
 - `command` is an absolute path (`spawn` would otherwise search `PATH` or the working directory).
 - The program is positively identified, never inferred, in one of two forms. **The Node form:** `command` resolves to the gate's own Node, or to a file named `node` that `upstreamCode` names itself (another installation, such as `/opt/node20/bin/node`). Its options are the [allow-list](#nodes-option-allow-list), and its entry point, resolved against the upstream's `cwd` (else the gate's), must be a regular file `upstreamCode` names or that lies inside a listed directory. **The native form:** `command` resolves to a regular file that `upstreamCode` names itself (a file merely inside a listed directory isn't enough), is this machine's own executable, and isn't on the refused list.
 - Everything it loads is root's: the entry point's directory is walked in full, every `node_modules` and `package.json` from there up to `/`, the selected Node's own `<prefix>/lib/node` folder, and, when the upstream gets a `HOME`, the CommonJS folders under it.
@@ -369,7 +376,7 @@ The list only grows. A wrapper such as `timeout 10 python3 -c …` hands code to
 
 ### Declared programs
 
-`config.enforce.declaredPrograms` is for an upstream the refused list or the native test would otherwise stop: an interpreter such as Perl or Python, a runtime, or any program that isn't this machine's own native executable. You vouch for it, and MCPack checks the rest. It is a proxy-mode setting: at most 16 entries, one per upstream.
+`config.enforce.declaredPrograms` is for an upstream the refused list or the native test would otherwise stop: an interpreter such as Perl or Python, a runtime, or any program that isn't this machine's own native executable. You vouch for it, and MCPack checks the rest. It is a proxy-mode setting: at most 64 entries, one per upstream.
 
 ```js
 declaredPrograms: [{
@@ -661,11 +668,11 @@ A dry run of the file and account checks for one gate user, to run before the fi
 
 ```
 mcpack enforce check [--gate-user <name|uid>] [--policy-root <dir>] [--journal <dir>] [--keys <file>] [--manifest <file>]
-                     [--wrapper <file>] [--service-file <file>] [--script <file>] [--upstream-code <p>]... [--path <p>]... [--ca <file>] [--json]
+                     [--wrapper <file>] [--service-file <file>] [--script <file>] [--upstream-code <p>]... [--path <p>]... [--ca <file>]... [--json]
 ```
 
 - **Which user it judges.** Without `--gate-user`, the user running it, which must not be root (`root` fails). With `--gate-user`, that account, whoever runs the command: `root` judges its ID, `privileges` its groups (`id -Gn <user>`), `owner` and `mode` its ID, `sudo` the grants that let another user run as it. The capability sets belong to a process, so for another account they're `not run here`.
-- **What it runs:** `root`, `privileges`, `owner`, `mode`, `sudo`, `wsl`. Paths: `--journal`, `--keys`, `--manifest`, `--path` are private; `--wrapper`, `--service-file`, `--script` (with its code tree), `--upstream-code` and `--ca` are trusted. `--ca` is a [remote tool server's](#a-remote-tool-server) `caFile`, which must be a regular file and not a link; give its credential files with `--path`. `sudo` is judged against `--wrapper`; without it, any grant is "something other than the launcher".
+- **What it runs:** `root`, `privileges`, `owner`, `mode`, `sudo`, `wsl`. Paths: `--journal`, `--keys`, `--manifest`, `--path` are private; `--wrapper`, `--service-file`, `--script` (with its code tree), `--upstream-code` and `--ca` are trusted. `--ca` is a [remote tool server's](#a-remote-tool-server) `caFile`, which must be a regular file and not a link; give it once for each remote server (each file is judged, and `owner` and `mode` each name the first one that fails; a file named twice is judged once), and their credential files with `--path`. `sudo` is judged against `--wrapper`; without it, any grant is "something other than the launcher".
 - **What it can't run:** `ancestor_user`, `launcher`, `upstream`, `developer_approver` and `declaration` are about the gate's own process and configuration. It prints them as `not run here`, a word only this command prints.
 - **It reads declarations from `config.enforce` only, and has no flag to give one.** So on WSL `wsl` fails there unless the configuration the gate reads declares `windowsSideTrusted`.
 - **Unprivileged, `sudo` reads `unreadable`.** The gate's user (and any ordinary user) can't read `/etc/sudoers`. `unreadable` is listed and isn't a failure. Run as root, it reads `sudoers`. `--policy-root <dir>` reads `sudoers`, its includes, `doas.conf`, `nsswitch.conf` and `sudo.conf` from `<dir>/etc/` instead, to audit a staged policy, and must name an existing directory.

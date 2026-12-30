@@ -22,7 +22,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { IDENTITY, UPSTREAM_FILES, launcherText, layoutOf, packageClosure } from './harness/separate-user/enforce-example.js';
+import { IDENTITY, UPSTREAM_FILES, launcherText, withNodeFlags, layoutOf, packageClosure } from './harness/separate-user/enforce-example.js';
 import { PARSER_ONLY, PROBE_PATH, comparedCases } from './harness/separate-user/policy-vectors.js';
 import { selfCheck } from './harness/separate-user/self-check.js';
 import { PAGE_COMMAND, TOOL_FILES, TOOL_URL, pageChecks, pageProblems, toolLayoutOf, toolUnit } from './harness/separate-user/tool-layout.js';
@@ -179,6 +179,14 @@ describe("the installer's pieces", () => {
     expect(moved).toContain(' /stage/usr/bin/node /stage/opt/mcpack-gate/gate.mjs');
     expect(moved.replaceAll('/stage', '')).toBe(FIXTURE_LAUNCHER);
     expect(() => launcherText('#!/bin/sh\nexit 0\n', '/stage')).toThrow(/doesn't hold .* exactly once/);
+  });
+
+  it('the launcher and the command take --disable-sigusr1 where Node has it, as the enforce page\'s do', () => {
+    const page = /### The launcher[\s\S]*?```sh\n(#!\/bin\/sh[\s\S]*?)```/.exec(readFileSync(join(ROOT, 'docs/enforce-mode.md'), 'utf8'))![1]!;
+    expect(page).toContain('/bin/node --disable-sigusr1 /opt/mcpack-gate/gate.mjs');
+    expect(withNodeFlags(FIXTURE_LAUNCHER, true)).toContain('/usr/bin/node --disable-sigusr1 /opt/mcpack-gate/gate.mjs');
+    expect(withNodeFlags(FIXTURE_LAUNCHER, false)).toBe(FIXTURE_LAUNCHER);
+    expect(launcherText(withNodeFlags(FIXTURE_LAUNCHER, true), '/stage')).toContain(' /stage/usr/bin/node --disable-sigusr1 /stage/opt/mcpack-gate/gate.mjs');
   });
 
   it("the layout: Q3's private directory under the gate's root-owned HOME, the journal's socket within it", () => {

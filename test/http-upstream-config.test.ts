@@ -456,7 +456,7 @@ describe('nothing under config.upstreams repeats a getter’s label or error (§
     await unreadable(createMCPackProxy(config), 'config.upstreams');
   });
 
-  // The snapshot keeps a Map or an Error by reference, so these are read after it.
+  // An entry that is a Map or an Error is copied by its own keys; odd headers are kept, so their check reads them.
   it.each<[string, () => unknown]>([
     ['a Map entry', () => thrower(MARKER, asMap(entry()))],
     ['an Error entry', () => thrower('url', Object.assign(new Error('x'), { id: 'remote', transport: 'http' }))],

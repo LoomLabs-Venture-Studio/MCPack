@@ -125,6 +125,19 @@ export function layoutOf(root: string): Layout {
   };
 }
 
+const DISABLE_SIGUSR1 = '--disable-sigusr1';
+/** Node's own list of the options it knows: 22.13.0 doesn't have `--disable-sigusr1`. */
+const KNOWS_DISABLE_SIGUSR1 = process.allowedNodeEnvironmentFlags.has(DISABLE_SIGUSR1);
+/**
+ * The fixture launcher (the signed draft's text) with the Node option the reference launcher of the enforce page adds,
+ * where this Node has it.
+ */
+export function withNodeFlags(fixture: string, knows: boolean = KNOWS_DISABLE_SIGUSR1): string {
+  if (!knows) return fixture;
+  if (fixture.split('/usr/bin/node ').length !== 2) throw new Error("enforce-example: the fixture launcher doesn't run /usr/bin/node exactly once");
+  return fixture.replace('/usr/bin/node ', `/usr/bin/node ${DISABLE_SIGUSR1} `);
+}
+
 /** The fixture launcher, its paths under `root` (unchanged when `root` is ''). Each path must be replaced exactly once. */
 export function launcherText(fixture: string, root: string): string {
   if (root === '') return fixture;
@@ -132,7 +145,8 @@ export function launcherText(fixture: string, root: string): string {
   for (const [from, to] of [
     ['HOME=/srv/mcpack-gate ', `HOME=${root}/srv/mcpack-gate `],
     ['cd /srv/mcpack-gate ', `cd ${root}/srv/mcpack-gate `],
-    [' /usr/bin/node /opt/mcpack-gate/gate.mjs', ` ${root}/usr/bin/node ${root}/opt/mcpack-gate/gate.mjs`],
+    [' /usr/bin/node ', ` ${root}/usr/bin/node `],
+    [' /opt/mcpack-gate/gate.mjs', ` ${root}/opt/mcpack-gate/gate.mjs`],
   ] as const) {
     if (text.split(from).length !== 2) throw new Error(`enforce-example: the fixture launcher doesn't hold ${JSON.stringify(from)} exactly once`);
     text = text.replace(from, to);
@@ -277,7 +291,7 @@ function stage(root: string, dry: boolean): void {
 
   // The reference launcher (§1.3).
   dir(dirname(layout.launcher), 0o755);
-  writeFileSync(layout.launcher, launcherText(readFileSync(FIXTURE_LAUNCHER, 'utf8'), at), { mode: 0o755 });
+  writeFileSync(layout.launcher, launcherText(withNodeFlags(readFileSync(FIXTURE_LAUNCHER, 'utf8')), at), { mode: 0o755 });
   chmodSync(layout.launcher, 0o755);
   say(`the reference launcher: ${layout.launcher}`);
 
@@ -379,7 +393,7 @@ function stage(root: string, dry: boolean): void {
     launcher: {
       wrapper: layout.launcher,
       cwd: layout.home,
-      command: [layout.node, join(layout.gateDir, 'gate.mjs')],
+      command: [layout.node, ...(KNOWS_DISABLE_SIGUSR1 ? [DISABLE_SIGUSR1] : []), join(layout.gateDir, 'gate.mjs')],
       env: { PATH: '/usr/bin:/bin', HOME: layout.home },
     },
     flow: { manifestHash: hashOf(flowManifest) },

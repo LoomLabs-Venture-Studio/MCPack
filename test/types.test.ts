@@ -224,7 +224,7 @@ interface TruncatedFact0 {
 type Facts0 = Readonly<Record<string, string | number | boolean | TruncatedFact0>>;
 type EvidencePhase0 =
   | 'authorized' | 'completed' | 'denied' | 'held' | 'uncertain' | 'expired' | 'plan' | 'approval' | 'dead_letter'
-  | 'checkpoint' | 'gap' | 'alarm_gap' | 'clock';
+  | 'checkpoint' | 'gap' | 'alarm_gap' | 'clock' | 'start';
 interface ClockEvidence0 {
   readonly event: 'raised' | 'cleared' | 'reset';
   readonly wall: number;
@@ -263,6 +263,15 @@ interface ExecutionRecord0 {
   readonly httpStatus?: number;
   readonly contradicted?: true;
 }
+
+describe('the refusal lists are open (21D, F7)', () => {
+  it('each takes a value a later version adds, so a switch over it needs a default', () => {
+    expectTypeOf<'newer'>().toExtend<root.HoldRefusal>();
+    expectTypeOf<'newer'>().toExtend<root.ApprovalRefusal>();
+    expectTypeOf<'newer'>().toExtend<root.DeadLetterRefusal>();
+    expectTypeOf<'newer'>().toExtend<root.ExecutionErrorClass>();
+  });
+});
 
 describe('the contract move keeps every public type (20-14b)', () => {
   it('each moved name is one type: from the package root, src/contracts.ts and its old module', () => {
@@ -352,6 +361,10 @@ describe('the contract move keeps every public type (20-14b)', () => {
     expectTypeOf<root.EvidenceRecord['phase']>().toEqualTypeOf<EvidencePhase0>();
     expectTypeOf<Extract<root.GateEvidenceRecord, { readonly phase: 'checkpoint' }>['nextHash']>().toEqualTypeOf<HashSetting0>();
     expectTypeOf<Extract<root.GateEvidenceRecord, { readonly phase: 'clock' }>['clock']>().toEqualTypeOf<ClockEvidence0>();
+    expectTypeOf<Extract<root.GateEvidenceRecord, { readonly phase: 'start' }>['start']>().toEqualTypeOf<root.StartEvidence>();
+    expectTypeOf<root.StartEvidence>().toEqualTypeOf<{
+      readonly mode: 'enforce' | 'watch'; readonly generation: number | null; readonly stdioServers: readonly string[]; readonly declaration: readonly string[];
+    }>();
   });
 
   it('the public ExecutionRecord keeps its name and shape; the stored execution is StoredExecution', () => {
@@ -426,6 +439,8 @@ describe('CF-2: a sink written against the narrower type', () => {
           return `${record.unverifiable.fromSeq}`;
         case 'clock':
           return record.clock.event;
+        case 'start':
+          return record.start.mode;
         default:
           return record satisfies never;
       }

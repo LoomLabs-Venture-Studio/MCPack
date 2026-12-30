@@ -54,13 +54,13 @@ export interface EnforceConfig {
   /** More paths the gate's user must own with no group or other access (configuration files, a relay's). At most 64. */
   readonly paths?: readonly string[];
   /**
-   * Proxy mode, and required there: the root-owned code the upstream runs (§1.3, §1.4). A directory is walked as a code
+   * Proxy mode, and required there: the root-owned code the upstreams run (§1.3, §1.4). A directory is walked as a code
    * tree. A file names a program: a Node entry point, a native executable or a Node runtime other than the gate's; naming
-   * a native executable or another Node here is what lets the upstream run it, and the file's directory is walked too. 1–16.
+   * a native executable or another Node here is what lets the upstream run it, and the file's directory is walked too. 1–64.
    */
   readonly upstreamCode?: readonly string[];
   /**
-   * Proxy mode: programs the operator vouches for, at most one entry per upstream and 16 in all (an interpreter such
+   * Proxy mode: programs the operator vouches for, at most one entry per upstream and 64 in all (an interpreter such
    * as Perl or Python, or any program that isn't this machine's own native executable). For an upstream named here the
    * `upstream` check skips its refused list, its identification of the program's form and Node's option allow-list,
    * and reports `declared`, not `pass`; the rest still applies (an absolute `command` that is a regular file, the
@@ -87,6 +87,12 @@ export interface EnforceConfig {
     readonly toolsCannotActAsGateUser: true;
     /** Approvals come from another device, or an account no agent uses. */
     readonly approvalsFromElsewhere: true;
+    /**
+     * Required when MCPack starts a tool server itself (a stdio upstream): you trust every such server like MCPack
+     * itself. It runs as the gate's user: it could read every key and credential, approve calls and change the record.
+     * If you don't, give the server's HTTPS address instead, or run it as its own user.
+     */
+    readonly stdioServersTrustedAsGate?: true;
     /** WSL only, and required there: every Windows account that can start processes in this distribution is trusted. */
     readonly windowsSideTrusted?: true;
   };

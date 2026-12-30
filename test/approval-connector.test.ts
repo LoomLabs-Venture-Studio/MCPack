@@ -31,7 +31,7 @@ import { createServer as createNetServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { approvalCard, startApprovalWebhookConnector, stubScreen } from '../examples/approval-webhook-connector.js';
+import { approvalCard, screenConnector, startApprovalWebhookConnector, stubScreen } from '../examples/approval-webhook-connector.js';
 import type { ApprovalCard } from '../examples/approval-webhook-connector.js';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
 import { createBuildBackend } from '../src/backend.js';
@@ -611,6 +611,29 @@ const eventOf = (holdId: string, n: number, type: HoldEvent['type'] = 'hold.crea
   at: T0,
 });
 
+describe('createApproverClient passes a value it doesn\'t know through unchanged (the lists are open)', () => {
+  it('a decision\'s and an action\'s reason, a refusal, a view\'s refusal and a dead letter\'s errorClass', async () => {
+    const bodies: Record<string, unknown> = {
+      'GET /v0/holds/hold_1': { holdId: 'hold_1', status: 'refused', refusal: 'newer_refusal' },
+      'GET /v0/dead-letters/hold_1': { holdId: 'hold_1', executions: [{ errorClass: 'newer_class' }] },
+      'POST /v0/holds/hold_1/decision': { ok: true, status: 'refused', refusal: 'newer_refusal' },
+      'POST /v0/dead-letters/hold_1/action': { ok: false, reason: 'newer_reason' },
+    };
+    const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      req.resume();
+      const body = bodies[`${req.method} ${req.url}`];
+      res.writeHead(body === undefined ? 404 : 200, { 'content-type': 'application/json' }).end(JSON.stringify(body ?? {}));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => (server.closeAllConnections(), server.close(resolve))));
+    const client = createApproverClient({ url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, token: 'approver-token', timeoutMs: 10_000 });
+    expect(await client.getHold('hold_1')).toMatchObject({ refusal: 'newer_refusal' });
+    expect(await client.getDeadLetter('hold_1')).toMatchObject({ executions: [{ errorClass: 'newer_class' }] });
+    expect(await client.decide('hold_1', { decision: 'approve', statementDigest: 'sha384:x' as never })).toMatchObject({ refusal: 'newer_refusal' });
+    expect(await client.act('hold_1', { action: 'redispatch' } as never)).toEqual({ ok: false, reason: 'newer_reason' });
+  });
+});
+
 describe('the connector\'s receiver: one seen map, raw bytes, 2xx for accepted deliveries, and seen cleared on a processing error', () => {
   const KEY = randomBytes(32);
   const RING: KeyRing = { active: { id: 'wh-1', key: KEY }, retired: [] };
@@ -628,6 +651,31 @@ describe('the connector\'s receiver: one seen map, raw bytes, 2xx for accepted d
   };
   const run = (connector: ApprovalConnector, client: ApproverClient, extra: Record<string, unknown> = {}) =>
     runApprovalConnector({ connector, client, receiver: { keyRing: RING, now: () => clock, ...extra } });
+
+  it('a refusal this version doesn\'t know fails the delivery, so the hold is read and presented again (not read as refused for good)', async () => {
+    const views = new Map([['hold_1', viewOf('hold_1')]]);
+    const answers: unknown[] = [{ ok: false, reason: 'newer_reason' }, { ok: false, reason: 'constructor' }, { ok: true, status: 'executing' }];
+    const { client, decided } = fakeClient(views, { decideAnswer: () => answers.shift() });
+    const shown: string[] = [];
+    const r = run({ present: async (view) => (shown.push(view.holdId), { decision: 'approve' }) }, client);
+    // The sender's retries: the same events, each signed at a later time.
+    const retry = () => {
+      clock += 1_000;
+      return r.receive(sign([eventOf('hold_1', 1)]));
+    };
+    expect(await retry()).toBe(500);
+    expect(await retry()).toBe(500);
+    expect(await retry()).toBe(204);
+    expect(shown).toEqual(['hold_1', 'hold_1', 'hold_1']);
+    expect(decided).toHaveLength(3);
+  });
+
+  it('a refusal known to be final is answered 204 and not retried', async () => {
+    const views = new Map([['hold_1', viewOf('hold_1')]]);
+    const { client } = fakeClient(views, { decideAnswer: () => ({ ok: false, reason: 'already_decided' }) });
+    const r = run({ present: async () => ({ decision: 'approve' }) }, client);
+    expect(await r.receive(sign([eventOf('hold_1', 1)]))).toBe(204);
+  });
 
   it('a retry carrying events already processed is answered 204 and processes nothing again', async () => {
     const views = new Map([['hold_1', viewOf('hold_1')]]);
@@ -669,6 +717,121 @@ describe('the connector\'s receiver: one seen map, raw bytes, 2xx for accepted d
       ['hold_2', 'c2lnbmVk'],
     ]);
   });
+
+  it('one hold that fails doesn\'t stop the others, and the retry processes only what failed; a delivery without failures is unchanged', async () => {
+    const ids = ['hold_1', 'hold_2', 'hold_3'];
+    const views = new Map(ids.map((id) => [id, viewOf(id)] as const));
+    const answers: unknown[] = [{ ok: false, reason: 'newer_reason' }, { ok: false, reason: 'engine_unavailable' }];
+    const { client, decided } = fakeClient(views, { decideAnswer: () => answers.shift() ?? { ok: true, status: 'executing' } });
+    const shown: string[] = [];
+    const noted: string[] = [];
+    let screenDown = true;
+    const r = run(
+      {
+        present: async (view) => (shown.push(view.holdId), { decision: 'approve' }),
+        onEvent: (e) => {
+          noted.push(e.eventId);
+          if (e.holdId === 'hold_y' && screenDown) throw new Error('screen down');
+        },
+      },
+      client,
+    );
+    const events = [
+      ...ids.map((id, i) => eventOf(id, i + 1)),
+      eventOf('hold_x', 4, 'hold.decided'),
+      eventOf('hold_y', 5, 'hold.expired'),
+    ];
+    expect(await r.receive(sign(events))).toBe(500);
+    expect(shown).toEqual(ids);
+    expect(noted).toEqual(['evt_hold_x_4', 'evt_hold_y_5']);
+    screenDown = false;
+    clock += 1_000;
+    expect(await r.receive(sign(events))).toBe(204);
+    // Only the two holds that failed (hold_1 and hold_2) and the one event that did are processed again.
+    expect(shown).toEqual([...ids, 'hold_1', 'hold_2']);
+    expect(noted).toEqual(['evt_hold_x_4', 'evt_hold_y_5', 'evt_hold_y_5']);
+    expect(decided.map((d) => d.holdId)).toEqual(['hold_1', 'hold_2', 'hold_3', 'hold_1', 'hold_2']);
+    // No failures: each event once, 204.
+    expect(await r.receive(sign([eventOf('hold_z', 6, 'hold.decided')]))).toBe(204);
+    expect(noted.filter((id) => id === 'evt_hold_z_6')).toHaveLength(1);
+  });
+
+  it('missed still resynchronises when an event failed, one hold that fails there doesn\'t stop the others, and a failed list is retried', async () => {
+    const views = new Map(['hold_1', 'hold_2', 'hold_3', 'hold_4'].map((id) => [id, viewOf(id)] as const));
+    const { client } = fakeClient(views);
+    const list = client.listHolds;
+    let listDown = false;
+    client.listHolds = async (filter) => {
+      if (listDown) throw new Error('unreachable');
+      return list(filter);
+    };
+    const bad = new Set(['hold_1', 'hold_2']);
+    const shown: string[] = [];
+    const r = run(
+      {
+        present: async (view) => {
+          shown.push(view.holdId);
+          if (bad.has(view.holdId)) throw new Error('screen down');
+          return undefined;
+        },
+      },
+      client,
+    );
+    const events = [eventOf('hold_1', 1)];
+    expect(await r.receive(sign(events, 3))).toBe(500);
+    // hold_1 failed as an event and is not tried twice; hold_2 failed in the list, and the rest were still presented.
+    expect(shown).toEqual(['hold_1', 'hold_2', 'hold_3', 'hold_4']);
+    bad.clear();
+    listDown = true;
+    clock += 1_000;
+    expect(await r.receive(sign(events, 3))).toBe(500);
+    expect(shown.slice(4)).toEqual(['hold_1']);
+    listDown = false;
+    clock += 1_000;
+    expect(await r.receive(sign(events, 3))).toBe(204);
+    expect(shown.slice(5)).toEqual(['hold_2']);
+  });
+
+  it('a failure in the list alone answers 500', async () => {
+    const { client } = fakeClient(new Map([['hold_1', viewOf('hold_1')]]));
+    const r = run({ present: async () => Promise.reject(new Error('screen down')) }, client);
+    expect(await r.receive(sign([], 1))).toBe(500);
+  });
+
+  for (const firstFails of [true, false]) {
+    it(`events another delivery is still handling are not acknowledged, and nothing is shown twice (the first ${firstFails ? 'fails' : 'succeeds'})`, async () => {
+      const { client } = fakeClient(new Map(['hold_1', 'hold_2'].map((id) => [id, viewOf(id)] as const)));
+      const shown: string[] = [];
+      let release!: () => void;
+      const hung = new Promise<void>((resolve, reject) => {
+        release = () => (firstFails ? reject(new Error('screen down')) : resolve());
+      });
+      let hang = true;
+      const r = run(
+        {
+          present: async (view) => {
+            shown.push(view.holdId);
+            if (hang) await hung;
+            return undefined;
+          },
+        },
+        client,
+      );
+      const events = [eventOf('hold_1', 1)];
+      const first = r.receive(sign(events));
+      await vi.waitFor(() => expect(shown).toEqual(['hold_1']));
+      hang = false;
+      // The sender gave up and retries, with one new event, while the first delivery is still running.
+      clock += 1_000;
+      expect(await r.receive(sign([...events, eventOf('hold_2', 2)]))).toBe(500);
+      expect(shown).toEqual(['hold_1', 'hold_2']);
+      release();
+      expect(await first).toBe(firstFails ? 500 : 204);
+      clock += 1_000;
+      expect(await r.receive(sign([...events, eventOf('hold_2', 2)]))).toBe(204);
+      expect(shown).toEqual(firstFails ? ['hold_1', 'hold_2', 'hold_1'] : ['hold_1', 'hold_2']);
+    });
+  }
 
   it('a retryable refusal (the gate can\'t answer yet) fails the delivery so it is retried; a final refusal does not; a bad decision fails it', async () => {
     const views = new Map([['hold_1', viewOf('hold_1')], ['hold_2', viewOf('hold_2')], ['hold_3', viewOf('hold_3')]]);
@@ -1275,6 +1438,21 @@ describe('the example\'s card and the package entry', () => {
     expect(answer).toBeUndefined();
     await stub.answer('hold_s', 'deny');
     expect(decided).toEqual(['deny']);
+  });
+
+  it('the example connector notes a decision sent later that isn\'t accepted, or whose run names a reason, without saying the call did not run', async () => {
+    const answers: unknown[] = [{ ok: false, reason: 'newer_reason' }, { ok: true, status: 'uncertain', refusal: 'newer_refusal' }, { ok: true, status: 'executing' }];
+    const stub = stubScreen();
+    const connector = screenConnector(stub.screen);
+    for (const holdId of ['hold_1', 'hold_2', 'hold_3']) {
+      await connector.present(viewOf(holdId), { event: undefined, decide: async () => answers.shift() as never });
+      await stub.answer(holdId, 'approve');
+    }
+    expect(stub.notes).toEqual([
+      { holdId: 'hold_1', text: 'Check this hold before deciding again: the answer was "newer_reason".' },
+      { holdId: 'hold_2', text: 'Check this hold before deciding again: the answer was "newer_refusal".' },
+    ]);
+    expect(JSON.stringify(stub.notes)).not.toMatch(/did not run|will not run/);
   });
 
   it('the package entry exports the connector, the helper and the client', () => {

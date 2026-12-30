@@ -133,7 +133,7 @@ In this order, refusing with an `MCPack: …` message at the first problem:
 7. when the evidence sink keeps checkpoints, compares the journal with the checkpoint store's latest checkpoint, read before the journal's write lock is taken, and refuses on any mismatch (see [evidence](evidence.md#the-startup-check));
 8. compares this copy's configuration generation and fingerprint with the journal's (below); a copy whose keys or hash method differ from the journal's [switches](#switching-keys-or-the-hash-method) them;
 9. checks that the principal keys that [people's sessions](#peoples-sessions-and-the-principal-key) need are loaded;
-10. appends this copy's `writer` record;
+10. appends this copy's `writer` record, in proxy mode with its [`start` evidence record](evidence.md#who-confirmed-what);
 11. performs a clock reset an operator requested, if one is waiting (see [Recovering from a clock jump](#recovering-from-a-clock-jump)), anchors the journal's new checkpoint records in the checkpoint store, then serves.
 
 ### Configuration generations

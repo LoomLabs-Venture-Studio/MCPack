@@ -50,6 +50,7 @@ export const DECLARATION_NAMES = [
   'startedOnlyThroughLauncher',
   'toolsCannotActAsGateUser',
   'approvalsFromElsewhere',
+  'stdioServersTrustedAsGate',
   'windowsSideTrusted',
 ] as const;
 export type DeclarationName = (typeof DECLARATION_NAMES)[number];
@@ -61,9 +62,9 @@ export const ENFORCE_LIMITS = Object.freeze({
   envNames: 64,
   envBytes: 64 * 1_024,
   paths: 64,
-  upstreamCode: 16,
-  /** `declaredPrograms`: at most 16 entries, each with 1 to 16 `code` paths (board decision of 2026-12-16). */
-  declaredPrograms: 16,
+  upstreamCode: 64,
+  /** `declaredPrograms`: at most 64 entries (one per tool server), each with 1 to 16 `code` paths. */
+  declaredPrograms: 64,
   declaredProgramCode: 16,
 });
 
@@ -178,7 +179,8 @@ function readDeclaration(value: unknown): EnforceSnapshot['declaration'] {
   const path = 'config.enforce.declaration';
   const declaration = plainObject(value, path);
   refuseUnknown(declaration, DECLARATION_NAMES, path);
-  const out: Partial<Record<DeclarationName, boolean>> = {};
+  // No prototype: a statement that was not given is not read from `Object.prototype`.
+  const out = Object.create(null) as Partial<Record<DeclarationName, boolean>>;
   for (const name of DECLARATION_NAMES) {
     const statement = read(declaration, name);
     if (statement === undefined) continue;
@@ -200,7 +202,7 @@ function shown(value: string): string {
 }
 
 /**
- * `config.enforce.declaredPrograms` (board decision of 2026-12-16): at most 16 entries of exactly `upstream`, `program`
+ * `config.enforce.declaredPrograms` (board decision of 2026-12-16): at most 64 entries of exactly `upstream`, `program`
  * and `code`; `upstream` a string within the bounds, each upstream named at most once; `program` an absolute path;
  * `code` 1 to 16 absolute paths. Whether each `upstream` names a `config.upstreams` entry is
  * {@link checkDeclaredUpstreams}'s, which reads the snapshot's `upstreams`.
@@ -230,6 +232,27 @@ function member(value: unknown, key: string): unknown {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The IDs of the tool servers a proxy gate starts itself (its stdio upstreams), sorted; undefined without
+ * `config.upstreams` (build and wrap mode). `config` is the startup snapshot. The `declaration` check, the watch line
+ * and the `start` evidence record all read this one list. Only an entry whose own `transport` is `'http'` is left
+ * out: anything else counts as started.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function stdioServers(config: unknown): readonly string[] | undefined {
+  const upstreams = member(config, 'upstreams');
+  if (upstreams === undefined) return undefined;
+  const started = (Array.isArray(upstreams) ? upstreams : [upstreams]).filter((upstream) => member(upstream, 'transport') !== 'http');
+  const ids = started.map((upstream) => member(upstream, 'id'));
+  return Object.freeze(ids.map((id) => (typeof id === 'string' ? id : '')).sort());
+}
+
+/** The statements of `config.enforce.declaration` given as `true`, sorted; none in watch mode. @since v2.0 (Phase 21) */
+export function givenStatements(enforce: Pick<EnforceSnapshot, 'declaration'> | undefined): readonly DeclarationName[] {
+  return Object.freeze(DECLARATION_NAMES.filter((name) => enforce?.declaration?.[name] === true).sort());
 }
 
 /**

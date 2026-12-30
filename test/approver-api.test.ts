@@ -27,7 +27,7 @@ import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
-import type { DeadLetterRefusal } from '../src/approvals/dead-letter.js';
+import type { KnownDeadLetterRefusal } from '../src/approvals/dead-letter.js';
 import type { ApprovalQueue } from '../src/approvals/queue.js';
 import { DEFAULT_APPROVER_RESOURCE } from '../src/approvals/statement.js';
 import type { HoldView } from '../src/approver/hold-view.js';
@@ -825,7 +825,7 @@ describe('routes (ADR-004 decision 10, wire v0)', () => {
 
 describe('CN-2: HTTP statuses (ADR-004 decision 10)', () => {
   it('CN-2: every refusal maps to ADR-004 decision 10\'s status', () => {
-    const expected: Record<DeadLetterRefusal, number> = {
+    const expected: Record<KnownDeadLetterRefusal, number> = {
       not_found: 404,
       self_approval: 403,
       override_required: 403,
@@ -873,7 +873,7 @@ describe('CN-2: HTTP statuses (ADR-004 decision 10)', () => {
       }
     }
     // Each refusal reason, through the decision and action routes.
-    for (const reason of Object.keys(REFUSAL_STATUS) as DeadLetterRefusal[]) {
+    for (const reason of Object.keys(REFUSAL_STATUS) as KnownDeadLetterRefusal[]) {
       const answering = { decide: async () => ({ ok: false, reason }), act: async () => ({ ok: false, reason }) } as unknown as ApprovalQueue;
       for (const route of [routes[2]!, routes[5]!]) {
         const answer = await runRoute(answering, principal, route, {});

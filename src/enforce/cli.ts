@@ -49,8 +49,8 @@ export interface EnforceCheckArgs {
   readonly script?: string;
   readonly upstreamCode?: readonly string[];
   readonly path?: readonly string[];
-  /** The CA file of an HTTP upstream (`caFile`): root's, where `--path` would judge it as private. */
-  readonly ca?: string;
+  /** The CA files of HTTP upstreams (`caFile`): root's, where `--path` would judge them as private. A repeated file is judged once. */
+  readonly ca?: readonly string[];
 }
 
 /** One line of `--json`: `{ "checks": [{ "id", "status", "detail" }] }`. */
@@ -102,7 +102,6 @@ function usageProblem(args: EnforceCheckArgs): string | undefined {
     ['--wrapper', args.wrapper],
     ['--service-file', args.serviceFile],
     ['--script', args.script],
-    ['--ca', args.ca],
   ];
   for (const [flag, value] of singles) {
     const problem = value === undefined ? undefined : pathProblem(flag, value);
@@ -112,9 +111,11 @@ function usageProblem(args: EnforceCheckArgs): string | undefined {
     return `--upstream-code is given at most ${ENFORCE_LIMITS.upstreamCode} times`;
   }
   if ((args.path?.length ?? 0) > ENFORCE_LIMITS.paths) return `--path is given at most ${ENFORCE_LIMITS.paths} times`;
+  if ((args.ca?.length ?? 0) > ENFORCE_LIMITS.upstreamCode) return `--ca is given at most ${ENFORCE_LIMITS.upstreamCode} times`;
   for (const [flag, values] of [
     ['--upstream-code', args.upstreamCode ?? []],
     ['--path', args.path ?? []],
+    ['--ca', args.ca ?? []],
   ] as const) {
     for (const value of values) {
       const problem = pathProblem(flag, value);
@@ -195,7 +196,7 @@ export function runEnforceCheckCommand(args: EnforceCheckArgs, reads: EnforceIo 
   const subject: PathSubject | undefined = account === undefined ? undefined : { uid: account.uid };
   const extraTrusted: readonly TrustedPath[] = [
     ...(args.upstreamCode ?? []).map((path) => ({ path, kind: 'tree' as const })),
-    ...(args.ca === undefined ? [] : [caFilePath(args.ca)]),
+    ...[...new Set((args.ca ?? []).map((path) => posix.normalize(path)))].map(caFilePath),
   ];
   const ran = runEnforceCheck(
     {

@@ -203,7 +203,10 @@ describe('WT-bytes: a watch gate forwards what the same client sends the upstrea
       expect(gated, `every request reached the upstream through the gate (the gate's stderr: ${stderr.join(' | ')})`).toHaveLength(requests.length);
       // The gate is in watch mode, not enforce: the run is the one the example prints its mode line for.
       expect(stderr.some((line) => line.startsWith("e2e-gate: ready: serving stdio as the agent; handle.metrics().copy.mode is 'watch'"))).toBe(true);
-      expect(stderr.filter((line) => line.startsWith('MCPack:') && !line.startsWith('MCPack: watch mode ') && !line.startsWith('MCPack: warning: fsync p99'))).toEqual([]);
+      // The one other line: a watch gate names the tool server it starts itself, once.
+      expect(stderr.filter((line) => line.startsWith('MCPack:') && !line.startsWith('MCPack: watch mode ') && !line.startsWith('MCPack: warning: fsync p99'))).toEqual([
+        "MCPack: this gate starts tool server \"counting\" as the gate's own user: it could read every key and credential, approve calls and change the record.",
+      ]);
 
       for (const [index, request] of requests.entries()) {
         const off = direct[index]!;

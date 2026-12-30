@@ -65,7 +65,7 @@ MCPack: upstream "tracker": secret file for TRACKER_TOKEN (/srv/mcpack-gate/priv
 
 The reasons are `is a symbolic link`, `is not a regular file`, `is readable or writable by group or others (mode <octal>)`, `is not owned by the user running MCPack`, `is over 4,096 bytes`, `holds a NUL or a line break`, `isn't UTF-8` and `can't be read (<code>)`. A name on the launch-sensitive list (`PATH`, `HOME`, `NODE_*`, `LD_*` and the rest, in [enforce mode](enforce-mode.md#launch-sensitive-names)) is refused before any file is read: `MCPack: upstream "tracker": secretFiles can't set NODE_OPTIONS, a launch-sensitive variable; see docs/enforce-mode.md.` A name may not be in both `secretFiles` and `env`. Rotating a credential is a new configuration generation: the configuration's fingerprint includes each file's keyed digest.
 
-**What MCPack trusts about an upstream.** Starting the upstream and asking it to `initialize` and list its tools happen before MCPack can judge what it serves, and with its credentials. In enforce mode MCPack assumes they have no side effect on anything outside the upstream, and can't check that. The gate's own user is the boundary: upstreams of different trust belong behind different gates. How an enforce-mode gate judges what the upstream runs is in [enforce mode](enforce-mode.md#a-proxy-upstreams-launch).
+**What MCPack trusts about an upstream.** Starting the upstream and asking it to `initialize` and list its tools happen before MCPack can judge what it serves, and with its credentials. In enforce mode MCPack assumes they have no side effect on anything outside the upstream, and can't check that. The gate's own user is the boundary: give a stdio server you don't trust like the gate [its own user](enforce-mode.md#the-tool-server-as-its-own-user). How an enforce-mode gate judges what the upstream runs is in [enforce mode](enforce-mode.md#a-proxy-upstreams-launch).
 
 ## The environment: name variables, never values
 
@@ -78,6 +78,14 @@ The upstream gets **`PATH` plus exactly the variables you name in `env`**, copie
 ## How the upstream runs
 
 > A stdio tool server runs as the gate's own OS user. It can read the gate's deployment keys, and read and change its journal. In enforce mode MCPack checks that its code belongs to root, so an agent can't replace it. It doesn't contain a tool server that is malicious, or that an agent can trick into reading or writing files. For that, run the server as its own user and give MCPack its URL ([how](enforce-mode.md#the-tool-server-as-its-own-user)).
+
+So enforce mode starts a tool server only when you confirm that you trust it like MCPack itself: `stdioServersTrustedAsGate: true` in [`config.enforce.declaration`](enforce-mode.md#what-the-check-proves-and-what-it-doesnt). In watch mode MCPack says it at each start, once for each such server:
+
+```
+MCPack: this gate starts tool server "tracker" as the gate's own user: it could read every key and credential, approve calls and change the record.
+```
+
+In both modes the start is [on the record](evidence.md#who-confirmed-what) when the gate has a journal.
 
 - **No shell.** The command starts with `shell: false`, so quoting, globs, `$VARS` and `&&` mean nothing.
 - **stderr is inherited.** The upstream's logs appear wherever MCPack's stderr goes; its stdout carries only MCP. There is no option to change this in this release.
@@ -199,7 +207,7 @@ const { serveStdio } = await createMCPackProxy({
 await serveStdio();
 ```
 
-No `upstreamCode` is needed: MCPack starts no program. For a server on the gate's own machine, [run it as its own user](enforce-mode.md#the-tool-server-as-its-own-user). Enforce mode also tests at each start that the server refuses a missing and a wrong credential ([the login test](enforce-mode.md#the-login-test)). For the manifest's pins, write the manifest with `"tools": []`, then ask the server for them, as the gate's user (the credential file is that user's):
+No `upstreamCode` and no `stdioServersTrustedAsGate` is needed: MCPack starts no program. For a server on the gate's own machine, [run it as its own user](enforce-mode.md#the-tool-server-as-its-own-user). Enforce mode also tests at each start that the server refuses a missing and a wrong credential ([the login test](enforce-mode.md#the-login-test)). For the manifest's pins, write the manifest with `"tools": []`, then ask the server for them, as the gate's user (the credential file is that user's):
 
 ```sh
 sudo -u mcpack-gate /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js manifest pins --upstream billing --url https://mcp.example.com/mcp --header X-Org-Id=acme --bearer /srv/mcpack-gate/private/billing-token
