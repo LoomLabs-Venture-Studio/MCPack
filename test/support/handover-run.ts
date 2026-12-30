@@ -222,7 +222,16 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
     await survivor.request('runsIdle');
     // An outcome a killed copy left open is the sweep's, after the run's deadline.
     if (fault === 'old' || fault === 'newer') await sleep(5_000);
-    const statuses = await Promise.all(holds.map(async (hold) => ({ hold, state: await survivor.request<{ status: string }>('hold', { holdId: hold.holdId }) })));
+    // A run that a killed copy left `executing` ends as `uncertain` once its deadline has passed: wait for that end.
+    const statusOf = async (holdId: string): Promise<{ status: string }> => {
+      const end = performance.now() + 60_000;
+      for (;;) {
+        const state = await survivor.request<{ status: string }>('hold', { holdId });
+        if (state.status !== 'executing' || performance.now() > end) return state;
+        await sleep(100);
+      }
+    };
+    const statuses = await Promise.all(holds.map(async (hold) => ({ hold, state: await statusOf(hold.holdId) })));
     const rolling = (await survivor.request<[string, { buckets: [number, number, number][] }][]>('scan', { prefix: 'rolling/' })).flatMap(([, window]) => window.buckets.map((b) => b[1]));
     const plans = await survivor.request<[string, unknown][]>('scan', { prefix: 'plan/' });
 
@@ -311,8 +320,10 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
         continue;
       }
       check(hold.approved, `the hold of ${hold.amount} could not be approved after the handover`);
-      check(count('seen', hold.amount) === 1, `hold of ${hold.amount} ran ${count('seen', hold.amount)} times`);
       const by = authorized.find((r) => r.holdId === hold.holdId)?.writer ?? 0;
+      // A copy killed between its run's `authorized` record and the tool: the call never left, and nobody can know that.
+      const diedBeforeTheTool = count('seen', hold.amount) === 0 && killed.has(by) && state.status === 'uncertain';
+      check(count('seen', hold.amount) === 1 || diedBeforeTheTool, `hold of ${hold.amount} ran ${count('seen', hold.amount)} times`);
       check(state.status === 'completed' || mayBeUncertain(by, undefined), `hold of ${hold.amount} is ${state.status}, run by writer ${by}`);
     }
     // Usage: every authorized tip and refund is charged once (none of these tools gives its use back), but for a run whose approval came too late.
