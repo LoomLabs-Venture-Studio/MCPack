@@ -343,7 +343,7 @@ describe('configuration fingerprint (FP-1)', () => {
       hooks: {},
       manifest: null,
       // No key to hide a launch spec with: only the upstream label.
-      routes: { upstream: 'local' },
+      routes: [{ upstream: 'local' }],
     });
   });
 });
@@ -368,7 +368,7 @@ describe('configuration fingerprint: the upstream route (FP-3)', () => {
     const input = fingerprintInput(a, a.keys);
     expect(input.routes).toMatch(/^hmac-sha384:content-1:[0-9a-f]{96}$/);
     expect(input.routes).toBe(
-      keyedDigest(a.keys!.content, 'mcpack-fingerprint-route-v1', Buffer.from(canonicalise(routeObject(route.args)), 'utf8')),
+      keyedDigest(a.keys!.content, 'mcpack-fingerprint-route-v1', Buffer.from(canonicalise([routeObject(route.args)]), 'utf8')),
     );
     expect(fingerprintInput(b, b.keys).routes).not.toBe(input.routes);
 
@@ -406,7 +406,7 @@ describe('configuration fingerprint: the upstream route (FP-3)', () => {
     );
     cleanups.push(() => keyless.handle.destroy());
     const input = fingerprintInput(keyless, undefined);
-    expect(input.routes).toEqual({ upstream: 'payments' });
+    expect(input.routes).toEqual([{ upstream: 'payments' }]);
     expect(canonicalise(input)).not.toContain('sk_test_1234');
     expect(keyless.fingerprint).toBe(configFingerprint(keyless, undefined));
   });
@@ -602,10 +602,10 @@ describe('fingerprint: 2 (21A-03)', () => {
         a.keys!.content,
         'mcpack-fingerprint-route-v1',
         Buffer.from(
-          canonicalise({
+          canonicalise([{
             upstream: 'payments', transport: 'stdio', command: route.command, args: route.args, env: route.env, cwd: null,
             environment: env(first), secretFiles: [],
-          }),
+          }]),
           'utf8',
         ),
       ),

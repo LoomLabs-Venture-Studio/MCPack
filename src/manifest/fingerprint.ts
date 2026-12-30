@@ -17,10 +17,10 @@
  * - digests of the role-mapping configuration (roles, `allowAll`,
  *   `defaultRole`, the mapping rules) and of the identity configuration
  *   (trusted issuers, audiences, claim mapping and tenant namespaces);
- * - the upstream route (the command, its arguments, the names and, from
- *   `fingerprint: 2`, the values of the variables it is given, and each
- *   secret file's name, path and keyed digest of its bytes) as an
- *   `hmac-sha384` under the active content key: arguments, values and files
+ * - the route of each upstream, as one list sorted by ID (the command, its
+ *   arguments, the names and, from `fingerprint: 2`, the values of the
+ *   variables it is given, and each secret file's name, path and keyed digest
+ *   of its bytes) as an `hmac-sha384` under the active content key: arguments, values and files
  *   may carry secrets, so they never enter an unkeyed hash and no value is
  *   held. Every copy holds the same keys, so copies still compare equal; a
  *   content-key switch (every copy stopped) changes the fingerprint, and so
@@ -308,15 +308,14 @@ function routeConfig(source: ToolSource, keys: DeploymentKeys, values: ServerVal
 }
 
 /**
- * The route as the fingerprint holds it: an `hmac-sha384` of the canonical
- * route under the active content key; without keys, the upstream label alone.
- * One source keeps its own form, and so its value (docs/contracts.md §13.5);
- * several are the list of theirs, sorted by ID.
+ * The routes as the fingerprint holds them: the list of every source's own
+ * form, sorted by ID, also for one source (docs/contracts.md §13.5), as an
+ * `hmac-sha384` of its canonical JSON under the active content key; without
+ * keys, the list of the upstream labels alone.
  */
 function routesRef(sources: readonly ToolSource[], keys: DeploymentKeys | undefined, options: FingerprintOptions): unknown {
   const forms = [...sources].sort(byUpstream).map((source) => (keys === undefined ? { upstream: source.upstream } : routeConfig(source, keys, valuesOf(source, options))));
-  const form = forms.length === 1 ? forms[0] : forms;
-  return keys === undefined ? form : keyedDigest(keys.content, ROUTE_LABEL, Buffer.from(canonicalise(form), 'utf8'));
+  return keys === undefined ? forms : keyedDigest(keys.content, ROUTE_LABEL, Buffer.from(canonicalise(forms), 'utf8'));
 }
 
 /** A stored call hold, plan hold or plan as the binding reads it: the tools it names and what it was bound to. */

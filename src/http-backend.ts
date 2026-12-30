@@ -64,8 +64,8 @@ function refusal(id: string, text: string): Error {
 const repeatsSecret = (id: string): Error =>
   refusal(id, " repeats MCPack's credential or session ID in its handshake or tool list; MCPack won't use it.");
 
-/** A failure to complete `initialize` and `notifications/initialized` (§2.7). */
-function handshakeFailure(id: string, hasSecrets: boolean, error: unknown): Error {
+/** A failure to complete `initialize` and `notifications/initialized` (§2.7). `entry` is where the configuration has the server. */
+function handshakeFailure(id: string, hasSecrets: boolean, error: unknown, entry = 'config.upstreams[0]'): Error {
   if (error instanceof UpstreamNotSentError) {
     const code = error.code ?? 'error';
     return error.reason === 'untrusted'
@@ -89,7 +89,7 @@ function handshakeFailure(id: string, hasSecrets: boolean, error: unknown): Erro
   if (status !== undefined && status >= 300 && status <= 399) {
     return refusal(
       id,
-      ` answered with a redirect (HTTP ${status}); MCPack doesn't follow redirects. Put the server's final address in config.upstreams[0].url.`,
+      ` answered with a redirect (HTTP ${status}); MCPack doesn't follow redirects. Put the server's final address in ${entry}.url.`,
     );
   }
   // The SDK's own refusal of a version that isn't one of those offered.
@@ -285,6 +285,8 @@ export async function createHttpBackend(
     readonly identity: { readonly name: string; readonly version: string };
     readonly peerMissing: string;
     readonly importClient?: () => Promise<unknown>;
+    /** Where the configuration has this server, for a refusal; default `config.upstreams[0]`. */
+    readonly entry?: string;
     /** Enforce mode, with the operator log: absent in watch mode, where neither the login test nor the address rule runs. */
     readonly enforce?: { readonly log: (line: string) => void };
     /** The operator log for the lines of §7.6; default `console.error`. */
@@ -306,6 +308,7 @@ export async function createHttpBackend(
         identity: opts.identity,
         protocolVersion: HTTP_PROTOCOL_VERSIONS[0]!,
         log: opts.enforce!.log,
+        ...(opts.entry === undefined ? {} : { entry: opts.entry }),
       })
     : undefined;
   /**
@@ -334,6 +337,7 @@ export async function createHttpBackend(
         ...(subject === undefined ? {} : { subject }),
         noTools: `MCPack: no tools found on upstream ${q(id)}.`,
         defaultServerInfo: opts.identity,
+        ...(opts.log === undefined ? {} : { log: opts.log }),
         connectError: (error) => connectError(error, inner.getServerVersion() !== undefined),
         listTools,
       });
@@ -341,7 +345,7 @@ export async function createHttpBackend(
   };
   const first = connect(
     // Once `initialize` is answered the credential has been sent, so a later failure never says nothing was.
-    (error, answered) => handshakeFailure(id, secretHeaders.length > 0, answered && error instanceof UpstreamNotSentError ? new UpstreamUnknownError() : error),
+    (error, answered) => handshakeFailure(id, secretHeaders.length > 0, answered && error instanceof UpstreamNotSentError ? new UpstreamUnknownError() : error, opts.entry),
     (client) => strictToolList(client, id, pageFailure),
     `upstream ${q(id)}`,
   );
