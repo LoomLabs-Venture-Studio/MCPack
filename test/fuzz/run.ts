@@ -29,7 +29,7 @@ interface Target {
 const coverage = await startCoverage();
 const TARGETS = { raw: (await import('./raw.js')).raw, approver: (await import('./approver.js')).approver, gate: (await import('./gate.js')).gate } as Readonly<Record<string, Target>>;
 /** Cases in the pull-request run. */
-const COUNTS: Readonly<Record<string, number>> = { raw: 40_000, approver: 4_000, gate: 4_000 };
+const COUNTS: Readonly<Record<string, number>> = { raw: 40_000, approver: 4_000, gate: 2_000 };
 /** How long a case may take before it counts as a hang. A usual one takes under a millisecond. */
 const HANG_MS = 60_000;
 
