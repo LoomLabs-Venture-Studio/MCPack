@@ -60,7 +60,7 @@ export const LAUNCHER_DETAIL = Object.freeze({
   required: (name: 'PATH' | 'HOME') => `config.enforce.launcher.env doesn't set ${name}`,
   cwd: "the working directory isn't config.enforce.launcher.cwd",
   command: (element: number) => `the command line differs from config.enforce.launcher.command at element ${element}`,
-  option: (option: string) => `Node option ${escapeForDisplay(option)} isn't on the allow-list`,
+  option: (option: string, why?: string) => `Node option ${escapeForDisplay(option)} isn't on the allow-list${why === undefined ? '' : `: ${why}`}`,
   extra: (count: number) => `the environment has ${count} ${count === 1 ? 'name' : 'names'} config.enforce.launcher.env doesn't list`,
   lacks: (count: number) => `the environment lacks ${count} ${count === 1 ? 'name' : 'names'} config.enforce.launcher.env lists`,
   differ: (count: number) => `the environment has ${count} ${count === 1 ? 'value that differs' : 'values that differ'}`,
@@ -116,7 +116,7 @@ export function launcherCheck(input: EnforceCheckInput, io: LauncherIo): Enforce
     if (line[element] !== command[element]) return fail(LAUNCHER_DETAIL.command(element));
   }
   const scan = scanNodeOptions(command, 1);
-  if (scan.kind === 'refused') return fail(LAUNCHER_DETAIL.option(scan.option));
+  if (scan.kind === 'refused') return fail(LAUNCHER_DETAIL.option(scan.option, scan.why));
 
   const extra = Object.keys(facts.env).filter((name) => !Object.hasOwn(launcher.env, name)).length;
   if (extra > 0) return fail(LAUNCHER_DETAIL.extra(extra));

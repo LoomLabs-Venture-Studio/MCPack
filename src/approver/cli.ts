@@ -46,8 +46,9 @@ import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { HOLD_PAGE_MAX, HOLD_STATUSES } from '../approvals/queue.js';
 import type { ApprovalDecisionResponse } from '../approvals/queue.js';
-import type { ApprovalDecisionRequest } from '../approvals/rule-ar.js';
+import type { ApprovalDecisionRequest, KnownApprovalRefusal } from '../approvals/rule-ar.js';
 import { escapeForDisplay } from '../display.js';
+import type { KnownHoldRefusal } from '../holds/hold-store.js';
 import type { HoldStatus } from '../state/store.js';
 import { ApproverClientError, checkSocket, createApproverClient, isBearer, isHoldId, MAX_TOKEN_CHARS } from './client.js';
 import type { ApproverClient } from './client.js';
@@ -144,18 +145,41 @@ const COMMANDS: ReadonlyMap<string, { readonly hold: boolean; readonly options: 
   ['deny', { hold: true, options: ['digest'] }],
 ]);
 
-/** What a refused decision means, for the person at the terminal. */
-const REFUSAL_HINTS: ReadonlyMap<string, string> = new Map([
-  ['not_found', 'the hold is unknown, or not yours to decide'],
-  ['self_approval', 'you asked for this call, and nobody decides on their own'],
-  ['already_decided', 'the hold was already decided'],
-  ['stale_statement', "the hold's statement changed; review it again with show"],
-  ['expired', 'the hold expired'],
-  ['request_key_unavailable', 'try again later; the hold stays pending'],
-  ['caller_check_unavailable', 'try again later; the hold stays pending'],
-  ['engine_unavailable', 'try again later; the hold stays pending'],
-  ['clock_unavailable', "the server's clock went backwards; try again later; the hold stays pending"],
-]);
+/**
+ * Every reason a decision isn't recorded that this version knows, with what it means for the person at the terminal
+ * (undefined where the reason says enough). A reason that isn't here is from a newer gate.
+ */
+const APPROVAL_REFUSALS: Readonly<Record<KnownApprovalRefusal, string | undefined>> = Object.freeze({
+  not_found: 'the hold is unknown, or not yours to decide',
+  self_approval: 'you asked for this call, and nobody decides on their own',
+  already_decided: 'the hold was already decided',
+  stale_statement: "the hold's statement changed; review it again with show",
+  expired: 'the hold expired',
+  attestation_invalid: undefined,
+  attestation_too_large: undefined,
+  record_too_large: undefined,
+  request_key_unavailable: 'try again later; the hold stays pending',
+  caller_check_unavailable: 'try again later; the hold stays pending',
+  engine_unavailable: 'try again later; the hold stays pending',
+  clock_unavailable: "the server's clock went backwards; try again later; the hold stays pending",
+  journal_unavailable: undefined,
+  watch_mode: undefined,
+});
+
+/** Every reason an approved call didn't run that this version knows. */
+const HOLD_REFUSALS: Readonly<Record<KnownHoldRefusal, true>> = Object.freeze({
+  request_unreadable: true,
+  caller_inactive: true,
+  plan_expired: true,
+  policy_changed: true,
+  tool_not_available: true,
+  over_limits: true,
+  rules_changed: true,
+  upstream_changed: true,
+});
+
+/** Whether `value` is one of `known`'s reasons; anything else is a newer gate's, never read as "did not run". */
+const isKnown = (known: object, value: unknown): boolean => typeof value === 'string' && Object.hasOwn(known, value);
 
 const LIBRARY_PREFIX = 'MCPack: ';
 
@@ -249,7 +273,13 @@ function renderView(value: unknown): string[] {
     const decided = record(view.decided);
     lines.push(field('decided', `${text(decided.decision)} by ${text(decided.approverRole)} at ${time(decided.at)}`));
   }
-  if (view.refusal !== undefined) lines.push(field('run refused', text(view.refusal)));
+  if (view.refusal !== undefined) {
+    lines.push(
+      isKnown(HOLD_REFUSALS, view.refusal)
+        ? field('run refused', text(view.refusal))
+        : field('refusal', `${text(view.refusal)} (unknown to this mcpack-approve; read the hold again before deciding)`),
+    );
+  }
   lines.push(field('statement digest', text(view.statementDigest)));
   return lines;
 }
@@ -424,8 +454,15 @@ async function decide(
   });
   if (!answer.ok) {
     const reason = text(answer.reason);
-    const hint = REFUSAL_HINTS.get(answer.reason);
-    return fail(`the ${decision === 'approve' ? 'approval' : 'denial'} was refused: ${reason}${hint === undefined ? '' : ` (${hint})`}; nothing was decided`);
+    const what = decision === 'approve' ? 'approval' : 'denial';
+    if (!isKnown(APPROVAL_REFUSALS, answer.reason)) {
+      return fail(`the ${what} wasn't accepted, for a reason this mcpack-approve doesn't know (${reason}); read the hold again before deciding: mcpack-approve show ${holdId}`);
+    }
+    const hint = APPROVAL_REFUSALS[answer.reason as KnownApprovalRefusal];
+    return fail(`the ${what} was refused: ${reason}${hint === undefined ? '' : ` (${hint})`}; nothing was decided`);
+  }
+  if (answer.refusal !== undefined && !isKnown(HOLD_REFUSALS, answer.refusal)) {
+    return fail(`the answer names a reason this mcpack-approve doesn't know (${text(answer.refusal)}); read the hold again before deciding: mcpack-approve show ${holdId}`);
   }
   if (answer.status === 'refused') {
     return fail(`approved, but the run was refused at its checks (${text(answer.refusal)}); the call will not run`);

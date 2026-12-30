@@ -20,11 +20,12 @@ import { fileKeyProviderPath } from '../keys/file-provider.js';
  * `readEnforceConfig`, which keeps its own frozen copy.
  */
 const DATA_KEYS: readonly string[] = [
+  // First: what `upstreams` copies by its own keys, a later key that shares it takes as copied, never by reference.
+  'upstreams',
   'journal',
   'keys',
   'manifest',
   'enforce',
-  'upstreams',
   'evidence',
   'developerApprover',
   'rulebook',
@@ -36,7 +37,7 @@ const DATA_KEYS: readonly string[] = [
  */
 const BEHAVIOUR_MEMBERS: Readonly<Record<string, readonly string[]>> = { evidence: ['sink'] };
 
-/** Objects with behaviour of their own: kept by reference wherever they stand. */
+/** Objects with behaviour of their own: kept by reference wherever they stand, except inside `config.upstreams`. */
 const BUILT_INS: readonly (abstract new (...args: never[]) => object)[] = [
   Date,
   RegExp,
@@ -86,7 +87,9 @@ function copyBytes(view: ArrayBufferView): Uint8Array {
 /**
  * Copy `value` once. Arrays and objects with own enumerable keys become frozen copies (null prototype for an
  * object), each own key read once through its getter, a Proxy trap or a plain read; a cycle stays a cycle. Anything
- * else is kept as it is. `bytes`: copy byte arrays (key material) instead of keeping them.
+ * else is kept as it is. `bytes`: copy byte arrays (key material) instead of keeping them. `byKeys`: no object is kept
+ * by reference; a `Map`, an `Error` or a byte array is copied by its own keys like any other (`config.upstreams`,
+ * whose entries the check, the watch line, the record and the start must all see alike).
  */
 function copyValue(
   value: unknown,
@@ -96,12 +99,15 @@ function copyValue(
   depth: number,
   keep: readonly string[] = [],
   keepOdd: readonly string[] = [],
+  byKeys = false,
 ): unknown {
   if (typeof value !== 'object' || value === null) return value;
   const known = seen.get(value);
   if (known !== undefined) return known;
-  if (ArrayBuffer.isView(value)) return bytes ? copyBytes(value) : value;
-  if (BUILT_INS.some((builtIn) => value instanceof builtIn)) return value;
+  if (!byKeys) {
+    if (ArrayBuffer.isView(value)) return bytes ? copyBytes(value) : value;
+    if (BUILT_INS.some((builtIn) => value instanceof builtIn)) return value;
+  }
   if (depth > MAX_DEPTH) throw new Error(`MCPack: ${label} is nested too deeply.`);
   if (Array.isArray(value)) {
     const length = readOnce(value, 'length', `${label}.length`) as number;
@@ -109,7 +115,8 @@ function copyValue(
     seen.set(value, copy);
     for (const key of ownKeysOnce(value, label)) {
       if (!INDEX.test(key) || Number(key) >= length) continue;
-      copy[Number(key)] = copyValue(readOnce(value, key, `${label}[${key}]`), `${label}[${key}]`, bytes, seen, depth + 1);
+      const at = `${label}[${key}]`;
+      copy[Number(key)] = copyValue(readOnce(value, key, at), at, bytes, seen, depth + 1, [], [], byKeys);
     }
     return Object.freeze(copy);
   }
@@ -120,7 +127,7 @@ function copyValue(
     copy[key] =
       keep.includes(key) || (keepOdd.includes(key) && isOdd(member, keyLabel(label, key)))
         ? member
-        : copyValue(member, keyLabel(label, key), bytes, seen, depth + 1);
+        : copyValue(member, keyLabel(label, key), bytes, seen, depth + 1, [], [], byKeys);
   }
   return Object.freeze(copy);
 }
@@ -149,21 +156,23 @@ function isOdd(value: unknown, label: string): boolean {
 /** The members of an upstream entry that are kept as given when they are no plain object, so their check can refuse them. */
 const UPSTREAM_KEPT_ODD: readonly string[] = ['headers', 'secretHeaders', 'secretFiles'];
 
-/** `config.upstreams` copied as {@link copyValue} copies it, with every refusal stopping at its entry. */
+/**
+ * `config.upstreams` copied as {@link copyValue} copies it, with nothing kept by reference but the members of
+ * {@link UPSTREAM_KEPT_ODD}, and every refusal stopping at its entry.
+ */
 function copyUpstreams(value: unknown, seen: Map<object, unknown>): unknown {
   const label = 'config.upstreams';
-  if (!unnamed(label, () => Array.isArray(value))) return unnamed(label, () => copyValue(value, label, false, seen, 0));
+  if (!unnamed(label, () => Array.isArray(value))) {
+    return unnamed(label, () => copyValue(value, label, false, seen, 0, [], [], true));
+  }
   const list = value as unknown[];
-  // Already copied under an earlier key: not read again.
-  const known = seen.get(list);
-  if (known !== undefined) return known;
   const length = unnamed(label, () => list.length);
   const copy = new Array<unknown>(length);
   seen.set(list, copy);
   for (const key of unnamed(label, () => Object.keys(list))) {
     if (!INDEX.test(key) || Number(key) >= length) continue;
     const at = `${label}[${key}]`;
-    copy[Number(key)] = unnamed(at, () => copyValue(list[Number(key)], at, false, seen, 1, [], UPSTREAM_KEPT_ODD));
+    copy[Number(key)] = unnamed(at, () => copyValue(list[Number(key)], at, false, seen, 1, [], UPSTREAM_KEPT_ODD, true));
   }
   return Object.freeze(copy);
 }

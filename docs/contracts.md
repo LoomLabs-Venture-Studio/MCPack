@@ -933,7 +933,7 @@ interface ToolRule {
 - **One active token per stdio connection.** A second live call whose token (of the same type and value) is still relaying on that connection isn't relayed. Over HTTP each request has its own server instance, so the rule has nothing to judge.
 - **Lifetime:** from dispatch until the call settles (result, abort, the caller's cancellation, the connection's close); then later notifications are dropped.
 - **Bounds,** per copy. Per notification: `progress` and `total` finite and at least 0 (a notification whose `total` isn't is dropped whole), `progress` increasing, `message` dropped in 2.0 and the notification's own `_meta` dropped. Per call: 10 a second (a burst of 10), 1,000 in all, 32 sends handed to the transport and not yet done (newer ones are dropped). Per principal (`quotaKey`): 16 calls relaying at once (a seventeenth gets no slot) and 50 notifications a second. A failed send (a closed stream, a client that took a plain JSON response) is dropped quietly.
-- **A known limit:** a shared upstream sees every inner token on its connection, so a misbehaving one can send numbers for another of its calls. The relay carries numbers only. Put upstreams of different trust behind different gates.
+- **A known limit:** a shared upstream sees every inner token on its connection, so a misbehaving one can send numbers for another of its calls. The relay carries numbers only. Each server has its own connection, so it can't send progress for another's call. A server MCPack starts runs as the gate's user: see §13.4.
 - **Not relayed:** a run on approval, a re-dispatch, a held call, a check-back and a refusal. No evidence is written per notification.
 
 **What a result's `_meta` loses [PUBLIC, STABLE].** On every path (a live call, a run on approval, a reconcile's kept result, a held call's stored result at its check-back), in both modes and all three modes of serving, the result passed back loses these keys from its own `_meta`, from each content part's `_meta` and from each embedded resource's `_meta` (`resource._meta`):
@@ -1044,6 +1044,8 @@ export interface PlanContext {
 
 A call the rulebook or the engine holds is sealed and stored; a person decides it through the approver API (§7) or `handle.approvals`; on approval MCPack runs it itself, at most once, after re-checking the plan, the rules and the caller's status. A run whose outcome is unknown becomes a dead letter that only an operator settles. The behaviour is ADR-003's (§5); the types are exported from `@llvs/mcpack` and described in [docs/approvals.md](approvals.md).
 
+**The refusal lists are open.** `HoldRefusal`, `ApprovalRefusal`, `DeadLetterRefusal` and `ExecutionErrorClass` may get values in a later 2.x. A reader that meets one it doesn't know reads the hold again before deciding anything. An unknown value never means that the call did not run.
+
 ### 6.1 The public views
 
 - **`HoldView`** is what an approval screen shows; **`DeadLetterView`** what an operator sees; **`PlanView`** what an engine sees of a plan (§5).
@@ -1060,9 +1062,9 @@ A run's tool may answer after its execution was marked `uncertain` (its own hand
 
 **What is no answer.** A handler timeout and a lost reply are not results, and the rules below drop them. MCPack's own failures are never recorded as the tool's answer:
 - **Its own abort.** At a handler timeout, wrap and proxy mode cancel the request upstream. In build mode, a handler that throws exactly `ctx.signal.reason`, the gate's own abort, gives no answer; an error of its own is still its answer.
-- **A lost connection** (wrap and proxy mode): the wrapped server closes, the proxy upstream exits, or a call is made after the connection is gone. A run on approval that loses its connection before its timeout becomes a dead letter with `errorClass` `lost_reply` and nothing stored; a `sideEffects: 'none'` tool's run fails.
+- **A lost connection** (wrap and proxy mode): the wrapped server closes, or the proxy upstream exits during the call. A call made after a stdio upstream has gone is never sent (below). A run on approval that loses its connection before its timeout becomes a dead letter with `errorClass` `lost_reply` and nothing stored; a `sideEffects: 'none'` tool's run fails.
 - **An HTTP status** (HTTP upstreams): the tool server answered the call with an HTTP refusal, or with nothing usable. MCPack can't prove that nothing happened, so it is a lost reply too, for every status. The execution's `httpStatus` keeps the status for the operator; the server's text is dropped.
-- **Never sent** (HTTP upstreams): MCPack couldn't reach or verify the tool server, or couldn't open a session with it, so the call never left the gate. That is certain, and settled on its own (below).
+- **Never sent** (proxy mode): MCPack couldn't reach or verify the tool server, or couldn't open a session with it, so the call never left the gate. That is certain, and settled on its own (below).
 - **What the upstream sent itself is its answer,** as a build-mode handler's own throw is: a JSON-RPC error, an `isError` result, or a result that isn't valid.
 
 **A run that was never sent.** Its execution is `failed` with `notSent: true`, whatever the tool's `sideEffects`, and its own usage is released in the same batch; there is no dead letter for it. The same goes for a run whose start batch reached the disk after its decision was answered `journal_unavailable`: it is never started, on any upstream (2026-12-28; PR #52). The hold follows its **deciding execution**, the last one without `notSent`. "The hold's latest execution" means that one everywhere below, and for `redispatch`.
@@ -1311,11 +1313,11 @@ export const CALLER_PHASES = ['authorized', 'completed', 'denied', 'held', 'unce
 export type CallerEvidencePhase = typeof CALLER_PHASES[number];
 
 /** Phases of a gate record: about the gate, with no caller. */
-export const GATE_PHASES = ['checkpoint', 'gap', 'alarm_gap', 'clock'] as const;
+export const GATE_PHASES = ['checkpoint', 'gap', 'alarm_gap', 'clock', 'start'] as const;
 
 export type GateEvidencePhase = typeof GATE_PHASES[number];
 
-/** Both lists, 13 values. `'clock'` was a Phase 18 addition. */
+/** Both lists, 14 values. `'clock'` was a Phase 18 addition, `'start'` a Phase 21 one. */
 export type EvidencePhase = CallerEvidencePhase | GateEvidencePhase;
 
 /**
@@ -1339,6 +1341,25 @@ export interface ClockEvidence {
   readonly expiredAtReset?: number;
 }
 
+/**
+ * What a `'start'` evidence record carries: a proxy gate's copy started, which tool servers MCPack started itself,
+ * and what the operator confirmed. It holds until the deployment's next `'start'` record. IDs and names only: no
+ * address, path or credential.
+ */
+export interface StartEvidence {
+  readonly mode: GateMode;
+  /** The manifest's `deployment.generation`; null without a manifest. */
+  readonly generation: number | null;
+  /** The IDs of the tool servers this copy started, which run as the gate's own user, sorted; empty when it started none. */
+  readonly stdioServers: readonly string[];
+  /**
+   * The statements of `config.enforce.declaration` the operator gave as `true`, sorted; empty in watch mode.
+   * `stdioServersTrustedAsGate` is the confirmation for `stdioServers`. An open set: readers ignore a name they
+   * don't know.
+   */
+  readonly declaration: readonly string[];
+}
+
 /** Fields every evidence record has. */
 export interface EvidenceBase {
   readonly v: 0;
@@ -1347,7 +1368,7 @@ export interface EvidenceBase {
   /** The gate's time, whole ms since the epoch. */
   readonly ts: number;
   readonly phase: EvidencePhase;
-  /** `dec_…` for calls; a plan, hold, `clk_`, `gap_` or `cp_` ID for others. */
+  /** `dec_…` for calls; a plan, hold, `clk_`, `gap_`, `cp_` or `wr_` ID for others. */
   readonly decisionId: string;
   /** The rulebook in force. */
   readonly policyHash: Digest;
@@ -1497,6 +1518,11 @@ export type GateEvidenceRecord = EvidenceBase &
         readonly phase: 'clock';
         readonly clock: ClockEvidence;
       }
+    | {
+        /** Proxy mode: a copy started. In one batch with the copy's `writer` record in the journal, whose `writerId` is the `decisionId`. */
+        readonly phase: 'start';
+        readonly start: StartEvidence;
+      }
   );
 
 /** Every evidence record this version knows: a caller record or a gate record. Sinks receive these objects exactly, and those of a later version's phases (`EvidenceWireRecord`). */
@@ -1526,6 +1552,14 @@ export type EvidenceWireRecord = EvidenceRecord | UnknownPhaseRecord;
 export function isKnownEvidenceRecord(record: EvidenceWireRecord): record is EvidenceRecord;
 ```
 
+**The `start` record** (Phase 21D). In proxy mode each start of a copy with a journal writes one, in the same batch as the copy's `writer` record: neither is ever there without the other.
+
+- **What it says:** from when (`ts`), which tool servers this copy started as the gate's own user (`stdioServers`), and which statements the operator gave (`declaration`; `stdioServersTrustedAsGate` is the confirmation for those servers, §13.4). The deployment's next `start` record says what holds from then on. A deployment that leaves proxy mode writes no further one, so its last record stays the last. It has IDs and names only, never an address, a path or a credential.
+- **When:** every proxy start, also one that starts no server (`stdioServers` is `[]`), so a reader sees a confirmation end while the deployment stays in proxy mode. In watch mode `declaration` is `[]`. A start that changes a key writes it with its late `writer` record, after the switch's `checkpoint`. Build and wrap mode start no server and write none.
+- **If it can't be written, the copy doesn't start.** The tool servers are started before the journal is opened, so a start refused in between leaves no record. A start whose flush failed is refused too, though its record may be in the file, and its server ran.
+- **Only the journal writes it:** no caller's batch may carry the phase. Analytics ignore it, and so do the counts in a damaged journal's discard list.
+- **What it can't do.** A hostile server that runs as the gate's user can change the journal. It can't change what a sink or a checkpoint store elsewhere already has.
+
 **What `argHash` covers.** Every `argHash` is a keyed hash under the content key, but not every one hashes the same input. Three forms are in use, and two records' `argHash` values are comparable only when they are of the same form:
 
 | Form | What it hashes | The records that carry it |
@@ -1553,7 +1587,7 @@ The rules for those late results are §6.3.
 
 **A direct call with no answer.** A direct call of a tool with a rulebook entry that ends with no answer of the tool's own (§6.3, "What is no answer") is never recorded as answered. A tool with side effects gets an `uncertain` record, its usage stays reserved, and a retry of the operation gets the uncertain answer and runs nothing: `quota.uncertain_timeout` at its handler timeout, and `quota.uncertain_error` for a lost connection or a caller's cancellation the tool didn't answer (in wrap and proxy mode, or a build-mode handler rethrowing the abort). A `sideEffects: 'none'` tool's call is denied on its `completed` record and its usage released (`quota.failed_timeout`, `quota.failed_error`). A call an HTTP upstream answered with an HTTP status is recorded the same way. A cancellation before dispatch is recorded the same way, because MCPack can't tell it from a request in flight.
 
-**A call that was never sent** (HTTP upstreams; §6.3). `call.not_sent` among a record's rules is what says so, and MCPack writes it for no other reason. A run whose start landed too late (§6.3) has it on any upstream, with `journal.durable_timeout` as one more rule, at no fixed place in the list (2026-12-28; PR #52). None of these records has `toolError`.
+**A call that was never sent** (proxy mode; §6.3). `call.not_sent` among a record's rules is what says so, and MCPack writes it for no other reason. A run whose start landed too late (§6.3) has it on any upstream, with `journal.durable_timeout` as one more rule, at no fixed place in the list (2026-12-28; PR #52). None of these records has `toolError`.
 - **A direct call with a rulebook entry:** `completed`, `deny`, with `quota.failed_not_sent` and `call.not_sent`. Its usage is released, whatever the tool's `sideEffects`.
 - **A later attempt of an uncertain operation:** `uncertain`, `allow`, with `quota.uncertain_error` and `call.not_sent`. An earlier attempt may have been sent, so the usage stays reserved.
 - **A run on approval:** `completed`, `allow`, with `hold.failed` and `call.not_sent`.
@@ -1893,9 +1927,51 @@ Unknown configuration keys are refused at startup.
 
 ### 13.1 `handle.metrics()` **[PUBLIC, STABLE]**
 
-`MCPackMetrics` (`v: 1`) is one copy's counts and timings. Readers ignore fields they don't know. Two fields were added in Phase 20, and `upstream` in Phase 21; `v` stays `1`:
+`MCPackMetrics` (`v: 1`) is one copy's counts and timings. Readers ignore fields they don't know. Two fields were added in Phase 20, and `upstreams` in Phase 21; `v` stays `1`:
 
-`upstream` is `null` except for a proxy gate with an HTTP upstream. There it holds counts since this copy started: `answered` (calls with the tool's own answer, a withheld one included), `refused` (an HTTP status from 400 to 499), `notSent`, `unknown` (every other call without an answer), `sessions` (opened, the first included) and `withheld` (messages that repeated a credential or the session ID). The first four count each `tools/call` once; a call the gate cancelled is `unknown` if it was sent and `notSent` if not.
+`upstreams` holds each tool server of a proxy gate, stdio and HTTP, under its ID:
+
+<!-- contract: MCPackMetrics members: upstreams -->
+```ts
+interface MCPackMetrics {
+  /**
+   * Proxy mode: each tool server under its ID; `{}` without one. Look an ID up with `Object.hasOwn`. Counts since this
+   * copy started; `answered`, `refused`, `notSent` and `unknown` count `tools/call` requests, each once.
+   * @since v2.0 (Phase 21)
+   */
+  readonly upstreams: Readonly<
+    Record<
+      string,
+      {
+        readonly transport: 'stdio' | 'http';
+        /**
+         * An open union: readers ignore a value they don't know. `exited` (stdio): it exited or no longer takes calls, and
+         * stays so until a restart. `unreachable` (HTTP): what MCPack last sent couldn't be delivered, or no session could
+         * be opened; the next call tries again, and `state` can stay so until a call sent after that has ended. `changed`
+         * (HTTP): it lists other tools than at startup; no call is sent until a restart. A server that refuses MCPack's
+         * credential is `serving`, also while a session is opened: `refused` counts calls answered with a status from 400
+         * to 499, and calls that found no session are `notSent`.
+         */
+        readonly state: 'serving' | 'unreachable' | 'changed' | 'exited' | (string & {});
+        /** Calls with the tool's own answer, an error or a withheld one included. */
+        readonly answered: number;
+        /** HTTP: calls answered with a status from 400 to 499. Always 0 for stdio. */
+        readonly refused: number;
+        /** Calls that never left the gate. HTTP: also one the gate cancelled before it was sent. Stdio: the calls made after the server had gone. */
+        readonly notSent: number;
+        /** Every other call: it may have run. Stdio: also every call the gate cancelled or timed out. */
+        readonly unknown: number;
+        /** HTTP: sessions opened, the first included. Always 0 for stdio. */
+        readonly sessions: number;
+        /** HTTP: messages that repeated a credential or the session ID. Always 0 for stdio. */
+        readonly withheld: number;
+      }
+    >
+  >;
+}
+```
+
+For an HTTP upstream a call the gate cancelled is `unknown` if it was sent and `notSent` if not. For a stdio upstream such a call is always `unknown`, as its evidence record says.
 
 <!-- contract: MCPackMetrics members: clock.recordsLost duties -->
 ```ts
@@ -2048,9 +2124,19 @@ MCPack: config.mode is gone in 2.0: give config.enforce to enforce; without it, 
 |---|---|
 | `launcher` | How the gate is started: a root-controlled chain fixes the working directory, environment and command line before Node runs, and the gate compares what it sees with these fields. `wrapper` (absolute, root-owned), `serviceFile` (optional), `cwd`, `command` (`[process.execPath, ...process.execArgv, ...process.argv.slice(1)]`, element by element) and `env` (every variable the launcher sets, with its exact value; `PATH` and `HOME` required) |
 | `paths` | At most 64 more paths the gate's user must own with no group or other access |
-| `upstreamCode` | Proxy mode, required there for a stdio upstream: the root-owned code the upstream runs, 1 to 16 paths. A directory is walked as a code tree; a file names a program |
-| `declaredPrograms` | Proxy mode: programs the operator vouches for (an interpreter such as Perl or Python, or any program that isn't this machine's own native executable), at most one entry per upstream and 16 in all: `{ upstream, program, code }`. For an upstream named here the `upstream` check skips its refused list, its identification of the program's form and Node's option allow-list, and reports `declared`, not `pass`. The rest still applies, and MCPack doesn't learn the program's search path or loader variables: the protection is only as good as `code`. An upstream reached by URL can't be named here |
-| `declaration` | What the check can't see, in the operator's words; every statement `true`: `noAgentRunsAsGateUser`, `agentCannotBecomeGateUser`, `startedOnlyThroughLauncher`, `toolsCannotActAsGateUser`, `approvalsFromElsewhere`, and, on WSL, `windowsSideTrusted` |
+| `upstreamCode` | Proxy mode, required there for a stdio upstream: the root-owned code the upstreams run, 1 to 64 paths. A directory is walked as a code tree; a file names a program |
+| `declaredPrograms` | Proxy mode: programs the operator vouches for (an interpreter such as Perl or Python, or any program that isn't this machine's own native executable), at most one entry per upstream and 64 in all: `{ upstream, program, code }`. For an upstream named here the `upstream` check skips its refused list, its identification of the program's form and Node's option allow-list, and reports `declared`, not `pass`. The rest still applies, and MCPack doesn't learn the program's search path or loader variables: the protection is only as good as `code`. An upstream reached by URL can't be named here |
+| `declaration` | What the check can't see, in the operator's words; every statement `true`: `noAgentRunsAsGateUser`, `agentCannotBecomeGateUser`, `startedOnlyThroughLauncher`, `toolsCannotActAsGateUser`, `approvalsFromElsewhere`; for a gate that starts a tool server itself (a stdio upstream), one or more, `stdioServersTrustedAsGate`; and, on WSL, `windowsSideTrusted` |
+
+**Node options.** `launcher.command`, and a Node upstream's command, may give Node only the options in [enforce mode's list](enforce-mode.md#nodes-option-allow-list). `--disable-sigusr1` is on it where Node has it (22.14.0 and later in the 22 line, 23.7.0 and later); on an earlier Node it is refused, with a text that says so (for an upstream's command; the gate's own command doesn't get that far, because such a Node itself refuses to start). It stops Node opening its debugger when the process gets `SIGUSR1`, which another process of the same user can send. It does not contain a hostile server.
+
+**`mcpack enforce check --ca <file>`** may be given once for each remote server's CA file. Each file is judged, and `owner` and `mode` each name the first one that fails; a file named twice is judged once.
+
+**`stdioServersTrustedAsGate`** (Phase 21D) says that the operator trusts every tool server MCPack starts itself like MCPack. Such a server runs as the gate's user: it could read every key and credential, approve calls and change the record, and no setting of MCPack's prevents it. Without the statement the `declaration` check fails and names the servers, before a credential file is read and before anything is started. The two ways out are the server's HTTPS address and [its own user](enforce-mode.md#the-tool-server-as-its-own-user). Given without such a server, it is accepted and says nothing. In watch mode one startup line for each such server says it instead [DOCUMENTED]:
+
+```
+MCPack: this gate starts tool server "files" as the gate's own user: it could read every key and credential, approve calls and change the record.
+```
 
 **The checks.** Eleven, run in this order, each with a status of `pass`, `fail`, `declared` or `unreadable`: `root`, `privileges`, `ancestor_user`, `owner`, `mode`, `launcher`, `upstream`, `sudo`, `wsl`, `developer_approver`, `declaration`. The set of IDs is open: a reader ignores an ID it doesn't know. `upstream` is also `declared`, never `pass`, for an upstream MCPack reaches by URL: it can't see what the server runs. `declared` and `unreadable` are not failures; an `unreadable` `sudo` or `ancestor_user` is covered by the declaration. `wsl` is `declared` on WSL when `windowsSideTrusted` is `true`, and fails on WSL without it (so `mcpack enforce check`, which reads no declaration, fails there). The gate runs the check in both modes for a gated deployment; in watch mode a failure blocks nothing.
 
@@ -2064,9 +2150,9 @@ MCPack: watch mode (config.enforce isn't given): this copy records what enforce 
 
 `Tamper alarm:` is `remote`, `local (not off-machine)` or `none`. A detail is fixed text from the check; its paths are display-escaped, and no secret and no environment value is in one.
 
-**Where else it shows.** `handle.metrics().copy.mode` and `.copy.enforcement` (§13.1), and the journal's `writer` record, which carries the copy's `mode` and `enforcement { checked, failed }` (the IDs only, at most 16). A writer record written before Phase 21 has no `enforcement` and is still read. `mcpack journal verify` prints one `writer:` line per writer record, and a `writers` key in `--json`, additively.
+**Where else it shows.** `handle.metrics().copy.mode` and `.copy.enforcement` (§13.1), and the journal's `writer` record, which carries the copy's `mode` and `enforcement { checked, failed }` (the IDs only, at most 16). In proxy mode also the `start` evidence record (§9.1), which reaches the sink: the tool servers the copy started and the statements given. A writer record written before Phase 21 has no `enforcement` and is still read. `mcpack journal verify` prints one `writer:` line per writer record, and a `writers` key in `--json`, additively.
 
-**`mcpack enforce check`** is a dry run of the file and account checks for one gate user, to run before the first start. It runs the checks that need no running gate (`root`, `privileges`, `owner`, `mode`, `sudo`, `wsl`) and prints the five it can't run (`ancestor_user`, `launcher`, `upstream`, `developer_approver`, `declaration`) as `not run here`, a word only this command prints. **Exit codes** are the shared set (§13.3): 0 no check it ran failed, 1 a check failed (an unreadable path included), 2 usage error, 4 I/O error. Exit 0 still lists every `unreadable`, `declared` and `not run here` item, so a clean exit never reads as "everything verified". `--json` prints `{ "checks": [{ "id", "status", "detail" }] }`; the output text is [DOCUMENTED], and a stable machine interface is not promised in 2.0. `--policy-root <dir>` reads `sudoers`, `doas.conf` and `nsswitch.conf` from `<dir>/etc/`, and must name an existing directory. `--ca <file>` judges a remote upstream's `caFile`: root's, like every directory above it, and not a link.
+**`mcpack enforce check`** is a dry run of the file and account checks for one gate user, to run before the first start. It runs the checks that need no running gate (`root`, `privileges`, `owner`, `mode`, `sudo`, `wsl`) and prints the five it can't run (`ancestor_user`, `launcher`, `upstream`, `developer_approver`, `declaration`) as `not run here`, a word only this command prints. **Exit codes** are the shared set (§13.3): 0 no check it ran failed, 1 a check failed (an unreadable path included), 2 usage error, 4 I/O error. Exit 0 still lists every `unreadable`, `declared` and `not run here` item, so a clean exit never reads as "everything verified". `--json` prints `{ "checks": [{ "id", "status", "detail" }] }`; the output text is [DOCUMENTED], and a stable machine interface is not promised in 2.0. `--policy-root <dir>` reads `sudoers`, `doas.conf` and `nsswitch.conf` from `<dir>/etc/`, and must name an existing directory. `--ca <file>` judges a remote upstream's `caFile`: root's, like every directory above it, and not a link; it may be given once for each server.
 
 ### 13.5 The mode across copies and generations **[PUBLIC, STABLE]**
 

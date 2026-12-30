@@ -59,6 +59,7 @@ const MOVED = [
   'GateEvidencePhase',
   'EvidencePhase',
   'ClockEvidence',
+  'StartEvidence',
   'EvidenceBase',
   'ToolRef',
   'WouldBeStage',

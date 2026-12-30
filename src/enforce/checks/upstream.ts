@@ -85,7 +85,8 @@ export const UPSTREAM_DETAIL = Object.freeze({
   notNamed: (id: string, command: string) => `upstream "${id}" runs ${command}, which config.enforce.upstreamCode doesn't name itself`,
   refused: (id: string, command: string) =>
     `upstream "${id}" runs ${command}, an interpreter, launcher or process wrapper MCPack refuses in enforce mode`,
-  option: (id: string, option: string) => `upstream "${id}": Node option ${option} isn't on the allow-list`,
+  option: (id: string, option: string, why?: string) =>
+    `upstream "${id}": Node option ${option} isn't on the allow-list${why === undefined ? '' : `: ${why}`}`,
   entry: (id: string, path: string) => `upstream "${id}": its entry point ${path} isn't inside config.enforce.upstreamCode`,
   argument: (id: string, path: string, uid: number) => `upstream "${id}": its argument ${path} belongs to user ${uid}`,
   // A missing argument whose nearest existing directory is another user's (the draft's amendments of 2026-12-22, text 1).
@@ -302,7 +303,7 @@ class LaunchJudge {
     // The selected Node's own global folder, whether or not it is the gate's (§1.3).
     this.trusted.push({ path: posix.join(posix.resolve(program.physical, '..', '..'), 'lib', 'node'), kind: 'tree', optional: true });
     const scan = scanNodeOptions(args, 0);
-    if (scan.kind === 'refused') return UPSTREAM_DETAIL.option(id, escapeForDisplay(scan.option));
+    if (scan.kind === 'refused') return UPSTREAM_DETAIL.option(id, escapeForDisplay(scan.option), scan.why);
     if (scan.kind === 'none') return UPSTREAM_DETAIL.entry(id, NO_ENTRY_POINT);
     // As Node resolves its entry point: against its working directory (`path.resolve`), then through every link.
     const configured = args[scan.index] as string;

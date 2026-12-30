@@ -60,6 +60,7 @@ const declaration = {
   startedOnlyThroughLauncher: true,
   toolsCannotActAsGateUser: true,
   approvalsFromElsewhere: true,
+  stdioServersTrustedAsGate: true,
   ...(deployment.windowsSideTrusted === true ? { windowsSideTrusted: true } : {}),
 };
 

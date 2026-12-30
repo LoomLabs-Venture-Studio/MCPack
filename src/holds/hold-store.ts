@@ -329,8 +329,15 @@ export function alternatesOf(
   return record.v === 2 || rule?.hold?.approverRole === record.approverRole ? record.alsoApprovedBy : [];
 }
 
-/** Why a run's outcome is unknown (ADR-004 `ExecutionErrorClass`); coarse, never upstream text. */
-export type ExecutionErrorClass = 'handler_timeout' | 'lost_reply' | 'copy_died' | 'switch' | 'tool_error';
+/** The values of {@link ExecutionErrorClass} this version writes: MCPack's own code uses this closed list. */
+export type KnownExecutionErrorClass = 'handler_timeout' | 'lost_reply' | 'copy_died' | 'switch' | 'tool_error';
+
+/**
+ * Why a run's outcome is unknown (ADR-004 `ExecutionErrorClass`); coarse, never upstream text. An open union: a later version may add a value.
+ * A reader that meets one it doesn't know reads the hold again before deciding anything; an unknown value never means
+ * that the call did not run (docs/contracts.md §6).
+ */
+export type ExecutionErrorClass = KnownExecutionErrorClass | (string & {});
 
 /**
  * One run of a call hold as stored (ADR-004 `ExecutionRecord`, which is the
@@ -351,7 +358,7 @@ export interface StoredExecution {
   readonly outcome: 'running' | 'completed' | 'failed' | 'uncertain' | 'settled_done' | 'settled_not_done';
   readonly errorClass?: ExecutionErrorClass;
   readonly finishedAt?: number;
-  /** An HTTP upstream's run that never left the gate (21B contracts draft 3.4), always `failed`; absent on every other run and on older records. */
+  /** A proxy upstream's run that never left the gate (21B contracts draft 3.4), always `failed`; absent on every other run and on older records. */
   readonly notSent?: true;
   /** The HTTP status the tool server answered with instead of a result. */
   readonly httpStatus?: number;
@@ -389,8 +396,8 @@ export interface RecordedDecision {
   readonly at: number;
 }
 
-/** Why an approved call did not run (ADR-004 `HoldRefusal`). */
-export type HoldRefusal =
+/** The values of {@link HoldRefusal} this version writes: MCPack's own code uses this closed list. */
+export type KnownHoldRefusal =
   | 'request_unreadable'
   | 'caller_inactive'
   | 'plan_expired'
@@ -400,6 +407,13 @@ export type HoldRefusal =
   | 'rules_changed'
   /** The tool server the hold was made for, or MCPack's access to it, has changed (21B draft §5.5). Also on an `expired` hold. */
   | 'upstream_changed';
+
+/**
+ * Why an approved call did not run (ADR-004 `HoldRefusal`). An open union: a later version may add a value.
+ * A reader that meets one it doesn't know reads the hold again before deciding anything; an unknown value never means
+ * that the call did not run (docs/contracts.md §6).
+ */
+export type HoldRefusal = KnownHoldRefusal | (string & {});
 
 /** Why a startup ends a hold or plan nobody decided (`./legacy.ts`). @since v2.0 (Phase 21) */
 export type EndReason = 'legacy' | 'upstream_changed';
@@ -872,7 +886,7 @@ export interface ExecutionSettlement {
   readonly holdId: string;
   readonly executionId: string;
   readonly outcome: 'completed' | 'failed' | 'uncertain';
-  readonly errorClass?: ExecutionErrorClass;
+  readonly errorClass?: KnownExecutionErrorClass;
   readonly result?: CallToolResult;
   readonly decisionId: string;
   /** A result after the execution was marked uncertain. */

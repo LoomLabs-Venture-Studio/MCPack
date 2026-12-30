@@ -1,17 +1,19 @@
-import { connectClientBackend, listAllTools, loadClientClass, ownKeysOnce, readOnce } from './backend.js';
-import type { ClientBackend } from './backend.js';
+import { connectClientBackend, listAllTools, loadClientClass, ownKeysOnce, readOnce, stoppedFailure } from './backend.js';
+import type { ClientBackend, ToolBackend } from './backend.js';
 import { hasLoneSurrogate } from './canonical.js';
 import { escapeForDisplay } from './display.js';
 import { has, isPlain, kindOf, readHttpUpstream, readHttpUpstreamFiles, readUpstreamId, secretValue } from './http-upstream.js';
 import type { HttpUpstream } from './http-upstream.js';
 import { createHttpBackend } from './http-backend.js';
 import { remoteServerLine } from './http-login.js';
-import { modeOf } from './enforce/config.js';
+import { modeOf, stdioServers } from './enforce/config.js';
 import { launchSensitive } from './enforce/names.js';
+import { stdioServerLine } from './enforce/report.js';
 import { checkedFileReason, readCheckedFile } from './keys/file-provider.js';
 import type { SecretFileInput } from './manifest/fingerprint.js';
 import { PROXY_CONFIG_KEYS, assemble, checkAtStartup, servingSurface, snapshotForStartup, startAssembled } from './serve.js';
 import type { AssembleInternals } from './serve.js';
+import { StdioMonitor } from './stdio-monitor.js';
 import { UpstreamStartError, UpstreamStdioTransport } from './transport/upstream-stdio.js';
 import type { UpstreamStdioOptions } from './transport/upstream-stdio.js';
 import type { MCPackConfig, MCPackProxyConfig, MCPackServer } from './types.js';
@@ -354,6 +356,8 @@ export interface ProxyBackend extends ClientBackend {
   readonly forwardedEnv: Readonly<Record<string, string>>;
   /** @internal The child's transport, for tests (its `pid`). */
   readonly transport: UpstreamStdioTransport;
+  /** @internal Its counts, and the line when it goes (21D). */
+  readonly monitor: StdioMonitor;
 }
 
 /**
@@ -376,8 +380,10 @@ export interface ProxyBackend extends ClientBackend {
  * - a tool name that no tool of a server may have (`upstream-names.ts`).
  *
  * The backend's `close` closes the client and stops the child. A child that
- * exits later is not restarted: the calls in flight and every later call fail
- * as `Tool "<name>" failed: …`.
+ * exits later, or no longer takes messages, is not restarted. A call in
+ * flight that then gets no answer has an unknown outcome. Every later call is
+ * never sent ({@link stoppedFailure}), which is decided for each call before
+ * the SDK is asked, from the transport's own state (21D).
  *
  * @since v2.0 (Phase 18)
  */
@@ -393,6 +399,8 @@ export async function createProxyBackend(
      * has spawned. Never in `forwardedEnv`: the fingerprint holds each file's keyed digest instead.
      */
     readonly secrets?: readonly { readonly name: string; readonly value: string }[];
+    /** The operator log for the line when the child goes; default `console.error`. */
+    readonly log?: (line: string) => void;
   } = {},
 ): Promise<ProxyBackend> {
   const ClientClass = await loadClientClass(opts.importClient, PROXY_PEER_MISSING);
@@ -400,6 +408,7 @@ export async function createProxyBackend(
   // The child's whole environment: what upstreamEnv built, then the secrets (draft §1.3, G21A-R2-1).
   const childEnv: Record<string, string> = { ...forwardedEnv };
   for (const secret of opts.secrets ?? []) childEnv[secret.name] = secret.value;
+  const monitor = new StdioMonitor(upstream.id, opts.log ?? ((line) => console.error(line)));
   const transport = new UpstreamStdioTransport({
     command: upstream.command,
     args: upstream.args,
@@ -407,8 +416,11 @@ export async function createProxyBackend(
     // Own, also when there is none: an inherited `cwd` is never the directory.
     cwd: Object.hasOwn(upstream, 'cwd') ? upstream.cwd : undefined,
     ...opts.transport,
+    onGone: monitor.onGone,
   });
-  const inner = new ClientClass({ ...PROXY_CLIENT_INFO });
+  // The client's default, said here because "never sent" rests on it: it sends each call once. In 2026-07-28 mode it sends
+  // a call again after `input_required`, and a refusal of that second write would hide that the first one arrived.
+  const inner = new ClientClass({ ...PROXY_CLIENT_INFO }, { versionNegotiation: { mode: 'legacy' } });
   let built: ClientBackend;
   try {
     built = await connectClientBackend(inner, transport, {
@@ -427,6 +439,12 @@ export async function createProxyBackend(
     // The child has its environment (spawn copied it): the transport keeps none of the secret values (§1.3).
     for (const secret of opts.secrets ?? []) delete childEnv[secret.name];
   }
+  const call: ToolBackend['call'] = async (...given) => {
+    const [name, , ctx] = given;
+    // A call the gate has given up is settled as one without an answer, sent or not: the SDK refuses it.
+    if (transport.gone && !ctx.signal.aborted) return monitor.counted(stoppedFailure(name));
+    return monitor.counted(await built.backend.call(...given));
+  };
   const close = async (): Promise<void> => {
     try {
       await built.backend.close?.();
@@ -436,13 +454,14 @@ export async function createProxyBackend(
     await transport.close();
   };
   return Object.freeze({
-    backend: Object.freeze({ call: built.backend.call, close }),
+    backend: Object.freeze({ call, close }),
     toolDefinitions: built.toolDefinitions,
     listed: built.listed,
     serverInfo: built.serverInfo,
     upstream: Object.freeze({ id: upstream.id }),
     forwardedEnv: Object.freeze({ ...forwardedEnv }),
     transport,
+    monitor,
   });
 }
 
@@ -499,7 +518,7 @@ export async function createProxyBackend(
  * idempotency key and execution ID; a run on approval carries only MCPack's
  * two. Evidence records about the upstream's tools carry its `id` as
  * `upstream`. An upstream that exits after startup is not restarted:
- * every call then fails as `Tool "<name>" failed: …`.
+ * every later call then fails as never sent, until MCPack itself restarts.
  *
  * @param config - The shared settings plus `upstreams`: one `UpstreamConfig` or `HttpUpstreamConfig`
  * @returns `{ handle, serveStdio, createHttpListener, createApproverListener }`
@@ -542,7 +561,7 @@ async function startHttpProxy(snapshot: MCPackConfig, upstream: HttpUpstream, in
           ...(files.caBytes === undefined ? {} : { ca: files.caBytes }),
         },
       });
-      assembled.metrics.register('upstream', proxied.metrics);
+      assembled.metrics.register('upstreams', () => ({ [upstream.id]: proxied.metrics() }));
       return servingSurface(await startAssembled(assembled));
     } catch (error: unknown) {
       await proxied.backend.close?.();
@@ -577,13 +596,19 @@ export async function startProxy(config: MCPackProxyConfig, internal: AssembleIn
     throw error;
   }
   // Before anything starts or any credential is read: the upstream runs as the gate's user, with its credentials.
+  // In enforce mode the check also refuses a stdio upstream the operator didn't confirm; in watch mode a line says it.
   checkAtStartup(snapshot, internal);
+  if (modeOf(snapshot) === 'watch') {
+    const log = internal.evidenceIo?.log ?? ((line: string) => console.error(line));
+    for (const id of stdioServers(snapshot) ?? []) log(stdioServerLine(id));
+  }
   // An own key only: nothing inherited turns a stdio upstream into an HTTP one.
   if (has(upstream, 'transport')) return startHttpProxy(snapshot, upstream, internal);
   // §1.5 step 3: the secret files, read by the gate itself, once, after the check and before the upstream starts.
   const secrets = readSecretFiles(upstream);
   try {
-    const proxied = await createProxyBackend(upstream, { secrets });
+    const { log } = internal.evidenceIo ?? {};
+    const proxied = await createProxyBackend(upstream, { secrets, ...(log === undefined ? {} : { log }) });
     try {
       const assembled = assemble(snapshot, {
         ...internal,
@@ -600,7 +625,10 @@ export async function startProxy(config: MCPackProxyConfig, internal: AssembleIn
           secrets: secrets.map(({ name, path, bytes }) => Object.freeze({ name, path, bytes })),
         },
       });
-      return servingSurface(await startAssembled(assembled));
+      assembled.metrics.register('upstreams', () => ({ [upstream.id]: proxied.monitor.metrics() }));
+      const surface = servingSurface(await startAssembled(assembled));
+      proxied.monitor.serving(proxied.toolDefinitions.length, () => assembled.gate.isClosing());
+      return surface;
     } catch (error: unknown) {
       await proxied.backend.close?.();
       throw error;

@@ -19,9 +19,15 @@
  *   body is capped (default 1 MiB) while it is read;
  * - every accepted delivery is answered 204, duplicates included; a delivery
  *   that fails the check is answered 401 and nothing in it is used;
- * - when processing an accepted delivery fails (the API unreachable, the
- *   connector throwing), its event IDs are deleted from `seen` before the
- *   500 answer, so the sender's retry carries them again.
+ * - every event of a delivery is handled, also after one failed (the API
+ *   unreachable, the connector throwing, a decision to be retried): one hold
+ *   doesn't keep the others waiting;
+ * - if any failed, the IDs of the events that failed (and only those) are
+ *   deleted from `seen` before the 500 answer, so the sender's retry processes
+ *   them again and none of the others;
+ * - a delivery carrying events already seen, arriving while another is being
+ *   handled, is answered 500 (its new events are still handled): the other one
+ *   may yet fail, so the sender must not drop those events.
  *
  * **What is processed.** A `hold.created` event: the view is fetched (a hold
  * that is unknown to this approver, or no longer pending, is skipped) and
@@ -37,7 +43,7 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ApprovalDecisionResponse } from '../approvals/queue.js';
-import type { ApprovalRefusal } from '../approvals/rule-ar.js';
+import type { KnownApprovalRefusal } from '../approvals/rule-ar.js';
 import { verifyHoldWebhook } from '../events/verify.js';
 import type { HoldWebhookHeaders } from '../events/verify.js';
 import type { KeyRing } from '../keys/provider.js';
@@ -143,16 +149,31 @@ export interface ApprovalConnectorReceiver {
 export const DEFAULT_CONNECTOR_MAX_BODY_BYTES = 1024 * 1024;
 /** Holds presented, remembered for the receiver's lifetime up to this many (oldest forgotten first). */
 const PRESENTED_MAX = 10_000;
-/** Refusals that leave the hold pending until the gate can answer: the delivery is answered 500 and retried. */
-const RETRYABLE: ReadonlySet<ApprovalRefusal> = new Set<ApprovalRefusal>([
-  'request_key_unavailable',
-  'caller_check_unavailable',
-  'engine_unavailable',
+/**
+ * Whether each refusal leaves the hold pending until the gate can answer (the delivery is answered 500 and retried).
+ * A reason that isn't here is from a newer gate: it is retried too, so that the hold is read again, and the connector
+ * never takes it to mean that the call did not run.
+ */
+const RETRYABLE: Readonly<Record<KnownApprovalRefusal, boolean>> = Object.freeze({
+  not_found: false,
+  self_approval: false,
+  already_decided: false,
+  stale_statement: false,
+  expired: false,
+  attestation_invalid: false,
+  attestation_too_large: false,
+  record_too_large: false,
+  request_key_unavailable: true,
+  caller_check_unavailable: true,
+  engine_unavailable: true,
   // D-18-51: the gate's clock alarm; it decides again once the clock catches up.
-  'clock_unavailable',
+  clock_unavailable: true,
   // D9 (19-09): the gate's journal can't take a decision now (buffer at its limit, disk nearly full, journal failed).
-  'journal_unavailable',
-]);
+  journal_unavailable: true,
+  watch_mode: false,
+});
+
+const retried = (reason: string): boolean => !Object.hasOwn(RETRYABLE, reason) || RETRYABLE[reason as KnownApprovalRefusal];
 
 // ─── The helper ─────────────────────────────────────────────────────────────────
 
@@ -215,49 +236,67 @@ export function runApprovalConnector(options: RunApprovalConnectorOptions): Appr
       }
       const answer = await ctx.decide(decision);
       // Retried with the delivery, which presents the hold again only while it is pending.
-      if (!answer.ok && RETRYABLE.has(answer.reason)) throw new Error('MCPack: the decision can be retried later.');
+      if (!answer.ok && retried(answer.reason)) throw new Error('MCPack: the decision can be retried later.');
     } catch (error: unknown) {
       presented.delete(view.holdId);
       throw error;
     }
   };
 
-  /** List every pending hold this approver may decide and present those not yet presented (after `missed`). */
-  const resync = async (): Promise<void> => {
+  /**
+   * List every pending hold this approver may decide and present those not yet presented (after `missed`), except
+   * those that already failed in this delivery. Every listed hold is tried; false when one failed.
+   */
+  const resync = async (failedHolds: ReadonlySet<string>): Promise<boolean> => {
+    let ok = true;
     let cursor: string | undefined;
     do {
       const page = await client.listHolds({ status: 'pending', limit: 100, ...(cursor === undefined ? {} : { cursor }) });
-      for (const view of page.holds) await present(view, undefined);
+      for (const view of page.holds) {
+        if (failedHolds.has(view.holdId)) continue;
+        await present(view, undefined).catch(() => (ok = false));
+      }
       cursor = page.next;
     } while (cursor !== undefined);
+    return ok;
   };
 
-  const process = async (events: readonly HoldEvent[], missed: number): Promise<void> => {
+  /** Handle every event, then resynchronise if `missed`. One failure doesn't stop the rest. */
+  const process = async (events: readonly HoldEvent[], missed: number): Promise<{ ok: boolean; failed: readonly string[] }> => {
+    const failed: string[] = [];
+    const failedHolds = new Set<string>();
     for (const event of events) {
-      if (event.type === 'hold.created') {
-        if (presented.has(event.holdId)) continue;
-        // Fetched with the connector's own token: what it can't see, it can't present (TM-65).
-        const view = await client.getHold(event.holdId);
-        if (view !== undefined) await present(view, event);
-      } else {
-        await connector.onEvent?.(event);
+      try {
+        if (event.type === 'hold.created') {
+          if (presented.has(event.holdId)) continue;
+          // Fetched with the connector's own token: what it can't see, it can't present (TM-65).
+          const view = await client.getHold(event.holdId);
+          if (view !== undefined) await present(view, event);
+        } else {
+          await connector.onEvent?.(event);
+        }
+      } catch {
+        failed.push(event.eventId);
+        if (event.type === 'hold.created') failedHolds.add(event.holdId);
       }
     }
-    if (missed > 0) await resync();
+    // A list that fails leaves ok false: the sender's retry carries `missed` again.
+    const resynced = missed > 0 ? await resync(failedHolds).catch(() => false) : true;
+    return { ok: failed.length === 0 && resynced, failed };
   };
 
   const receive = async (delivery: { readonly headers: HoldWebhookHeaders; readonly body: Uint8Array | string }): Promise<number> => {
     const verdict = verify(delivery?.headers ?? {}, delivery?.body ?? '');
     if (!verdict.ok) return 401;
+    // Events seen before may still be being handled by another delivery, which may yet fail: not to be acknowledged.
+    const unsettled = verdict.duplicates > 0 && inFlight.size > 0;
     const work = process(verdict.events, verdict.missed);
     inFlight.add(work);
     try {
-      await work;
-      return 204;
-    } catch {
-      // Processing failed: the retry must carry these events again (18-14).
-      for (const event of verdict.events) seen.delete(event.eventId);
-      return 500;
+      const { ok, failed } = await work;
+      // The retry must process what failed again (18-14), and nothing else.
+      for (const eventId of failed) seen.delete(eventId);
+      return ok && !unsettled ? 204 : 500;
     } finally {
       inFlight.delete(work);
     }

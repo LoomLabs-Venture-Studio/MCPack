@@ -71,6 +71,8 @@ const declaration = {
   toolsCannotActAsGateUser: true,
   approvalsFromElsewhere: true,
 };
+/** With the confirmation a gate needs that starts its tool server itself. */
+const startsServer = { ...declaration, stdioServersTrustedAsGate: true };
 
 function flowConfig() {
   const remote = deployment.profile === 'tool' ? deployment.tool : undefined;
@@ -123,7 +125,7 @@ function flowConfig() {
       verifier,
       static: AGENT,
     },
-    ...(watch ? {} : { enforce: { launcher: deployment.launcher, paths: [join(priv, 'tokens.json')], ...(remote !== undefined ? {} : { upstreamCode: [here] }), declaration } }),
+    ...(watch ? {} : { enforce: { launcher: deployment.launcher, paths: [join(priv, 'tokens.json')], ...(remote !== undefined ? {} : { upstreamCode: [here] }), declaration: remote !== undefined ? declaration : startsServer } }),
   };
 }
 
@@ -143,7 +145,7 @@ function perlConfig() {
             launcher: deployment.launcher,
             upstreamCode: [dirname(perl.script)],
             declaredPrograms: [{ upstream: 'perl', program: perl.program, code: perl.code }],
-            declaration,
+            declaration: startsServer,
           },
         }),
   };

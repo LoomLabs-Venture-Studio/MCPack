@@ -113,7 +113,7 @@ export const RECORD_VERSION = 0;
 export const RECORD_KINDS = ['state', 'event', 'writer', 'evidence'] as const;
 export type RecordKind = (typeof RECORD_KINDS)[number];
 
-/** The 13 evidence phases (§3), from the evidence record union: caller records, then gate records. @since v2.0 (Phase 19) */
+/** The 14 evidence phases (§3), from the evidence record union: caller records, then gate records. @since v2.0 (Phase 19) */
 export const EVIDENCE_PHASES = [...CALLER_PHASES, ...GATE_PHASES] as const;
 export type EvidencePhaseName = EvidencePhase;
 
@@ -153,6 +153,11 @@ const GAP_CAUSES: readonly unknown[] = ['torn_tail', 'accepted_truncation'];
 
 /** What a `clock` record reports (§3.4). */
 const CLOCK_EVENTS: readonly unknown[] = ['raised', 'cleared', 'reset'];
+
+/** A `start` record's lists (docs/contracts.md §9.1): non-empty strings, sorted, none twice. What a name means isn't judged. */
+function isNameList(value: unknown): boolean {
+  return Array.isArray(value) && value.every((name, i) => typeof name === 'string' && name !== '' && (i === 0 || (value[i - 1] as string) < name));
+}
 
 /**
  * The caller fields a gate record must not carry (§3.4: "No `principalKey`,
@@ -613,8 +618,18 @@ function checkGate(record: Record<string, unknown>): string | null {
         ? null
         : 'its alarm_gap record has a missing or invalid unverifiable range';
     }
+    case 'start': {
+      const start = record['start'];
+      if (!isPlainObject(start)) return 'its start record has a missing or invalid start';
+      if (start['mode'] !== 'enforce' && start['mode'] !== 'watch') return 'its start record has a missing or unknown mode';
+      if (start['generation'] !== null && !isTime(start['generation'])) return 'its start record has a missing or invalid generation';
+      for (const field of ['stdioServers', 'declaration']) {
+        if (!isNameList(start[field])) return `its start record has a missing or invalid ${field}; it must be a sorted list of names, none twice`;
+      }
+      return null;
+    }
     default: {
-      // 'clock', the last of the 13 phases.
+      // 'clock', the last of the 14 phases.
       const clock = record['clock'];
       return isPlainObject(clock) && CLOCK_EVENTS.includes(clock['event']) ? null : 'its clock record has a missing or invalid clock event';
     }
