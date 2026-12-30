@@ -4,8 +4,8 @@
  *
  * **What doesn't depend on the order of changes,** nor on how they are grouped or repeated, for changes between which
  * the session doesn't end:
- * - `startedAt`, `lastActivity` (what is stored may be up to a minute behind, {@link worthWriting}), each mark's end, and
- *   all three `full` flags;
+ * - `startedAt`, `lastActivity` and each mark's end (what is stored of these two may be up to a minute behind,
+ *   {@link worthWriting}), and all three `full` flags;
  * - the names, while every name of a kind fits; and the score of every name that is kept.
  *
  * **What does:** which names are kept once a kind is full. Then a name that isn't there reads as "unknown", so the
@@ -24,8 +24,15 @@ import type { SessionView, UnscreenedReason } from '../contracts.js';
 /** Activity is written only when the stored time is older than this, so a session may last this much longer. */
 export const ACTIVITY_SLACK_MS = 60_000;
 
-/** How long a mark lasts after the latest answer of its reason that wasn't checked: 48 hours. */
+/** How long a mark lasts at least after the latest answer of its reason that wasn't checked: 48 hours. */
 export const MARK_MS = 172_800_000;
+
+/**
+ * What a mark's end is rounded up by. The end is written again only when it would gain more than this, so a mark lasts at
+ * most this much longer, and never shorter. Otherwise each unchecked answer would change the session, and a run on
+ * approval, whose start needs the session its checks read, would lose to every one of them while a detector fails.
+ */
+export const MARK_SLACK_MS = 60_000;
 
 /** The most names of a kind, and their share of the record: UTF-8 bytes of the kind's JSON, brackets and commas included. */
 export interface NameLimit {
@@ -176,7 +183,7 @@ export function mergeSession(record: SessionRecord, change: SessionChange, at: n
   const classes = joinNames(record.classes, [...change.classes].sort(), SESSION_LIMITS.classes);
   const scores = joinScores(record.scores, change.scores ?? {});
   const marks = new Map(Object.entries(record.unscreened));
-  const until = at + MARK_MS;
+  const until = at + MARK_MS + MARK_SLACK_MS;
   const marked = change.unscreened !== undefined && until > (marks.get(change.unscreened) ?? 0);
   if (marked) marks.set(change.unscreened, until);
   return Object.freeze({
@@ -194,15 +201,21 @@ export function mergeSession(record: SessionRecord, change: SessionChange, at: n
 }
 
 /**
- * Whether `after`, which {@link mergeSession} made from the stored `before`, has to be written: anything is new, or the
- * stored activity is more than a minute old.
+ * Whether `after`, which {@link mergeSession} made from the stored `before`, has to be written: anything is new, the
+ * stored activity is more than a minute old, or a mark's end gains more than a minute. A mark that isn't written has at
+ * least {@link MARK_MS} left as it is stored.
  *
  * @since v2.0 (Phase 21)
  */
 export function worthWriting(before: SessionRecord, after: SessionRecord): boolean {
-  const { lastActivity: stored, ...was } = before;
-  const { lastActivity, ...is } = after;
-  return lastActivity - stored > ACTIVITY_SLACK_MS || (Object.keys(is) as (keyof typeof is)[]).some((part) => is[part] !== was[part]);
+  const { lastActivity: stored, unscreened, ...was } = before;
+  const { lastActivity, unscreened: marks, ...is } = after;
+  const ends = new Map(Object.entries(unscreened));
+  return (
+    lastActivity - stored > ACTIVITY_SLACK_MS ||
+    Object.entries(marks).some(([reason, until]) => until - (ends.get(reason) ?? 0) > MARK_SLACK_MS) ||
+    (Object.keys(is) as (keyof typeof is)[]).some((part) => is[part] !== was[part])
+  );
 }
 
 /** An operator's clock reset: `mark`, the old high-water mark, and `to`, the time of the request. */
@@ -215,7 +228,8 @@ export interface ClockLowering {
  * A session after a clock reset (§6.4): null when it had ended at the old mark. In any other one no time stays later
  * than the request allows, a mark that had ended is gone, and `reset` names the old mark. One that this reset has
  * lowered already only looks ended at the old mark, and so do its marks: it is lowered again when a later request has an
- * earlier time, and else returned as it is.
+ * earlier time, and else returned as it is. A mark is lowered to {@link MARK_MS} after the request, without the slack: no
+ * answer before the reset needs more, and the next one writes a later end.
  *
  * @since v2.0 (Phase 21)
  */

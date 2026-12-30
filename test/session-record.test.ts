@@ -20,7 +20,7 @@ import { createAnalyticsView } from '../src/evidence/analytics-view.js';
 import { EvidenceBuffer } from '../src/evidence/buffer.js';
 import { withEvidenceProfile } from '../src/evidence/profile.js';
 import { changingBatches } from '../src/gate.js';
-import { emptySession, MARK_MS, mergeSession, parseSession, SCORE_BYTES, SESSION_LIMITS, sessionEnded, sessionView, worthWriting } from '../src/session/record.js';
+import { emptySession, lowerSession, MARK_MS, MARK_SLACK_MS, mergeSession, parseSession, SCORE_BYTES, SESSION_LIMITS, sessionEnded, sessionView, worthWriting } from '../src/session/record.js';
 import type { SessionChange, SessionRecord } from '../src/session/record.js';
 import { joinSession, readSession, SESSION_PREFIX, sessionNames } from '../src/session/store.js';
 import type { SessionNames, SessionRead } from '../src/session/store.js';
@@ -148,7 +148,7 @@ describe('SS-2: the limits', () => {
   });
 
   it('the widest record has every share full, and takes at most 12,044 bytes with its key', () => {
-    const at = Number.MAX_SAFE_INTEGER - MARK_MS;
+    const at = Number.MAX_SAFE_INTEGER - MARK_MS - MARK_SLACK_MS;
     const principal = ring(key('k'.repeat(32)));
     const { active } = sessionNames(principal, 'person');
     const wide = run(
@@ -169,14 +169,15 @@ describe('SS-2: the limits', () => {
   });
 });
 
+/** Mulberry32: the same cases each run. */
+const random = (seed: number) => () => {
+  seed = (seed + 0x6d2b79f5) >>> 0;
+  let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+};
+
 describe('the merge, in any order', () => {
-  /** Mulberry32: the same cases each run. */
-  const random = (seed: number) => () => {
-    seed = (seed + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
-  };
   type At = SessionChange & { readonly at: number };
 
   it('gives the same times, marks, flags and scores for the same changes, repeated or split up; and the same names while all fit', () => {
@@ -201,7 +202,7 @@ describe('the merge, in any order', () => {
       const marks = new Map<string, number>();
       for (const change of changes) {
         for (const [name, score] of Object.entries(change.scores!)) if (score > (highest.get(name) ?? 0)) highest.set(name, score);
-        if (change.unscreened !== undefined) marks.set(change.unscreened, Math.max(marks.get(change.unscreened) ?? 0, change.at + 48 * HOUR));
+        if (change.unscreened !== undefined) marks.set(change.unscreened, Math.max(marks.get(change.unscreened) ?? 0, change.at + 48 * HOUR + 60_000));
       }
       const overs = (names: Iterable<string>, limit: { names: number; bytes: number }): boolean => {
         const all = [...new Set(names)];
@@ -262,8 +263,9 @@ describe('SS-3 without a gate: when a session ends', () => {
     expect([0, 59_999, 60_000, 60_001].map((after) => again({ classes: ['pii'], scores: { risk: 1 } }, T0 + after))).toEqual([false, false, false, true]);
     const news: Partial<SessionChange>[] = [{ tool: 'other' }, { classes: ['card'] }, { scores: { risk: 3 } }, { scores: { more: 1 } }, { unscreened: 'response_timeout' }];
     expect(news.map((change) => again(change, T0))).toEqual(news.map(() => true));
-    // A later answer of the same reason moves its mark's end.
-    expect(again({ unscreened: 'response_error' }, T0 + 1)).toBe(true);
+    // A later answer of the same reason moves its mark's end only when that gains more than a minute.
+    const old = run([{ at: T0 + 10 * 60_000 }], before);
+    expect([0, 1, 60_000, 60_001].map((after) => again({ unscreened: 'response_error' }, T0 + after, old))).toEqual([false, false, false, true]);
     // An earlier start, and a flag alone.
     expect(again({}, T0 - 1)).toBe(true);
     const full = run(Array.from({ length: 64 }, (_, i) => ({ tool: `tool_${i}` })));
@@ -282,14 +284,24 @@ describe('SS-3 without a gate: when a session ends', () => {
     }
   });
 
-  it('a mark ends 48 hours after the latest answer of its reason', () => {
+  it('a mark ends 48 hours and a minute after the answer that wrote it, each reason by itself', () => {
     const record = run([{ unscreened: 'response_error' }, { unscreened: 'response_timeout', at: T0 + HOUR }, { unscreened: 'response_error', at: T0 - HOUR }]);
     const reasons = (at: number) => sessionView(record, at).unscreened;
-    const [error, timeout] = [{ reason: 'response_error', until: T0 + 48 * HOUR }, { reason: 'response_timeout', until: T0 + 49 * HOUR }];
+    const day2 = 48 * HOUR + 60_000;
+    const [error, timeout] = [{ reason: 'response_error', until: T0 + day2 }, { reason: 'response_timeout', until: T0 + HOUR + day2 }];
     expect(reasons(T0)).toEqual([error, timeout]);
-    expect(reasons(T0 + 48 * HOUR - 1)).toEqual([error, timeout]);
-    expect(reasons(T0 + 48 * HOUR)).toEqual([timeout]);
-    expect(reasons(T0 + 49 * HOUR)).toEqual([]);
+    expect(reasons(T0 + day2 - 1)).toEqual([error, timeout]);
+    expect(reasons(T0 + day2)).toEqual([timeout]);
+    expect(reasons(T0 + HOUR + day2)).toEqual([]);
+  });
+
+  it('a mark, after a clock reset too, lasts at least 48 hours from the latest unchecked answer', () => {
+    // Lowered to 48 hours after the request: an answer at that very time needs no more, the next one does.
+    const before = run([{ unscreened: 'response_error', at: T0 + 5 * HOUR }]);
+    const lowered = lowerSession(before, { mark: T0 + 6 * HOUR, to: T0 })!;
+    expect({ ...lowered.unscreened }).toEqual({ response_error: T0 + 48 * HOUR });
+    const next = (at: number) => worthWriting(lowered, mergeSession(lowered, join1({ unscreened: 'response_error' }), at));
+    expect([next(T0), next(T0 + 1)]).toEqual([false, true]);
   });
 });
 
@@ -307,7 +319,7 @@ describe('the view', () => {
       toolsFull: false,
       dataClasses: ['a', 'z'],
       dataClassesFull: false,
-      unscreened: [{ reason: 'response_error', until: T0 + 48 * HOUR }, { reason: 'response_timeout', until: T0 + 48 * HOUR }],
+      unscreened: ['response_error', 'response_timeout'].map((reason) => ({ reason, until: T0 + 48 * HOUR + 60_000 })),
     } satisfies SessionView);
     expect(frozen(view)).toBe(true);
     expect(Object.isFrozen(record.tools)).toBe(false);
@@ -423,6 +435,36 @@ describe('the names, and one read of them', () => {
     expect([ended.record, ended.versions[names.active.key]]).toEqual([undefined, 1]);
     await write(store, names, { tool: 'send_email', classes: [] }, end + 1);
     expect((await read(store, names, end + 1)).record).toEqual({ ...emptySession(p1.checkValue, end + 1), tools: ['send_email'] });
+  });
+
+  it('two copies whose unchecked answers meet agree on one mark, which ends 48 hours after the latest of them, and at most a minute later', async () => {
+    const names = sessionNames(ring(p1), ALICE.userKey);
+    const next = random(89);
+    const seen = { wrote: 0, kept: 0, lost: 0 };
+    for (let i = 0; i < 100; i += 1) {
+      const store = createMemoryStateStore();
+      let now = T0;
+      for (let j = 0; j < 20; j += 1) {
+        // Each copy reads at its own time, before either of them writes.
+        const reads: SessionRead[] = [];
+        for (let copy = 0; copy < 2; copy += 1) reads.push(await read(store, names, (now += [0, 1, 20_000, 59_999, 60_000, 60_001, HOUR][Math.floor(next() * 7)]!)));
+        for (let found of next() < 0.5 ? reads : reads.reverse()) {
+          for (;;) {
+            const { put } = joinSession(found, change({ unscreened: 'response_error' }));
+            if ((await store.commit({ expect: found.versions, put })).ok) {
+              seen[Object.keys(put).length === 0 ? 'kept' : 'wrote'] += 1;
+              break;
+            }
+            seen.lost += 1;
+            found = await read(store, names, now);
+          }
+        }
+        const { until } = sessionView((await read(store, names, now)).record, now).unscreened[0]!;
+        expect(until - now).toBeGreaterThanOrEqual(48 * HOUR);
+        expect(until - now).toBeLessThanOrEqual(48 * HOUR + 60_000);
+      }
+    }
+    expect(Math.min(...Object.values(seen))).toBeGreaterThan(200);
   });
 
   it('takes its time after the read, so a session that ends while it is read has ended', async () => {
@@ -544,26 +586,23 @@ describe('the names, and one read of them', () => {
   });
 });
 
-describe('not in use yet', () => {
-  /** An engine without an opinion, which has the hook: 2.0 would call it for every answer. */
+describe('not in use', () => {
+  /** An engine without an opinion and without the hook. */
   const engine: RiskEngine = {
     name: 'hooked',
     version: '1',
     evaluateCall: ({ decisionId, policyHash }) => ({ decisionId, policyHash, engine: { name: 'hooked', version: '1' }, outcome: 'allow', scores: {}, rulesFired: [] }),
-    evaluateResponse: () => ({ scores: { risk: 1 }, rulesFired: [] }),
   };
   const TOOL: BuildToolDefinition = { name: 'read_customer', description: 'Reads a customer', inputSchema: { type: 'object', properties: {} }, handler: async () => 'Ann' };
   const rulebook = { version: 1, planApproverRole: 'agent', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3_600 } }, tools: { read_customer: { needsPlan: false, sideEffects: 'none' } } };
 
-  // As every entry point serves today (the option off), an engine's hook puts nothing in use. With the option, a rulebook
-  // without labels or session conditions doesn't either.
+  // Neither a rulebook without labels and session conditions nor an engine without the hook puts sessions in use.
   it.each([
-    ['enforce', false, true],
-    ['watch', false, true],
-    ['enforce', false, false],
-    ['enforce', true, false],
-    ['watch', true, false],
-  ] as const)('a served gate reads and writes no session: %s, the internal option %s, an engine with the hook %s', { timeout: 30_000 }, async (mode, sessionRulebook, withEngine) => {
+    ['enforce', false],
+    ['enforce', true],
+    ['watch', false],
+    ['watch', true],
+  ] as const)('a served gate reads and writes no session: %s, with an engine: %s', { timeout: 30_000 }, async (mode, withEngine) => {
     const { root } = await newHome();
     const file = join(root, 'manifest.json');
     writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'no-session', generation: 1 }, hooks: withEngine ? { riskEngine: '1' } : {}, rulebook, tools: [manifestToolEntry(TOOL, 'local')] }), { mode: 0o600 });
@@ -576,7 +615,7 @@ describe('not in use yet', () => {
       journal: { dir: join(root, 'served'), fsyncProbe: 'off' },
       ...(withEngine ? { riskEngine: engine } : {}),
     };
-    const input = { ...createBuildBackend([TOOL]), serverInfo: { name: 'no-session', version: '1' }, sessionRulebook, journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const }, evidenceIo: { log: () => undefined } };
+    const input = { ...createBuildBackend([TOOL]), serverInfo: { name: 'no-session', version: '1' }, journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const }, evidenceIo: { log: () => undefined } };
     const started = await startAssembled(mode === 'enforce' ? assembleEnforcing(config, input) : assemble(config, input));
     try {
       const store = started.journal!.store()!;

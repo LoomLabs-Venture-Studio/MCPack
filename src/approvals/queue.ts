@@ -419,7 +419,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
   const decideCall = async (
     ctx: {
       holdId: string; ring: LoadedKeyRing; approver: Principal; role: string; decisionId: string; now: number;
-      request: ApprovalDecisionRequest; selfApproval: boolean; status: CallerStatusAsk;
+      request: ApprovalDecisionRequest; selfApproval: boolean; status: CallerStatusAsk; lost: number;
     },
     hold: Extract<AnyHold, { kind: 'call' }>,
   ): Promise<ApprovalDecisionResponse | undefined> => {
@@ -473,7 +473,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
       evidence: [approvalRecord(holdId, hold, ring, approver, decisionId, now, 'allow', ['approval.approved'], approval)],
       events: [],
     };
-    const verdict = await runner.attempt({ holdId, hold: read, decisionId, approval, decided, parts, status: ctx.status });
+    const verdict = await runner.attempt({ holdId, hold: read, decisionId, approval, decided, parts, status: ctx.status, lost: ctx.lost });
     switch (verdict.kind) {
       case 'retry':
         return undefined;
@@ -662,7 +662,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
         if (answer === undefined) continue;
         return answer;
       }
-      const ctx = { holdId, ring, approver, role: role!, decisionId, now, request, selfApproval: verdict.selfApproval, status };
+      const ctx = { holdId, ring, approver, role: role!, decisionId, now, request, selfApproval: verdict.selfApproval, status, lost: attempt };
       const answer = hold.kind === 'plan' ? await decidePlan(ctx, hold) : await decideCall(ctx, hold);
       if (answer !== undefined) return answer;
     }

@@ -41,6 +41,8 @@
  * If the hold moved, the check-back is made again; if the batch fails or isn't
  * on disk in time, the agent gets the text for a call that is running, or
  * held, and can ask again. Every other answer's record stays best effort.
+ * With sessions in use, a stored result's batch also joins the tool to the
+ * caller's session, and one that moved counts as the hold does (Phase 21C).
  *
  * @since v2.0 (Phase 18)
  */
@@ -103,6 +105,8 @@ export interface AnswerToConfirm {
   readonly key: string;
   readonly version: number;
   readonly unconfirmed: CallToolResult;
+  /** It is a run's stored result, so handing it out joins the tool to the caller's session; MCPack's own words don't. */
+  readonly stored: boolean;
 }
 
 const TO_CONFIRM = new WeakMap<CallToolResult, AnswerToConfirm>();
@@ -165,8 +169,8 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
 
     const heldAs = ({ expiresAt }: CallHoldRecord): CallToolResult => heldResult(id, decisionId, expiresAt);
     const running = ({ expiresAt }: CallHoldRecord): CallToolResult => heldResult(id, decisionId, expiresAt, `${HOLD_TEXTS.running} (decision ${decisionId})`);
-    const confirmed = (answer: CallToolResult, { key, version }: ReadHold, unconfirmed: CallToolResult): CallToolResult => {
-      TO_CONFIRM.set(answer, { key, version, unconfirmed });
+    const confirmed = (answer: CallToolResult, { key, version }: ReadHold, unconfirmed: CallToolResult, stored: boolean): CallToolResult => {
+      TO_CONFIRM.set(answer, { key, version, unconfirmed, stored });
       return answer;
     };
     /** The run's stored result, while it is kept. */
@@ -176,7 +180,7 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
       const stored = await holds.readResult(id, read);
       // Filtered at delivery (21A-24a; contracts draft 3.7): a result sealed before Phase 21 was stored as the tool
       // answered it.
-      return stored === undefined ? undefined : confirmed(filterResultMeta(stored), read, running(record));
+      return stored === undefined ? undefined : confirmed(filterResultMeta(stored), read, running(record), true);
     };
     /** What was so before the hold's last change: nothing newer is known to be on disk. */
     const before = (record: CallHoldRecord): CallToolResult => {
@@ -201,7 +205,7 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
     const { record } = hold;
     switch (record.status) {
       case 'pending':
-        if (now >= record.expiresAt) return confirmed(holdStatusResult('expired', id, decisionId, HOLD_TEXTS.expired), hold, heldAs(record));
+        if (now >= record.expiresAt) return confirmed(holdStatusResult('expired', id, decisionId, HOLD_TEXTS.expired), hold, heldAs(record), false);
         return heldAs(record);
       case 'executing':
         return running(record);

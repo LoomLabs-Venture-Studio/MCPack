@@ -910,6 +910,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
         // The dead letter's own hold expiry has passed and doesn't bound it (QA LOW-7): the plan's does, and the retention's end.
         notAfter: Math.min(record.planExpiresAt ?? Number.MAX_SAFE_INTEGER, read.until),
         executionId: newExecutionId,
+        lost: attempt,
       });
       switch (verdict.kind) {
         case 'retry':

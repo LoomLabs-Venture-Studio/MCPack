@@ -3,7 +3,7 @@
  * answer, with its time limit and its output check. The hook can only raise a score or fire a rule ID. It never stops
  * an answer: whatever it does, {@link runResponseHook} resolves, and the caller returns the answer as the tool sent it.
  *
- * `answer-check.ts` calls it for a direct call's answer, once sessions are switched on.
+ * `answer-check.ts` calls it for each answer of a tool that somebody can receive.
  *
  * @since v2.0 (Phase 21)
  */

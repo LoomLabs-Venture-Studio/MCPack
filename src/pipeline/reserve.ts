@@ -85,7 +85,7 @@ import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, SEAL_BLOCK, sealAd, SealCounter } from '../crypto/seal.js';
 import type { SealBlock, SealedBlob } from '../crypto/seal.js';
 import { fittingArgHash, stateSealCounterStore } from '../holds/hold-store.js';
-import type { BatchParts } from '../holds/hold-store.js';
+import type { BatchParts, ExecutionParts } from '../holds/hold-store.js';
 import type { UpstreamBinding } from '../manifest/fingerprint.js';
 import { ephemeralKeyRing, keyCheckValue, retiredRing } from '../keys/provider.js';
 import { filterResultMeta } from '../meta/result.js';
@@ -316,7 +316,7 @@ interface Snapshot {
 }
 
 /**
- * Sessions in use (21C contracts §2.1, §2.4). Internal: no entry point sets it until they are switched on.
+ * Sessions in use (21C contracts §2.1, §2.4). Internal.
  *
  * @since v2.0 (Phase 21)
  */
@@ -412,9 +412,20 @@ export interface Quotas {
     readonly opKey: string;
     change(op: OperationRecord): OperationRecord | undefined;
     usage(before: OperationRecord): UsageChange;
-    extra(before: OperationRecord, next: OperationRecord): Promise<BatchParts | undefined>;
+    extra(before: OperationRecord, next: OperationRecord): Promise<ExecutionParts | undefined>;
     readonly now: number;
+    /**
+     * A run's answer from the tool, with sessions in use (21C contracts §2.4): when `extra` stores it for collection, the
+     * same batch joins the tool to the person's session, with what the hook found. Otherwise nothing of it is written.
+     */
+    readonly session?: { readonly call: StagedCall; readonly found?: Extract<Settlement, { readonly kind: 'result' }>['found'] } | undefined;
   }): Promise<boolean | 'unavailable'>;
+  /**
+   * Commit the record of a check-back that hands out a stored answer, in one batch with the join of the tool to the
+   * session of whoever gets it (21C contracts §2.4). `batch` expects the hold's version. Answers once it is on disk or has
+   * ended without. Absent when sessions aren't in use.
+   */
+  handOut?(call: Pick<StagedCall, 'principal' | 'tool'>, batch: CommitBatch): Promise<CommitResult>;
   /**
    * The person's session as it stands now, this call's tool and data classes included: what the response hook sees (21C
    * contracts §1.4). Undefined when it can't be read, `damaged` when that is because of the record itself. Absent when
@@ -446,7 +457,7 @@ const tell = (say: () => void): void => {
 };
 
 /** A `completed` record's scores (21C contracts §5.1): what the answer scored, the 16 highest, equal ones by name. */
-function highestScores(scores: Readonly<Record<string, number>> | undefined): Readonly<Record<string, number>> | undefined {
+export function highestScores(scores: Readonly<Record<string, number>> | undefined): Readonly<Record<string, number>> | undefined {
   const names = Object.keys(scores ?? {});
   if (scores === undefined || names.length === 0) return undefined;
   names.sort((a, b) => scores[b]! - scores[a]! || (a < b ? -1 : 1));
@@ -612,7 +623,7 @@ export function commitInTwo(store: StateStore, batch: CommitBatch, onLate?: () =
  * Whether a settlement lost its compare-and-set to another batch: read again and retry. A conflict on a record that is
  * written once (evidence, an event) is not one: this settlement's own record is already there, and stays.
  */
-function lostToAnother(conflict: string): boolean {
+export function lostToAnother(conflict: string): boolean {
   return conflict === 'cross_copy' || (conflict.startsWith('version:') && ![EVIDENCE_PREFIX, OUTBOX_PREFIX].some((prefix) => conflict.startsWith(`version:${prefix}`)));
 }
 
@@ -624,7 +635,7 @@ function endOf(result: CommitResult): BatchEnd {
 }
 
 /** Before a try that follows `lost` losses: nothing for the first few, then a random time, so two copies fall out of step and neither spins. */
-async function beforeTry(lost: number): Promise<void> {
+export async function beforeTry(lost: number): Promise<void> {
   if (lost > EAGER_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, Math.random() * Math.min(RETRY_WAIT_MS, 2 ** (lost - EAGER_ATTEMPTS))));
 }
 
@@ -987,13 +998,14 @@ export function createQuotas(opts: QuotaOptions): Quotas {
      * settlement: an operator's action, whose operator is told and acts again.
      */
     readonly onStalled?: (() => void) | undefined;
-    extra?(before: OperationRecord, next: OperationRecord): Promise<BatchParts | undefined>;
+    extra?(before: OperationRecord, next: OperationRecord): Promise<ExecutionParts | undefined>;
     readonly drop?: ((next: OperationRecord) => boolean) | undefined;
     /**
-     * The session part of an answer that waits (21C contracts §2.4), with the call's `completed` record. It is settled
-     * even when the operation is gone or another attempt's: somebody gets the answer.
+     * The session part of an answer (21C contracts §2.4). A direct call's comes with the call's `completed` record and is
+     * settled even when the operation is gone or another attempt's: somebody gets the answer. A run's has no `completed`
+     * (`extra` gives its record), and is left out unless `extra` stores the answer for collection.
      */
-    readonly session?: { readonly names: SessionNames; readonly change: SessionChange; completed(): EvidenceRecord } | undefined;
+    readonly session?: { readonly names: SessionNames; readonly change: SessionChange; completed?(): EvidenceRecord } | undefined;
   }
 
   /** How a settlement ended, with the operation as changed once that is on disk. */
@@ -1029,11 +1041,13 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       return { kind: 'failed', conflict };
     }
   };
-  const personOf = (call: StagedCall): SessionNames => {
+  /** Whose session, and what joins it: a call's, or a check-back's that hands out an answer. */
+  type Joins = Pick<StagedCall, 'principal' | 'tool' | 'memo' | 'session'>;
+  const personOf = (call: Joins): SessionNames => {
     const ring = principalRing();
     return onceFor(call.memo, ring, 'session', () => sessionNames(ring, call.principal.userKey, sessions?.olderKeyId));
   };
-  const reachOf = (call: StagedCall): SessionChange => ({ tool: call.tool, classes: ruleOf(call.tool)?.dataClasses ?? [] });
+  const reachOf = (call: Joins): SessionChange => ({ tool: call.tool, classes: ruleOf(call.tool)?.dataClasses ?? [] });
 
   /** What a dispatch's batch carries of the session, and the gate time of its join: an answer an hour later joins again. */
   interface DispatchPart {
@@ -1049,7 +1063,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
    * it writes it, or when what was read is itself only queued. A call whose session has all of it on disk already needs
    * neither: no turn, nothing expected.
    */
-  const joining = async <T extends object>(call: StagedCall, queue: (part: DispatchPart) => Promise<T>): Promise<T | Extract<BatchEnd, { readonly conflict: string }>> => {
+  const joining = async <T extends object>(call: Joins, queue: (part: DispatchPart) => Promise<T>): Promise<T | Extract<BatchEnd, { readonly conflict: string }>> => {
     if (sessions === undefined) return queue(NO_PART);
     const change = reachOf(call);
     const seen = call.session;
@@ -1064,6 +1078,26 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   };
 
   /**
+   * The same for a run on approval, whose check 7 read the session and may have taken a while (§2.4): its start batch
+   * always expects what that read found, so a session that has changed since makes the run check again.
+   */
+  const starting = <T>(call: StagedCall, queue: (part: DispatchPart) => Promise<T>): Promise<T> => {
+    if (sessions === undefined) return queue(NO_PART);
+    const seen = call.session;
+    if (seen === undefined) throw new Error('MCPack: internal: a run starts only with the session its checks read.');
+    return inTurn([seen.names.active.key], () => queue({ expect: seen.versions, put: joinSession(seen, reachOf(call)).put, at: seen.now }));
+  };
+
+  const handOut = async (call: Joins, batch: CommitBatch): Promise<CommitResult> => {
+    const sent = await joining(call, async ({ expect, put }) => {
+      const { queued, durable } = commitInTwo(store, { ...batch, expect: { ...batch.expect, ...expect }, put: { ...batch.put, ...put } });
+      await queued;
+      return { durable };
+    });
+    return 'durable' in sent ? sent.durable : { ok: false, conflict: sent.conflict };
+  };
+
+  /**
    * One try, up to the batch being queued: `shares` when it changes usage or a session and doesn't hold the turn for
    * the session, plan and windows it names, else the record as changed and how the batch ends (`landed`, and `late` once
    * that wait timed out). Undefined when there is nothing to settle.
@@ -1075,7 +1109,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     const { opKey, change, usage, record, now, onQueued, extra, drop, session } = settlement;
     const got = opKey === undefined ? undefined : await store.get<OperationRecord>(opKey, { fresh: true });
     const changed = got === undefined ? undefined : change(got.value);
-    if (opKey === undefined || got === undefined || changed === undefined) return session === undefined ? undefined : inItsTurn ? queueSession(session) : { shares: [session.names.active.key] };
+    if (opKey === undefined || got === undefined || changed === undefined) return session?.completed === undefined ? undefined : inItsTurn ? queueSession(session) : { shares: [session.names.active.key] };
     const mode = usage(got.value);
     const { plan } = got.value.charges;
     const charged = mode === 'keep' ? [] : windowChargesOf(got.value.charges.windows);
@@ -1128,7 +1162,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         put[charge.key] = window;
       }
     }
-    if (session !== undefined) return queueSession(session, { expect, put }, next);
+    if (session !== undefined && (session.completed !== undefined || added?.collectable === true)) return queueSession(session, { expect, put }, next, added);
     const evidence = [...(record === undefined || !records ? [] : [record(got.value, next)]), ...(added?.evidence ?? [])];
     const batch = withRecords({ expect, put }, { evidence, events: added?.events ?? [] });
     // The answer of a call still in flight, its usage kept, changes only that call's own record, which no other
@@ -1149,11 +1183,13 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     { names, change, completed }: NonNullable<Change['session']>,
     rest: { readonly expect: Record<string, number>; readonly put: Record<string, unknown> } = { expect: {}, put: {} },
     next?: OperationRecord,
+    added?: BatchParts,
   ): Promise<{ readonly next?: OperationRecord; readonly landed: Promise<CommitResult>; readonly late?: Promise<CommitResult> }> => {
     const read = await readPerson(names);
     if (read.kind !== 'read') return { landed: Promise.resolve({ ok: false, conflict: read.conflict }) };
     const batch = { expect: { ...rest.expect, ...read.versions }, put: { ...rest.put, ...joinSession(read, change).put } };
-    const { queued, durable, late } = commitInTwo(store, withRecords(batch, { evidence: [completed()] }), undefined, false, true);
+    const written = { evidence: [...(completed === undefined ? [] : [completed()]), ...(added?.evidence ?? [])], events: added?.events ?? [] };
+    const { queued, durable, late } = commitInTwo(store, withRecords(batch, written), undefined, false, true);
     await queued;
     return { ...(next === undefined ? {} : { next }), landed: durable, late };
   };
@@ -1193,6 +1229,13 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     }
   };
 
+  /** What an answer adds to the session: its tool with its data classes, and what the hook found. */
+  const changeOf = (call: StagedCall, { scores, unscreened }: NonNullable<Extract<Settlement, { readonly kind: 'result' }>['found']> = {}): SessionChange => ({
+    ...reachOf(call),
+    ...(scores === undefined ? {} : { scores }),
+    ...(unscreened === undefined ? {} : { unscreened }),
+  });
+
   /**
    * The session part an answer of the tool has, if any (21C contracts §2.4): always when the engine checks answers, else
    * only when it came more than an hour after its dispatch joined. A gate time before the dispatch's counts as late, and
@@ -1200,10 +1243,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
    */
   const sessionPart = (call: StagedCall, settlement: Settlement, joinedAt: number | undefined, now: number, completed: () => EvidenceRecord): Change['session'] => {
     if (sessions === undefined || settlement.kind !== 'result' || isNoAnswer(settlement.result) || isWithheld(settlement.result)) return undefined;
-    const { scores, unscreened } = settlement.found ?? {};
-    const found = { ...(scores === undefined ? {} : { scores }), ...(unscreened === undefined ? {} : { unscreened }) };
     const late = joinedAt === undefined || now < joinedAt || now - joinedAt > REJOIN_AFTER_MS;
-    return sessions.checksAnswers || late ? { names: personOf(call), change: { ...reachOf(call), ...found }, completed } : undefined;
+    return sessions.checksAnswers || late ? { names: personOf(call), change: changeOf(call, settlement.found), completed } : undefined;
   };
 
   /**
@@ -1652,8 +1693,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       if (sessions !== undefined) await two.queued;
       return { ...two, at: part.at };
     };
-    // A run on approval joins from a later PR of 21C on.
-    const committed = await (run === undefined ? joining(call, queue) : queue(NO_PART));
+    const committed = await (run === undefined ? joining(call, queue) : starting(call, queue));
     if ('conflict' in committed) return reserveRefusal(committed.conflict, opKey);
     const answer = await (queuedOnly ? committed.queued : committed.durable);
     if (!answer.ok) {
@@ -1807,12 +1847,13 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     return done !== undefined;
   };
 
-  const settleOperation: Quotas['settleOperation'] = async ({ opKey, change, usage: change2, extra, now, throughTimeouts }) => {
+  const settleOperation: Quotas['settleOperation'] = async ({ opKey, change, usage: change2, extra, now, throughTimeouts, session: answered }) => {
     // As `update`, best effort, but a commit the journal couldn't take is named: an operator's action is answered
     // `journal_unavailable` for it (draft 2.7's table), not retried or read as the hold having moved.
     let end: BatchEnd | undefined;
     try {
-      end = (await attempts({ opKey, change, usage: change2, extra, now, onStalled: throughTimeouts === true ? ignore : undefined }))?.end;
+      const session = sessions === undefined || answered === undefined ? undefined : { names: personOf(answered.call), change: changeOf(answered.call, answered.found) };
+      end = (await attempts({ opKey, change, usage: change2, extra, now, onStalled: throughTimeouts === true ? ignore : undefined, session }))?.end;
     } catch (error: unknown) {
       return rejectedWith(error) === 'journal_failed' ? 'unavailable' : false;
     }
@@ -1828,7 +1869,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   };
 
   return {
-    ...(sessions === undefined ? {} : { sessionNow }),
+    ...(sessions === undefined ? {} : { sessionNow, handOut }),
     hooks: Object.freeze({
       reconcile,
       usage,

@@ -131,7 +131,7 @@ export type {
   PlanView,
 } from './contracts.js';
 
-// Phase 21C — the response hook's and the session's types and constants (docs/contracts.md §3.5, §3.6); not in use yet
+// Phase 21C — the response hook's and the session's types and constants (docs/contracts.md §3.5, §3.6)
 export { RESPONSE_TIMEOUT_MS, SESSION_IDLE_MS } from './contracts.js';
 export type {
   ProjectedPart,

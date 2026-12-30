@@ -369,17 +369,23 @@ export function withRecords(
  *
  * `expect`: the versions the record is written against. Resolves with how the
  * commit ended, undefined when it threw: only a check-back that hands out a
- * stored answer asks (21B, PR 5c).
+ * stored answer asks (21B, PR 5c). `commit`: what takes the batch, the store
+ * unless the hand-out also joins the person's session (21C contracts §2.4).
  *
  * @since v2.0 (Phase 19)
  */
-export async function commitDenied(store: StateStore, record: CallerEvidenceRecord, expect: Readonly<Record<string, number>> = {}): Promise<CommitResult | undefined> {
+export async function commitDenied(
+  store: StateStore,
+  record: CallerEvidenceRecord,
+  expect: Readonly<Record<string, number>> = {},
+  commit: (batch: CommitBatch) => Promise<CommitResult> = (batch) => store.commit(batch),
+): Promise<CommitResult | undefined> {
   try {
     const fitted = fitRecord(store, record, 'denied').record;
-    const committed = await store.commit(withRecords({ expect, put: {} }, { evidence: [fitted] }));
+    const committed = await commit(withRecords({ expect, put: {} }, { evidence: [fitted] }));
     if (committed.ok || committed.conflict !== 'record_too_large' || !Object.hasOwn(fitted, 'args')) return committed;
     const { args: _args, ...rest } = fitted;
-    return await store.commit(withRecords({ expect, put: {} }, { evidence: [Object.freeze({ ...rest, cut: mergedCut(fitted.cut, 'args') }) as CallerEvidenceRecord] }));
+    return await commit(withRecords({ expect, put: {} }, { evidence: [Object.freeze({ ...rest, cut: mergedCut(fitted.cut, 'args') }) as CallerEvidenceRecord] }));
   } catch {
     // Best effort: the refusal stands either way.
     return undefined;

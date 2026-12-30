@@ -300,6 +300,8 @@ class DealsTool implements MCPackToolDefinition {
 
 `MCPackToolDefinition` is also no longer the SDK 1.x `Tool` type.
 
+**If you wrote a risk engine against an unreleased build of 2.0:** `evaluateResponse` is now called, for each tool answer that somebody can receive, and its signature has changed. It gets the call's context with `response`, a bounded copy of the answer, in place of `result`, and returns `{ scores, rulesFired }` without an `outcome` ([contracts §3.5](contracts.md#35-the-response-hook-public-stable)). One written for the old signature normally throws or returns the wrong shape. The answers still reach the caller, but each is recorded with `response.error` and marks the person's session, so rules on unscreened answers apply. Change the hook, or take it out, before you start this version.
+
 ## Handlers
 
 The context is now `{ toolName, principal, role, signal }`. **`sessionId` is gone**, and reading it gives `undefined` without an error (TypeScript refuses it).

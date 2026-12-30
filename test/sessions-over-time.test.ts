@@ -11,7 +11,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { SESSION_IDLE_MS } from '../src/contracts.js';
-import type { RiskEngine } from '../src/contracts.js';
+import type { CallContext, RiskEngine } from '../src/contracts.js';
 import type { Digest } from '../src/crypto/digest.js';
 import { lowerAnswers, resultKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
@@ -535,7 +535,6 @@ async function deployment() {
           ...createBuildBackend([TOOL]),
           serverInfo: { name: 'over-time', version: '1' },
           holdSweepMs: sweepMs,
-          ...(engine === undefined ? {} : { sessionRulebook: true }),
           journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const, wall: () => time.t, ...io },
           evidenceIo: { log: (line: string) => void log.push(line) },
         }),
@@ -582,6 +581,28 @@ describe('served starts', () => {
     copy = await d.start(third, sessionEndsAt({ lastActivity: T0 + HOUR }) + 1);
     expect((await read(copy.store, sessionNames(third, ALICE.userKey, 'p2'), copy.time.t)).record).toMatchObject({ tools: ['read_customer', 'send'] });
     await copy.stop();
+  });
+
+  it("SS-7: after a principal-key switch a served call still sees its person's session, and moves it", served, async () => {
+    const seen: (readonly string[])[] = [];
+    const engine = {
+      name: 'watcher', version: '1', evaluateResponse: () => ({ scores: { pii: 1 }, rulesFired: [] }),
+      evaluateCall: (ctx: CallContext) => (seen.push(ctx.session!.tools), { outcome: 'allow', scores: {}, rulesFired: [] }),
+    } as unknown as RiskEngine;
+    const d = await deployment();
+    const start = async (principal: LoadedKeyRing, wall: number) => {
+      const copy = await d.start(principal, wall, { engine });
+      const caller = copy.assembled.stdioPrincipal!;
+      await copy.assembled.gate.callTool(caller, 'read_customer', {}, new AbortController().signal);
+      const found = [await keysOf(copy.store), sessionNames(principal, caller.userKey).active.key];
+      await copy.stop();
+      return found;
+    };
+    for (const [principal, wall] of [[old, T0], [both, T0 + HOUR]] as const) {
+      const [found, active] = await start(principal, wall);
+      expect(found).toEqual([active]);
+    }
+    expect(seen).toEqual([[], ['read_customer']]);
   });
 
   it('SS-9: mcpack journal clock-reset after a jump of 30 days, with a key switch at the same start: the refusal ends when it says', served, async () => {

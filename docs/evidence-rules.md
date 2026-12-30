@@ -221,7 +221,7 @@ A run whose outcome is unknown is a dead letter, which only an operator settles 
 
 ### `response.*`: the response hook
 
-Not written yet: no entry point of this build runs a risk engine's `evaluateResponse` ([contracts §3.5](contracts.md#35-the-response-hook-public-stable)). The IDs are listed because the code that writes them is there. On a `completed` record they come after the settlement's own rule; an answer that was checked has the hook's own IDs there instead, and its scores (the 16 highest) in `scores`.
+When the risk engine has `evaluateResponse` ([contracts §3.5](contracts.md#35-the-response-hook-public-stable)): for direct calls, and for runs on approval whose answer is stored. On a `completed` record they come after the settlement's own rule; an answer that was checked has the hook's own IDs there instead, and its scores (the 16 highest) in `scores`.
 
 | Rule ID | Records | Meaning |
 |---|---|---|

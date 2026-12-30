@@ -198,4 +198,10 @@ If a token has an `act` claim, MCPack reads it as the chain of actors. Neither `
 - One budget per department across several owners. There is one person level.
 - A way for an auditor to group an owner's agents from the evidence alone. Records name the exact caller (`quotaKey`, as a keyed digest), not the owner.
 
-<!-- 21C PR 9 adds sessions here: one session per userKey, what grouping agents under an owner shares. Sessions are not switched on yet. -->
+## What agents of one owner share
+
+A session belongs to a person (`userKey`), not to an agent ([contracts §3.6](contracts.md#36-sessions-public-stable)). It holds the tools and data classes that were reached, the highest scores a detector gave, and which answers couldn't be checked. Agents with one `userKey` share one session:
+
+- **What it gives you:** when one agent has read customer data, a rule can hold the email that another agent of the same owner wants to send.
+- **What it costs:** the rule goes by what was reached, not by what the email says, so a harmless email is held too. One agent's unchecked answer or high score counts for all of them.
+- **What it doesn't do:** agents with different `userKey`s share nothing, so data passed from one to the other isn't noticed. MCPack doesn't recognise copied data.

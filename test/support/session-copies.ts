@@ -1,7 +1,7 @@
 /**
  * Copies of one deployment with sessions in use, for `test/session-order.test.ts` (21C contracts §2.4): the pipeline
- * and its quotas over the journal's file store, without a gate, since nothing public switches sessions on yet. What the
- * response hook found is given with each call: the hook itself comes later.
+ * and its quotas over the journal's file store, without a gate. What the response hook found is given with each call.
+ * `test/session-runs.test.ts` puts a whole gate on the same store.
  *
  * **The file is the judge.** Each time a tool starts and each time a caller is answered, the journal's bytes that an
  * `fsync` has covered by then are kept. `judge` opens each of those as a crash at that instant would leave it, and says
@@ -47,7 +47,7 @@ const RULEBOOK = {
     send_email: { needsPlan: false, effect: 'send', sideEffects: 'once', handlerTimeoutMs: 86_400_000 },
   },
 } as unknown as Rulebook;
-const keys = { content: ring(key('c1')), principal: ring(key('p1')) };
+export const keys = { content: ring(key('c1')), principal: ring(key('p1')) };
 export const WITHHELD = "The call ran, but MCPack couldn't confirm that its answer was recorded, so the answer isn't shown.";
 
 /** Where a flush of the journal, or the commit before it, can stop. */
@@ -72,7 +72,7 @@ export interface Found {
 export interface CopyOptions {
   readonly mode?: GateMode;
   readonly checksAnswers?: boolean;
-  /** Not in use, as in every deployment today. */
+  /** Not in use, as in a deployment without labels, session conditions or the hook. */
   readonly sessions?: false;
   readonly riskEngine?: RiskEngine;
   /** Without one, no call reserves anything: a deployment with an engine only. */
@@ -129,7 +129,7 @@ export function deployment(cleanups: (() => unknown)[]) {
     const { mode = 'enforce' } = options;
     const roles = snapshotRoleConfig({ agent: { tools: [...TOOLS] }, finance: { tools: [] } }, [...TOOLS], { mode: 'enforce', allowAll: false });
     const definitions = TOOLS.map((name) => ({ name, description: name, inputSchema: SCHEMA })) as unknown as readonly ToolDefinition[];
-    const rb = normaliseRulebook(RULEBOOK, { tools: definitions, roles, mode: 'enforce', keys: true, sessions: true, warn: () => undefined });
+    const rb = normaliseRulebook(RULEBOOK, { tools: definitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
     const rulebook = options.rulebook === false ? undefined : rb;
     let stop: Stop | undefined;
     let endStop: (how: 'go on' | 'fail') => void = () => undefined;
@@ -307,5 +307,5 @@ export function deployment(cleanups: (() => unknown)[]) {
     }
     return out;
   };
-  return { start, judge, time, sessionKey };
+  return { start, judge, keep, time, sessionKey };
 }

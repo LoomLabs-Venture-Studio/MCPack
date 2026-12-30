@@ -53,11 +53,6 @@ export interface RulebookContext {
    * rulebook is `manifest.rulebook` (19-06).
    */
   readonly path?: string;
-  /**
-   * Accept `dataClasses` and session conditions (Phase 21C). Off, they are unknown keys, as before. No public entry
-   * sets it until sessions are switched on.
-   */
-  readonly sessions?: boolean;
   /** Whether the risk engine has `evaluateResponse`; without it an `unscreened` condition draws a warning. */
   readonly responseHook?: boolean;
 }
@@ -300,7 +295,6 @@ interface Ctx {
   readonly warn: (message: string) => void;
   /** The rulebook's own path: `config.rulebook`, or `manifest.rulebook` (19-06). */
   readonly path: string;
-  readonly sessions: boolean;
   readonly responseHook: boolean;
 }
 
@@ -484,7 +478,7 @@ function readConditions(
   const list = readList(raw, path);
   if (list.length > MAX_CONDITIONS) fail(path, `has ${list.length} conditions; at most ${MAX_CONDITIONS} are allowed.`);
   return list.map((c, i) =>
-    ctx.sessions && isPlainObject(c) && Object.hasOwn(c, 'session')
+    isPlainObject(c) && Object.hasOwn(c, 'session')
       ? readSessionCondition(c, `${path}[${i}]`, ctx)
       : readCondition(c, `${path}[${i}]`, def, target, ctx),
   );
@@ -543,6 +537,7 @@ const TOOL_KEYS = [
   'deadLetter',
   'handlerTimeoutMs',
   'meta',
+  'dataClasses',
 ];
 
 /** Most `meta` rules on one tool (contracts draft §3.3). */
@@ -661,7 +656,7 @@ function readTarget(raw: unknown, path: string, def: ToolDefinition): Normalised
 }
 
 function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinition, ctx: Ctx): NormalisedToolRule {
-  const r = readObject(raw, path, ctx.sessions ? [...TOOL_KEYS, 'dataClasses'] : TOOL_KEYS);
+  const r = readObject(raw, path, TOOL_KEYS);
   const needsPlan = readBoolean(r.needsPlan, `${path}.needsPlan`);
   const effect = r.effect === undefined ? undefined : readString(r.effect, `${path}.effect`);
 
@@ -921,7 +916,6 @@ export function normaliseRulebook(raw: unknown, context: RulebookContext): Norma
     roles: context.roles,
     warn: context.warn ?? ((message) => console.warn(message)),
     path,
-    sessions: context.sessions === true,
     responseHook: context.responseHook === true,
   };
   const top = readObject(raw, path, ['version', 'tools', 'planCaps', 'planApproverRole', 'rollingCaps', 'admission']);
