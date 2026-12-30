@@ -434,7 +434,8 @@ describe('SC-1: without labels or session conditions, the hash and the fingerpri
     const started = await startAssembled(assembled);
     expect({ policyHash: started.policyHash, fingerprint: started.fingerprint }).toEqual({
       policyHash: 'sha384:2220a60e0a810f3676a8187e9f7eb8127a022f945d25d7b9bb72d3b3cb0d688ea7ed786dc72069c71353e36e04cc6222',
-      fingerprint: 'sha384:ac15349c75533f152fa220e5e84de0172126f50387297df95db486bf3d1dcb9071a010916506b09b69977f04f64ef452',
+      // Main's, but for the routes, which are a list since 21D (docs/contracts.md §13.5).
+      fingerprint: 'sha384:a572a1504cad7fb4048bd41bd057c517084d12150576f26bf08aed0260c409d5a423a6fec0e75b39145fd9d59cc3e731',
     });
   });
 });
