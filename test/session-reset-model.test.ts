@@ -15,7 +15,7 @@ import { snapshotRoleConfig } from '../src/roles.js';
 import { applyClockReset } from '../src/serve.js';
 import type { Assembled, JournalSetup, JournalSlot } from '../src/serve.js';
 import { sweepSessions } from '../src/session/over-time.js';
-import { MARK_MS, sessionEnded, sessionEndsAt } from '../src/session/record.js';
+import { MARK_MS, MARK_SLACK_MS, sessionEnded, sessionEndsAt } from '../src/session/record.js';
 import type { SessionRecord } from '../src/session/record.js';
 import { SESSION_PREFIX } from '../src/session/store.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
@@ -121,7 +121,7 @@ function people(r: ReturnType<typeof random>, mark: number): Record<string, unkn
     put[sessionKey(i)] = {
       v: 0, keyCheck: CHECK, startedAt: lastActivity - r.between(0, 3 * DAY), lastActivity,
       scores: { risk: 0.5 }, scoresFull: false, tools: [`tool_${i}`], toolsFull: r.chance(0.2), classes: ['pii'], classesFull: false,
-      unscreened: r.chance(0.5) ? { response_error: lastActivity + MARK_MS - r.between(0, 3 * DAY), response_timeout: r.one([mark, mark + 1, ASKED + MARK_MS + 1, lastActivity + MARK_MS]) } : {},
+      unscreened: r.chance(0.5) ? { response_error: lastActivity + MARK_MS + MARK_SLACK_MS - r.between(0, 3 * DAY), response_timeout: r.one([mark, mark + 1, ASKED + MARK_MS + 1, lastActivity + MARK_MS + MARK_SLACK_MS]) } : {},
       ...(r.chance(0.1) ? { reset: mark - DAY } : {}),
     } satisfies SessionRecord;
     for (let j = r.between(0, 2); j > 0; j -= 1) {

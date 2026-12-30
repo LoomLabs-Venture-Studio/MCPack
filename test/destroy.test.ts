@@ -244,7 +244,6 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
   const assembled = assembleEnforcing(config, {
     ...createBuildBackend(t.definitions),
     serverInfo,
-    ...(options.engine === undefined ? {} : { sessionRulebook: true }),
     ...(store === undefined ? {} : { store }),
     ...(journalDir === undefined ? {} : { journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const, ...options.journalIo } }),
     evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 }, ...log, ...options.evidenceIo },

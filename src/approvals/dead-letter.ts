@@ -22,8 +22,8 @@
  *   characters; else `override_required`.
  * - **Re-dispatch** (`redispatch`): the stored request runs once more under a
  *   new execution and the same idempotency key, through the run on approval's
- *   checks 2 to 7 (`src/approvals/run.ts`), with the plan's expiry alone as
- *   the start batch's `notAfter`. It must name the latest execution, which
+ *   checks 2 to 7 (`src/approvals/run.ts`), with the earlier of the plan's
+ *   expiry and the retention's end as the start batch's `notAfter`. It must name the latest execution, which
  *   must be uncertain (one that was never sent doesn't count as the latest:
  *   `decidingIndex`, 21B); at most `PERSISTED_LIMITS.attempts` executions
  *   (`attempt_limit`); not after the retention ended (`request_deleted`). A
@@ -924,9 +924,10 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
           events: [],
         },
         status,
-        // The dead letter's own hold expiry has passed and doesn't bound it: the plan's alone (QA LOW-7).
-        notAfter: record.planExpiresAt ?? Number.MAX_SAFE_INTEGER,
+        // The dead letter's own hold expiry has passed and doesn't bound it (QA LOW-7): the plan's does, and the retention's end.
+        notAfter: Math.min(record.planExpiresAt ?? Number.MAX_SAFE_INTEGER, read.until),
         executionId: newExecutionId,
+        lost: attempt,
       });
       switch (verdict.kind) {
         case 'retry':

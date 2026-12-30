@@ -370,7 +370,7 @@ What is left at a deadline isn't lost:
 
 Without a compaction in progress, both fit a 10-second stop grace (Docker's default). A compaction in progress adds its checkpoint read (up to 10 s) and the compaction itself, which can take seconds on a journal of 100 MiB or more. A stop grace that runs out means `SIGKILL`, which the journal survives: compaction is crash-safe.
 
-**`destroy({ timeoutMs: 0 })`** waits for nothing: no wait for runs or for callers to read their answers, no final drain, no checkpoint attempt, and the sink's close is waited for within the journal's bound only. So are the records of the answers whose check by a response hook it ends (no entry point uses the hook yet). A compaction already running is waited for to its end. It is what a failed startup and a superseded copy (above) use.
+**`destroy({ timeoutMs: 0 })`** waits for nothing: no wait for runs or for callers to read their answers, no final drain, no checkpoint attempt, and the sink's close is waited for within the journal's bound only. So are the records of the answers whose check by a response hook it ends. A compaction already running is waited for to its end. It is what a failed startup and a superseded copy (above) use.
 
 **Past a deadline, the order still holds.** A step still running is no longer waited for, but the next step doesn't run under it. The sink is closed only once no write to it is in flight, even a write that ignores its abort. The journal's close writes everything the store took, then waits, within its own bound, for the drain's last write and checkpoint append before it releases its locks. So no other copy takes the drain and writes to the same sink meanwhile. A sink write still running past the journal's bound is the one case left: the locks are released all the same.
 
@@ -545,7 +545,7 @@ A principal-key change alone closes nothing: each hold's stored pseudonym is rec
 
 ### People's sessions and the principal key
 
-*Sessions are part of 2.0's response hook and session rules, which are still being built: no call writes one yet.*
+The journal keeps one session per person when the rulebook has data classes or session conditions, or the risk engine has `evaluateResponse` ([contracts §3.6](contracts.md#36-sessions-public-stable)). Without them it keeps none.
 
 A person's session is named by a digest under the principal key, and it ends 24 hours, and up to one more minute, after its last activity. After a principal-key change a session is still read under the older key, and its next activity moves it to the new one. Every start checks the sessions that haven't ended before it writes anything to the journal, so a start that this check refuses doesn't stop the copies that serve:
 

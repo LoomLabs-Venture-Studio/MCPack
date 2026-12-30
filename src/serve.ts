@@ -645,12 +645,6 @@ export interface AssembleInternals {
   readonly enforceIo?: EnforceIo;
   /** Internal (tests): the hold sweep's interval (`GateOptions.holdSweepMs`); default 60 s. */
   readonly holdSweepMs?: number;
-  /**
-   * Internal (tests; 21C): accept a rulebook's `dataClasses` and session conditions, keep sessions when they or an
-   * engine's response hook are there, and run the hook. Only MCPack's own tests build this input, until sessions are
-   * switched on.
-   */
-  readonly sessionRulebook?: boolean;
 }
 
 /** `assemble`'s second argument: the backend and what it served, plus {@link AssembleInternals}. */
@@ -814,8 +808,6 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   assertNoReservedToolNames(names);
   assertNoReservedArguments(input.toolDefinitions);
 
-  // An own property only, so nothing inherited switches it on.
-  const sessions = Object.hasOwn(input, 'sessionRulebook') && input.sessionRulebook === true;
   // The engine's members are read once, here; everything after uses the copy.
   const riskEngine = readRiskEngine(config.riskEngine);
   // One role snapshot, given to both the engine and the gate.
@@ -828,15 +820,14 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
           roles,
           mode: ADMISSION_MODE,
           keys: config.keys !== undefined,
-          sessions,
-          responseHook: sessions && riskEngine?.evaluateResponse !== undefined,
+          responseHook: riskEngine?.evaluateResponse !== undefined,
           path: config.rulebook === undefined ? 'manifest.rulebook' : 'config.rulebook',
         });
   // 21A-16a (contracts draft 5.3, "Hold limits" 4): a tool whose largest stored hold can't fit the journal's record limit
   // refuses startup, so admission's own check of it is only a guard.
   if (gated) assertHoldsFit(names, Object.keys(roles ?? {}), rulebook, config.riskEngine !== undefined);
   // In use (21C contracts §2.1) with a label, a session condition or the engine's response hook; else nothing of a session exists.
-  const usesSessions = sessions && (riskEngine?.evaluateResponse !== undefined || rulebookUsesSessions(rulebook));
+  const usesSessions = riskEngine?.evaluateResponse !== undefined || rulebookUsesSessions(rulebook);
   // The tool pins (§5.4 step 4): taken from the definitions as served, before the engine adds plan_handle.
   const toolSource: ToolSource = Object.freeze({
     upstream: input.upstream?.id ?? input.toolUpstream ?? 'local',
@@ -942,7 +933,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
     policyHash: rulebookHash ?? policyHash(null),
     mode,
     riskEngine,
-    ...(usesSessions ? { sessions: { log: (line: string) => log(line) } } : {}),
+    ...(usesSessions ? { sessions: { log: (line: string) => log(line), olderKeyId: () => contentKeySlot.olderSessionKey } } : {}),
     // Approvals (18-11, 18-12, 18-13): what statements name, the hooks, the developer approver.
     approverResource: identity.resources.approver,
     callerStatus,
@@ -1459,7 +1450,6 @@ function readRiskEngine(value: unknown): RiskEngine | undefined {
     version,
     evaluateCall: (ctx: CallContext, signal: AbortSignal) => evaluateCall.call(engine, ctx, signal),
     ...(evaluatePlan === undefined ? {} : { evaluatePlan: (ctx: PlanContext, signal: AbortSignal) => evaluatePlan.call(engine, ctx, signal) }),
-    // Kept; called only with the internal option `sessionRulebook` until sessions are switched on (21C).
     ...(evaluateResponse === undefined ? {} : { evaluateResponse: (ctx: ResponseContext, signal: AbortSignal) => evaluateResponse.call(engine, ctx, signal) }),
   });
 }
@@ -1480,7 +1470,7 @@ type KeySlot = {
   request?: LoadedKeyRing;
   requestState?: LoadedKeyRing;
   principal?: LoadedKeyRing;
-  /** The older principal key under which this start found live sessions ({@link olderSessionKey}); the gate reads sessions from a later PR on. */
+  /** The older principal key under which this start found live sessions ({@link olderSessionKey}): the gate reads a person's session under it too. */
   olderSessionKey?: string;
 };
 

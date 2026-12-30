@@ -10,12 +10,11 @@ import { copyAnswer, projectAnswer } from '../src/engine/projection.js';
 import { runResponseHook, uncheckedAnswer } from '../src/engine/response.js';
 import type { RespondingEngine } from '../src/engine/response.js';
 import { ENGINE_OUTPUT_PROBLEMS, readResponseOutput } from '../src/engine/risk-engine.js';
-import { assemble } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import { buildCallerEvidence } from '../src/state/records.js';
 import type { CallerEvidenceInput } from '../src/state/records.js';
 import { assembleEnforcing } from './support/enforce.js';
-import { connectGate, testPrincipal } from './support/gate-harness.js';
+import { testPrincipal } from './support/gate-harness.js';
 
 const ctx: CallContext = Object.freeze({
   decisionId: 'dec_1', principal: testPrincipal(), role: 'reader', tool: { name: 'read', sensitive: false, needsPlan: false },
@@ -234,31 +233,5 @@ describe('RH-3', () => {
     expect(() => assembleEnforcing({ allowAll: true, riskEngine }, input())).toThrow(
       'MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function and, when given, an evaluateResponse function.',
     );
-  });
-
-  it.each([
-    ['enforce', assembleEnforcing],
-    ['watch', assemble],
-  ] as const)('until the hook is switched on, a served gate never calls it: %s mode', async (_mode, start) => {
-    const calls = { call: 0, response: 0 };
-    const riskEngine: RiskEngine = {
-      name: 'detector', version: '1',
-      evaluateCall: (c) => ((calls.call += 1), allow(c, new AbortController().signal)),
-      evaluateResponse: () => ((calls.response += 1), { scores: { a: 9 }, rulesFired: [{ id: 'd.one' }] }),
-    };
-    const store = createTestMemoryStateStore();
-    const assembled = start({ allowAll: true, riskEngine }, { ...input(), store });
-    const client = await connectGate(assembled.gate, testPrincipal());
-    try {
-      expect(await client.callTool('read')).toMatchObject(answer());
-      expect(calls).toEqual({ call: 1, response: 0 });
-      const written: string[] = [];
-      for await (const [, entry] of store.scan('evidence/')) written.push(JSON.stringify(entry.value));
-      expect(written).toHaveLength(2);
-      expect(written.join('')).not.toMatch(/d\.one|response\./);
-    } finally {
-      await client.close();
-      await assembled.handle.destroy();
-    }
   });
 });

@@ -69,7 +69,7 @@ import { carriedIds } from '../journal/compaction.js';
 import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { HOLD_ID_PREFIX, holdKeyOf, planHoldEvent, principalDigest, recordedCaller } from '../plans/plan-store.js';
 import type { PlanHoldRecord } from '../plans/plan-store.js';
-import { buildCallerEvidence, buildHoldEvent, evidenceKey, toolRefOf, withRecords } from '../state/records.js';
+import { buildCallerEvidence, buildHoldEvent, evidenceKey, fitRecord, toolRefOf, withRecords } from '../state/records.js';
 import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, Facts, HoldEvent, HoldStatus, ReadOptions, StateStore } from '../state/store.js';
 import type { OperationRecord } from '../pipeline/reserve.js';
 import { isSpent } from '../pipeline/rolling.js';
@@ -736,7 +736,7 @@ export interface HoldStore {
    * result, would mark it so again (19-FIX-duties I-2). See
    * {@link ExecutionSettlement}.
    */
-  executionParts(input: ExecutionSettlement): Promise<BatchParts | undefined>;
+  executionParts(input: ExecutionSettlement): Promise<ExecutionParts | undefined>;
   /**
    * Expire pending holds past their expiry; mark an `executing` hold whose
    * latest execution is past its deadline `uncertain` (the executing copy
@@ -877,6 +877,13 @@ export interface ExecutionSettlement {
   readonly now: number;
   /** Dead-letter retention for an uncertain outcome (default: the store's `deadLetterMs` for the tool, else 7 days). */
   readonly deadLetterMs?: number;
+  /**
+   * The response hook hasn't checked `result` yet (21C contracts §1.4). If it would be stored for the agent to collect,
+   * nothing is sealed or built: the parts are empty and say `unchecked`. Ask the hook, then ask again.
+   */
+  readonly unchecked?: boolean;
+  /** What the hook found: on the `completed` record, the rules after the settlement's own (§5.1). */
+  readonly found?: { readonly scores?: Readonly<Record<string, number>> | undefined; readonly rules?: readonly string[] | undefined } | undefined;
 }
 
 /**
@@ -890,6 +897,17 @@ export interface BatchParts {
   readonly put: Readonly<Record<string, unknown>>;
   readonly evidence: readonly EvidenceRecord[];
   readonly events: readonly HoldEvent[];
+}
+
+/**
+ * An execution's settlement: `collectable` when it stores the tool's answer for the agent to collect, `unchecked` when it
+ * would and the answer isn't checked yet ({@link ExecutionSettlement.unchecked}).
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface ExecutionParts extends BatchParts {
+  readonly collectable?: true;
+  readonly unchecked?: true;
 }
 
 /** What one sweep did; `errors` counts records it skipped after a failure. */
@@ -1026,6 +1044,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     rule: string,
     also: readonly string[] = [],
     toolError = false,
+    scores?: Readonly<Record<string, number>>,
   ): CallerEvidenceRecord =>
     buildCallerEvidence({
       ts: now,
@@ -1037,6 +1056,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       ...toolRefOf(opts.contentKey(), record.tool),
       argHash: fittingArgHash(opts.contentKey(), record.contentHash, DEFAULT_HASH_ALG),
       outcome: phase === 'expired' || phase === 'dead_letter' ? 'deny' : 'allow',
+      ...(scores === undefined ? {} : { scores }),
       planId: record.planId,
       holdId,
       policyHash: record.policyHash,
@@ -1150,6 +1170,9 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     let next: CallHoldRecord = { ...record, executions };
     const put: Record<string, unknown> = {};
     const events: HoldEvent[] = [];
+    // The tool's own answer, stored for the agent: checked before it is sealed (21C contracts §1.4).
+    const collectable = latest && outcome !== 'uncertain' && input.noAnswer !== true && input.result !== undefined;
+    if (collectable && input.unchecked === true) return { expect: {}, put, evidence: [], events, unchecked: true };
     if (latest) {
       // Never sent: the hold goes back to the run before it that decides, if there is one (21B draft 3.4).
       const earlierRun = input.notSent === true ? executions[decidingIndex(executions)] : undefined;
@@ -1191,29 +1214,33 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     }
     put[key] = next;
     const phase = outcome === 'uncertain' ? 'uncertain' : 'completed';
+    const { found } = input;
+    const settledRecord = evidenceFor(
+      holdId,
+      record,
+      phase,
+      evidenceId,
+      now,
+      `hold.${outcome}`,
+      [
+        ...errorRule,
+        ...(input.notSent === true ? ['call.not_sent'] : []),
+        ...(input.startedLate === true ? ['journal.durable_timeout'] : []),
+        // A late success after an operator settled it as not done (ADR-003 §5.4; RD-13).
+        ...(contradicted ? ['settlement.contradicted'] : []),
+        ...earlier,
+        ...(found?.rules ?? []),
+      ],
+      toolError,
+      found?.scores,
+    );
     return {
       expect: { [key]: version },
       put,
-      evidence: [
-        evidenceFor(
-          holdId,
-          record,
-          phase,
-          evidenceId,
-          now,
-          `hold.${outcome}`,
-          [
-            ...errorRule,
-            ...(input.notSent === true ? ['call.not_sent'] : []),
-            ...(input.startedLate === true ? ['journal.durable_timeout'] : []),
-            // A late success after an operator settled it as not done (ADR-003 §5.4; RD-13).
-            ...(contradicted ? ['settlement.contradicted'] : []),
-            ...earlier,
-          ],
-          toolError,
-        ),
-      ],
+      // With what the hook found it is fitted to the record limit: a settlement is never refused for its size (§5.1).
+      evidence: [found === undefined ? settledRecord : fitRecord(store, settledRecord, 'denied').record],
       events,
+      ...(collectable ? { collectable } : {}),
     };
   };
 

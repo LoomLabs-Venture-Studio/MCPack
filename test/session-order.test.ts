@@ -18,7 +18,7 @@ import { MCPackEngine } from '../src/core.js';
 import { createGate } from '../src/gate.js';
 import { ANSWER_WAIT_MS, REJOIN_AFTER_MS } from '../src/pipeline/reserve.js';
 import { snapshotRoleConfig } from '../src/roles.js';
-import { MARK_MS } from '../src/session/record.js';
+import { MARK_MS, MARK_SLACK_MS } from '../src/session/record.js';
 import { UpstreamNotSentError } from '../src/transport/upstream-http.js';
 import { ALICE, BOB, T0 } from './support/journal-gate.js';
 import { answerOf, answerWaits, deployment, POINTS, WITHHELD } from './support/session-copies.js';
@@ -382,7 +382,7 @@ describe('SS-11: turns', () => {
     const now = (await d.judge(true)).get('now')!;
     // The highest score each name was given, in whatever order they landed.
     expect(now.session!.scores).toEqual(Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`s${i}`, (MANY - 15 + i) / MANY])));
-    expect(now.session!.unscreened).toEqual({ response_timeout: T0 + MARK_MS });
+    expect(now.session!.unscreened).toEqual({ response_timeout: T0 + MARK_MS + MARK_SLACK_MS });
     expect(now.records.filter((r) => r.endsWith('/completed'))).toHaveLength(MANY);
     return all.reduce((sum, copy) => sum + copy.tries('completed').length, 0);
   };

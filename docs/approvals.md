@@ -26,7 +26,7 @@ More than one rule can hold one call (the rulebook's thresholds and conditions, 
 
 - When the engines that hold a call name different approver roles, the call isn't held: it is refused with `hold.approvers_incompatible` (a plan, with `plan.approvers_incompatible`). The `denied` record names that rule first and then every engine's hits, so the operator can see which rules disagreed. Change a rule so they agree.
 - More than 16 distinct rules in one hold is refused with `hold.too_many_rules`.
-- On approval the gate re-checks the call against exactly what was approved. If the rules now hold it for other rules (from another engine, or for another approver role), the run is refused with `rules.other_hold`, and the approver decides again on a new call.
+- On approval the gate re-checks the call against exactly what was approved. If the rules now hold it for other rules (from another engine, or for another approver role), the run is refused with `rules.other_hold`, and the approver decides again on a new call. Rules on the person's session ([contracts §3.6](contracts.md#36-sessions-public-stable)) are judged with the session as it is then, so an approval can end because one of the person's agents reached more data, or got an answer that couldn't be checked, while the call waited.
 - **A hold made by an earlier development build** can't be compared, so it is ended at the first start of a build that has these rules (`hold.legacy`; a plan, `plan.legacy`), and the agent asks again.
 
 ## When the tool server changes
@@ -188,7 +188,7 @@ Rules for an approval screen:
 
 - **The held request** (the canonical `{ tool, arguments }`) must fit **8 KiB**. A larger call is denied with the generic refusal, not held (evidence fact `hold.request_too_large`). At startup MCPack warns about a holdable tool with a string argument that has no `maxLength`: give it one.
 - **The facts** must fit 1 KiB; a call whose mandatory facts don't fit is denied, not held (`hold.facts_unshowable`).
-- **The held result.** The result of a run on approval is handed out only once it is on disk: while the disk or another copy holds it up, the agent reads that the call was approved and is running, and can ask again. It is kept for the agent's check-back for 24 hours, up to **8 KiB** of JSON. A longer result keeps its text content cut to fit, followed by one text item: `[MCPack: this result was cut to fit 8 KiB; its full length was N bytes.]`. Other content items are dropped from a cut result, and `isError` is kept. A tool whose held results matter in full should return a reference (an ID or a URL) rather than the data.
+- **The held result.** The result of a run on approval is handed out only once it is on disk: while the disk or another copy holds it up, the agent reads that the call was approved and is running, and can ask again. A risk engine with `evaluateResponse` has checked it by then, once. It is kept for the agent's check-back for 24 hours, up to **8 KiB** of JSON. A longer result keeps its text content cut to fit, followed by one text item: `[MCPack: this result was cut to fit 8 KiB; its full length was N bytes.]`. Other content items are dropped from a cut result, and `isError` is kept. A tool whose held results matter in full should return a reference (an ID or a URL) rather than the data.
 
 ## Configuration
 
@@ -252,7 +252,7 @@ The approver API is a thin HTTP adapter over the in-process approval queue, `han
 
 ## Dead letters and the override role
 
-A run on approval whose outcome is unknown (its handler timed out, or its copy died mid-run) becomes a **dead letter**: status `uncertain`. Nothing re-runs it automatically. (A first run that was never sent is no dead letter: the hold is `failed`, and the agent is told that nothing was sent and that the approval is used up, so it must ask again.) Its request is kept for the tool's `deadLetter.retentionDays` (default 7), and an operator settles it. The end counts from that moment by MCPack's clock, before the sweep has deleted the request: the views no longer show it, and `redispatch` answers `request_deleted`. A `redispatch` whose start is already being written when the time ends can still run.
+A run on approval whose outcome is unknown (its handler timed out, or its copy died mid-run) becomes a **dead letter**: status `uncertain`. Nothing re-runs it automatically. (A first run that was never sent is no dead letter: the hold is `failed`, and the agent is told that nothing was sent and that the approval is used up, so it must ask again.) Its request is kept for the tool's `deadLetter.retentionDays` (default 7), and an operator settles it. The end counts from that moment by MCPack's clock, before the sweep has deleted the request: the views no longer show it, and `redispatch` answers `request_deleted`.
 
 ```ts
 rulebook: {
@@ -271,7 +271,7 @@ rulebook: {
 - **`settle_not_done`** with a `proofRef` the tool's `ProofVerifier` confirms: the call had no effect; its reservation is released.
 - **`settle_not_done` without confirmed proof is an override**: only the tool's `overrideRole` may do it, and only with a written `reason` (at most 500 characters). It is recorded as an override. `overrideRole` must differ from `role`.
 - **After the tool server or its credential changed,** a `ProofVerifier` may look at the new account, find nothing and confirm wrongly. Check the old account, and settle with the override if in doubt.
-- **`redispatch`**: run it again, naming the latest execution, which must be `uncertain`; it carries the same idempotency key. At most 8 attempts per hold.
+- **`redispatch`**: run it again, naming the latest execution, which must be `uncertain`; it carries the same idempotency key. At most 8 attempts per hold. Rules on the person's session count what the call's own earlier run added, so a rule on a data class that the tool itself reaches can refuse the run again (`rules_changed`): settle the dead letter, and let the agent call again.
 - **A run that was never sent doesn't count as the latest.** When MCPack can't reach or verify an HTTP tool server, or a `redispatch` is [recorded too late](#after-a-503-journal_unavailable), the run's execution is `failed` with `notSent: true`, its usage is given back, and the hold is the same dead letter as before. Run it again by naming the same execution as the first time. Each such run counts toward the 8.
 - **`httpStatus` on an execution** is the HTTP status the tool server answered with instead of a result. It doesn't prove that nothing happened: a gateway can send one after the work was done.
 

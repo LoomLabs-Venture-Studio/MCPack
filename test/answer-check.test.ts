@@ -1,5 +1,5 @@
 // The response hook on direct calls (21C PR 8; 21C contracts §1.2 to §1.4, §5.1 to §5.3): RH-2 (direct calls), RH-4,
-// RH-5, and what a detector, a log or a count can't do. Reached through the internal option: no entry point has it yet.
+// RH-5, and what a detector, a log or a count can't do. Runs on approval: `test/session-runs.test.ts`.
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,7 @@ import type { BuildToolDefinition, ClientBackend } from '../src/backend.js';
 import type { CallContext, Decision, ResponseContext, ResponseOutput, RiskEngine } from '../src/contracts.js';
 import { ANSWER_LINE_MS, createAnswerCheck } from '../src/engine/answer-check.js';
 import { inTime } from '../src/engine/response.js';
+import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import { createHttpBackend } from '../src/http-backend.js';
 import { readHttpUpstreamFiles } from '../src/http-upstream.js';
 import type { HttpUpstream } from '../src/http-upstream.js';
@@ -28,7 +29,7 @@ import { textOf } from './support/counting-upstream.js';
 import { assembleEnforcing } from './support/enforce.js';
 import { startHttpsUpstream } from './support/https-upstream.js';
 import type { Fault } from './support/https-upstream.js';
-import { separateApproverMapping, stdioWithApproverApi } from './support/separate-approver.js';
+import { separateApprover, separateApproverMapping, stdioWithApproverApi } from './support/separate-approver.js';
 import { certificates } from './support/upstream-http-kit.js';
 
 const TOKEN = 'CANARY-credential-0123456789abcdef';
@@ -87,7 +88,7 @@ async function served(parts: Pick<ClientBackend, 'backend' | 'toolDefinitions'>,
     ...(options.store !== undefined ? { manifest: sealed(parts, options) } : options.rulebook === undefined ? {} : { rulebook: options.rulebook }),
   };
   const log = options.log ?? ((line: string) => void (/^MCPack: (an answer|a person)/.test(line) && lines.push(line)));
-  const input = { ...parts, serverInfo: { name: 'answers', version: '1' }, store, sessionRulebook: true, evidenceIo: { log } };
+  const input = { ...parts, serverInfo: { name: 'answers', version: '1' }, store, evidenceIo: { log } };
   const assembled = await startAssembled((options.mode === 'watch' ? assemble : assembleEnforcing)(config as never, input as never));
   cleanups.push(() => assembled.handle.destroy({ timeoutMs: 0 }));
   const values = async <T>(prefix: string): Promise<T[]> => {
@@ -157,6 +158,52 @@ const stdio = async () => {
   cleanups.push(() => parts.backend.close?.());
   return parts;
 };
+
+describe('one person, data read, then another call: each mode of a server, enforce and watch', () => {
+  /** How far the system clock is put ahead: a tool that takes its time. */
+  let ahead = 0;
+  it.each([
+    ['build', async () => build(HANDLERS), 'ok'],
+    ['wrap', () => wrapped(HANDLERS), 'ok'],
+    ['HTTP upstream', () => remote(), 'ok'],
+    ['stdio upstream', stdio, 'echo'],
+    // A run whose answer repeated MCPack's credential: its own fixed text is stored, and nothing of it is checked.
+    ['HTTP upstream, a withheld answer', () => remote({ echoes: (x) => ((ahead += 120_000), FAULTS['echoes']!(x)) }), 'echoes'],
+  ] as const)('%s', { timeout: 30_000 }, async (_name, start, name) => {
+    const checks = name === 'echoes' ? 0 : 1;
+    const { now } = Date;
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + ahead);
+    for (const mode of ['enforce', 'watch'] as const) {
+      const { engine, seen } = detector();
+      const parts = await start();
+      const held = { needsPlan: false, effect: 'read', sideEffects: 'none', dataClasses: ['customer'], hold: { when: [{ id: 'after-customer', session: 'reached', dataClass: 'customer' }], approverRole: 'approver' } };
+      const d = await served(parts, { mode, engine, rulebook: rulebookOf(Object.fromEntries(parts.toolDefinitions.map((t) => [t.name, held]))) });
+      const first = JSON.stringify(await d.call(name));
+      const second = await d.call(name);
+      if (mode === 'watch') {
+        expect([JSON.stringify(second), seen.length]).toEqual([first, 2 * checks]);
+        expect((await d.values<CallerEvidenceRecord>('evidence/')).flatMap(({ wouldBe }) => wouldBe ?? [])).toEqual([{ outcome: 'hold', stage: 'rules' }]);
+        continue;
+      }
+      const { hold_id: id, status } = JSON.parse(textOf(second)) as { hold_id: string; status: string };
+      expect([status, seen.length]).toEqual(['held', checks]);
+      const { statementDigest } = (await d.values<CallHoldRecord>('hold/')).find(({ kind }) => kind === 'call')!;
+      expect(await d.gate.approvals.decide(separateApprover(), id, { decision: 'approve', statementDigest })).toMatchObject({ ok: true });
+      await d.gate.runsIdle();
+      const joined = (await d.session())!.lastActivity;
+      const handedOut = textOf(await d.call(name, { hold_id: id }));
+      expect(seen).toHaveLength(2 * checks);
+      if (checks === 0) {
+        expect(handedOut).toBe(WITHHELD_TEXT);
+        // Its tool joined before it ran; the text that came two minutes later joined nothing.
+        expect(joined).toBeLessThan(Date.now() - 60_000);
+        continue;
+      }
+      expect(seen[1]).toMatchObject({ response: { parts: [{ text: handedOut }] }, session: { dataClasses: ['customer'] } });
+      expect((await d.completed()).map(({ scores, rulesFired }) => [scores, rulesFired.at(-1)])).toEqual([[{ pii: 0.5 }, 'd.pii'], [{ pii: 0.5 }, 'd.pii']]);
+    }
+  });
+});
 
 describe('RH-2: exactly one run for a direct answer that somebody can receive', () => {
   it.each([
