@@ -120,6 +120,8 @@ await serveStdio();
 | In evidence, `upstream` | Absent | The server's `id` |
 | Its pin in the manifest | Under `local` | Under the server's `id` |
 
+**A handler of your own that computes without a pause stops the whole gate.** A server's call can then pass its handler timeout and stay uncertain, though the server answered. Put long computing in a worker, or in a server of its own.
+
 ### What ends waiting approvals and plans
 
 **Decide everything that waits before you add a server, also when you go from one server to two.** This surprises people: the approvals you have don't name the new server, and still nobody can use them. Every new tool needs an entry in the rulebook, so the rulebook changes, and nothing that was made under the old one can be used while the new one is in force. An approval that somebody tries to give then is refused for good, and the agent has to ask again.
@@ -130,11 +132,11 @@ Otherwise, an approval or a plan belongs to the tool servers of the tools it nam
 |---|---|
 | change one server's password, address or command | What names that server ends, at the next start. That includes a plan over several servers, with the calls that wait under it. The rest stays. |
 | add a server, or a tool of your own | Nothing ends, but **with a rulebook nothing that waits can be used while the rulebook is different** (above). |
-| remove or rename a server | What names that server ends. The rulebook has changed too, so the rest can't be used either. |
+| remove or rename a server, or remove a tool of your own | What names it ends. With a rulebook, that has changed too, so the rest can't be used either. |
 | go back to the same rulebook | What still waits can be used again, until it expires. A call that somebody tried to approve in the meantime can't: that approval was refused for good. |
 | change your own code or its account | **Nothing ends:** MCPack can't see which account your code uses. Deny what waits for that tool yourself. |
 
-So decide what is waiting before any change to the list of servers, and settle dead letters before you remove one. Never give the `id` of an old server to another one: whoever settles the new server's calls could read the old one's. With a journal, each of these changes needs a higher `deployment.generation`.
+So decide what is waiting before any change to the list of servers, and settle dead letters before you remove a server or a tool of your own. The start says how many approvals and plans it ended, and how many can't be used while this rulebook is in force. Never give the `id` of an old server to another one: whoever settles the new server's calls could read the old one's. With a journal, each of these changes needs a higher `deployment.generation`.
 
 ### When one server stops or breaks
 

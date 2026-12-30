@@ -1062,8 +1062,8 @@ A call the rulebook or the engine holds is sealed and stored; a person decides i
 A run's tool may answer after its execution was marked `uncertain` (its own handler timeout, or the sweep's `copy_died` past its deadline), or after an operator settled the dead letter (`settled_done` or `settled_not_done`) while the run was still going. "Late" below means after the run's own timeout.
 
 **What is no answer.** A handler timeout and a lost reply are not results, and the rules below drop them. MCPack's own failures are never recorded as the tool's answer:
-- **Its own abort.** At a handler timeout, wrap and proxy mode cancel the request upstream. In build mode, a handler that throws exactly `ctx.signal.reason`, the gate's own abort, gives no answer; an error of its own is still its answer.
-- **A lost connection** (wrap and proxy mode): the wrapped server closes, or the proxy upstream exits during the call. A call made after a stdio upstream has gone is never sent (below). A run on approval that loses its connection before its timeout becomes a dead letter with `errorClass` `lost_reply` and nothing stored; a `sideEffects: 'none'` tool's run fails.
+- **Its own abort.** At a handler timeout, wrap and proxy mode cancel the request upstream. In build mode, a handler that throws exactly `ctx.signal.reason`, the gate's own abort, gives no answer; an error of its own is still its answer. An operator's own tool in proxy mode follows the rule for build mode.
+- **A lost connection** (wrap and proxy mode): the wrapped server closes, or the proxy upstream exits during the call. A call made after a stdio upstream has gone is never sent (below). A run on approval that loses its connection before its timeout becomes a dead letter with `errorClass` `lost_reply` and nothing stored; a `sideEffects: 'none'` tool's run fails. An operator's own tool in proxy mode follows the rule for build mode.
 - **An HTTP status** (HTTP upstreams): the tool server answered the call with an HTTP refusal, or with nothing usable. MCPack can't prove that nothing happened, so it is a lost reply too, for every status. The execution's `httpStatus` keeps the status for the operator; the server's text is dropped.
 - **Never sent** (proxy mode): MCPack couldn't reach or verify the tool server, or couldn't open a session with it, so the call never left the gate. That is certain, and settled on its own (below).
 - **What the upstream sent itself is its answer,** as a build-mode handler's own throw is: a JSON-RPC error, an `isError` result, or a result that isn't valid.
@@ -1450,7 +1450,7 @@ export type CallerEvidenceRecord = EvidenceBase & {
   readonly planId: string | null;
   readonly holdId: string | null;
   readonly engine?: { readonly name: string; readonly version: string };
-  /** Proxy mode: the upstream's configured ID; wrap mode: `'wrap'`; absent in build mode, for an operator's own tool, for a server that is no longer configured, and on records about no upstream tool (a plan's `declare_intent`, a hashed name). Added when the record is committed. */
+  /** Proxy mode: the upstream's configured ID; wrap mode: `'wrap'`; absent in build mode, for an operator's own tool, for a server that is no longer configured or for a tool its server no longer lists, and on records about no upstream tool (a plan's `declare_intent`, a hashed name). Added when the record is committed. */
   readonly upstream?: string;
   /** The facts the evidence profile discloses: null under `'minimal'`; the rulebook's declared facts under `'facts'` and `'raw'`, or null on a record with none to give (a refusal before the arguments parsed, a plan). */
   readonly facts: Facts | null;
@@ -2810,7 +2810,7 @@ mcpack manifest pins --upstream <id> --url <https-url> [--bearer <file>] [--secr
 ```
 
 - **The first form** starts `<command>` as proxy mode starts an upstream (`PATH` plus each `--env` variable). It lists the command's tools through every page of `tools/list`. It refuses, as proxy mode's startup does, a repeated cursor and a name listed twice. It prints the manifest's `tools` array, and stops the command. `--timeout-ms` is a whole number from 1 to 600,000 (default 30,000).
-- **The second form** reads a JSON array of tools in their `tools/list` wire form: `{ name, description?, inputSchema? }`, other members ignored. It covers build mode (`local`) and wrap mode (`wrap`).
+- **The second form** reads a JSON array of tools in their `tools/list` wire form: `{ name, description?, inputSchema? }`, other members ignored. `local` is build mode's tools, and an operator's own tools in proxy mode; `wrap` is wrap mode's. A name with a dot is accepted for a pin under `local`, and a proxy gate refuses it.
 - **The third form** is for a remote server over HTTPS. `--secret-header Authorization:Token=/path` sends `Authorization: Token <content>`; without `:<scheme>` the file's content is sent as it is; `--bearer <file>` is short for `Authorization:Bearer`. The URL, headers and files follow proxy mode's rules, and the connection and the list are read through the same code as the gate. No login test runs and no tool is called: it opens a session, lists every page and ends the session.
   - `--timeout-ms` limits the whole run, from the first connection through `initialize` to the last page of the list. The 10 s limit on each connection stays. In the first form it stays a limit per request.
   - `--url` can't be combined with `--tools`, `--env` or a command after `--`. `--bearer`, `--secret-header`, `--header` and `--ca` need `--url`.
