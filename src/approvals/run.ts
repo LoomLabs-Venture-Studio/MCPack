@@ -81,7 +81,7 @@
  * | a result | `completed`, stored | `completed`, stored |
  * | a tool error result | `failed`, stored, usage released | `uncertain` (`tool_error`), stored for the operator, a dead letter |
  * | no answer in the handler timeout | `failed`, usage released; no dead letter, no `hold.uncertain` | `uncertain` (`handler_timeout`), still reserved, a dead letter |
- * | never sent: an HTTP upstream's call that didn't leave the gate (21B, `isNotSent`), or a start batch that landed late | `failed` with `notSent`, usage released; the hold follows the run before it | the same: no dead letter for this run |
+ * | never sent: a proxy upstream's call that didn't leave the gate (21B, `isNotSent`), or a start batch that landed late | `failed` with `notSent`, usage released; the hold follows the run before it | the same: no dead letter for this run |
  * | no answer at all: the connection to the tool lost mid-call, or another failure MCPack made itself (20-FIX-3, `isNoAnswer`) | `failed`, usage released; no dead letter, no `hold.uncertain` | `uncertain` (`lost_reply`), still reserved, a dead letter |
  *
  * A result that comes after the timeout settles that execution through the
@@ -99,7 +99,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
-import { httpStatusOf, isNoAnswer, isNotSent, isWithheld, NOT_SENT_WORDS } from '../backend.js';
+import { httpStatusOf, isNoAnswer, isNotSent, isWithheld, NOT_SENT_WORDS, STOPPED_RUN_TEXT } from '../backend.js';
 import { canonicalise } from '../canonical.js';
 import type { GateMode, Principal } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
@@ -111,7 +111,7 @@ import { parseKeyedDigest } from '../journal/format.js';
 import { retiredRing } from '../keys/provider.js';
 import type { UpstreamBinding } from '../manifest/fingerprint.js';
 import { deadLetterEnded, matchesContentHash, readStoredPrincipal, requestKeyOf, sameHold } from '../holds/hold-store.js';
-import type { BatchParts, CallHoldRecord, EngineRun, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredExecution, StoredRequest } from '../holds/hold-store.js';
+import type { BatchParts, CallHoldRecord, EngineRun, HoldStore, KnownExecutionErrorClass, KnownHoldRefusal, ReadHold, RecordedDecision, StoredExecution, StoredRequest } from '../holds/hold-store.js';
 import { sealAd } from '../crypto/seal.js';
 import { beforeTry, D9_RULES, highestScores, operationKeyOf } from '../pipeline/reserve.js';
 import type { OperationRecord, Quotas, UsageChange } from '../pipeline/reserve.js';
@@ -125,7 +125,7 @@ import { sessionView } from '../session/record.js';
 import { buildHoldEvent } from '../state/records.js';
 import type { ApprovalEvidence, ReadOptions } from '../state/store.js';
 import type { CallerStatusAsk } from './caller-status.js';
-import type { ApprovalRefusal } from './rule-ar.js';
+import type { KnownApprovalRefusal } from './rule-ar.js';
 
 /** Handler timeout of a run whose tool has no rulebook entry (a hold made by a configured engine). */
 export const DEFAULT_RUN_TIMEOUT_MS = 30_000;
@@ -226,10 +226,10 @@ export interface RunAttempt {
  */
 export type RunVerdict =
   | { readonly kind: 'retry' }
-  | { readonly kind: 'refuse'; readonly reason: ApprovalRefusal; readonly rule: string }
+  | { readonly kind: 'refuse'; readonly reason: KnownApprovalRefusal; readonly rule: string }
   | {
       readonly kind: 'final';
-      readonly refusal: HoldRefusal;
+      readonly refusal: KnownHoldRefusal;
       readonly rule: string;
       /** A secret limit refused it (a cap-derived plan limit or a rolling cap): the agent's check-back gets the generic refusal (D-18-41). */
       readonly generic?: true;
@@ -243,7 +243,7 @@ export type RunVerdict =
  *
  * @since v2.0 (Phase 20)
  */
-export function finalRules(verdict: { readonly refusal: HoldRefusal; readonly rule: string }): readonly string[] {
+export function finalRules(verdict: { readonly refusal: KnownHoldRefusal; readonly rule: string }): readonly string[] {
   const refusal = `hold.${verdict.refusal}`;
   return verdict.rule === refusal ? [refusal] : [refusal, verdict.rule];
 }
@@ -262,7 +262,7 @@ export interface Runner {
  * policy and the call are what they were when the hold was made, so no other
  * hint can come back here.
  */
-function planRefusal(check: Extract<PlanCheck, { ok: false }> | undefined): HoldRefusal {
+function planRefusal(check: Extract<PlanCheck, { ok: false }> | undefined): KnownHoldRefusal {
   return check?.hint === 'over_limits' ? 'over_limits' : 'plan_expired';
 }
 
@@ -359,7 +359,7 @@ export function createRunner(opts: RunnerOptions): Runner {
   ): Promise<RunVerdict | { readonly kind: 'go'; readonly staged: StagedCall; readonly run: RunContext; readonly execution: StoredExecution }> => {
     const { holdId, hold } = input;
     const { record } = hold;
-    const final = (refusal: HoldRefusal, rule: string, generic = false): RunVerdict =>
+    const final = (refusal: KnownHoldRefusal, rule: string, generic = false): RunVerdict =>
       generic ? { kind: 'final', refusal, rule, generic: true } : { kind: 'final', refusal, rule };
     const now = opts.now();
     const rule = ruleOf(record.tool);
@@ -545,7 +545,7 @@ export function createRunner(opts: RunnerOptions): Runner {
     const now = opts.now();
     const none = sideEffects === 'none';
     let outcome: 'completed' | 'failed' | 'uncertain';
-    let errorClass: StoredExecution['errorClass'];
+    let errorClass: KnownExecutionErrorClass | undefined;
     let result: CallToolResult | undefined;
     let usage: UsageChange = 'keep';
     // A failure MCPack made itself (isNoAnswer: the connection lost mid-call) is no answer from the tool, never its
@@ -553,7 +553,15 @@ export function createRunner(opts: RunnerOptions): Runner {
     const answered = (settlement.kind === 'result' || settlement.kind === 'late') && !isNoAnswer(settlement.result);
     const reason = settlement.kind === 'result' ? isNotSent(settlement.result) : undefined;
     const startedLate = settlement.kind === 'started_late';
-    const unsent = startedLate ? STARTED_LATE_WORDS : reason === undefined ? undefined : NOT_SENT_WORDS[reason];
+    const notRun = (words: string): string =>
+      `Not run: ${words}. Nothing was sent, and its usage was given back. This approval is used up: call the tool again to ask for a new one.`;
+    const unsent = startedLate
+      ? notRun(STARTED_LATE_WORDS)
+      : reason === undefined
+        ? undefined
+        : reason === 'stopped'
+          ? STOPPED_RUN_TEXT
+          : notRun(NOT_SENT_WORDS[reason]);
     const httpStatus = settlement.kind === 'result' ? httpStatusOf(settlement.result) : undefined;
     if (answered) {
       result = settlement.result;
@@ -570,8 +578,7 @@ export function createRunner(opts: RunnerOptions): Runner {
       // only for a hold with no other run, in the batch that gives the usage back.
       outcome = 'failed';
       usage = 'release';
-      const text = `Not run: ${unsent}. Nothing was sent, and its usage was given back. This approval is used up: call the tool again to ask for a new one.`;
-      result = { content: [{ type: 'text', text: `${text} (decision ${run.decisionId})` }], isError: true };
+      result = { content: [{ type: 'text', text: `${unsent} (decision ${run.decisionId})` }], isError: true };
     } else if (none) {
       // A read that never answered changed nothing: failed, released, never a dead letter (GN-4).
       outcome = 'failed';

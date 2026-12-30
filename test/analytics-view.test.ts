@@ -184,7 +184,8 @@ describe('usageEventOf: what each evidence record is', () => {
       ts: 1, phase: 'checkpoint', decisionId: 'cp_1', policyHash: POLICY, reason: 'first', nextHash: { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' },
     });
     const gap = buildGateEvidence({ ts: 1, phase: 'gap', decisionId: 'gap_1', policyHash: POLICY, cause: 'torn_tail', lastGoodSeq: 3, discardedBytes: 10 });
-    for (const record of [clock, checkpoint, gap]) expect(usageEventOf(record)).toBeUndefined();
+    const start = buildGateEvidence({ ts: 1, phase: 'start', decisionId: 'wr_1', policyHash: POLICY, start: { mode: 'enforce', generation: 1, stdioServers: ['files'], declaration: [] } });
+    for (const record of [clock, checkpoint, gap, start]) expect(usageEventOf(record)).toBeUndefined();
   });
 });
 

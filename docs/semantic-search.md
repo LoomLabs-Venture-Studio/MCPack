@@ -62,6 +62,12 @@ final = semanticWeight * normalize(semanticScore) + keywordWeight * normalize(ke
 
 where `normalize(...)` is a min-max normalization over the candidate set for that single query (so semantic and keyword scores share the [0, 1] range before they're combined).
 
+**What is ranked (since 2026-12-30).** Results depend only on the tools the caller's role may see:
+
+- Those tools are selected first. Both scores are computed, normalized and ranked over them alone, and the keyword path does the same.
+- A tool is left out only if neither score is above 0 before normalization. The lowest of the visible tools is not dropped for being the lowest, so a role that sees one or two tools still finds them.
+- Tools with equal combined scores keep the order of the tool list. A score that is the same for every visible tool counts as 0 for all of them.
+
 **Default weights** (per DEC-v11-08):
 
 - `semanticWeight: 0.7`

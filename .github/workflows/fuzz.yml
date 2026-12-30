@@ -1,7 +1,7 @@
 name: Fuzz
 
-# Seeded fuzzing of the front door (test/fuzz/; plan 22, section 6), on pull
-# requests: the self-test (planted faults must be found), then the saved cases
+# Seeded fuzzing of the front door, the approver API and the gate's decisions on
+# calls and plans (test/fuzz/; plan 22, section 6), on pull requests: the self-test (planted faults must be found), then the saved cases
 # and a set count of new ones from seed 1.
 #
 # Nothing here runs a new seed. This repository's logs are public, and a seed

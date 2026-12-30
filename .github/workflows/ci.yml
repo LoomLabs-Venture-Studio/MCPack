@@ -550,7 +550,7 @@ jobs:
           echo "MCPACK_E2E_FAULT=drop-last-checkpoint: exit $code"
           test "$code" -eq 1
           grep -qF 'FAIL  auditor   checkpoints.jsonl: the last checkpoint anchors' "$log"
-          grep -qF 'the last checkpoint names evidenceSeq 1 (' "$log"
+          grep -qF 'the last checkpoint names evidenceSeq 2 (' "$log"
 
       - name: 'Self-test: MCPACK_E2E_FAULT=evidence-after-delivery fails the run (exit 1)'
         run: |

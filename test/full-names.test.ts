@@ -305,6 +305,40 @@ describe('GW-N2 and GW-N5: startup, manifestToolPins and the command refuse and 
     expect(await refusalOf(async () => start(await stdioServer(LONGEST_ID, `--tool=${JSON.stringify(over)}`)))).toContain('tools[5].name is longer than 128 bytes');
   });
 
+  describe('a pin written by hand that no gate can serve is refused by the reader: startup, manifest check and manifest hash', () => {
+    const digest = `sha384:${'0'.repeat(96)}`;
+    const written = (upstream: string, name: string): string =>
+      file(JSON.stringify({ mcpackManifest: 1, deployment: { id: 'n', generation: 1 }, rulebook: null, tools: ['fine', name].map((each) => ({ name: each, upstream, inputSchema: digest, description: digest })) }));
+
+    it.each([
+      ['a kept ID', 'mcpack-x', 'read', 'my-mcpack', 'read'],
+      ['constructor as the ID', 'constructor', 'read', 'constructors', 'read'],
+      ['a "*"', ID, 'mail.*', ID, 'mail.x'],
+      ['an invisible character', ID, 're\u200bad', ID, 're ad'],
+      ['a name too long with its ID', ID, 'n'.repeat(123), ID, 'n'.repeat(122)],
+      ['one of MCPack\'s three names under local', 'local', 'call_tool', ID, 'call_tool'],
+      ['a "*" under wrap, however long', 'wrap', `${'n'.repeat(200)}*`, 'wrap', 'n'.repeat(201)],
+    ])('%s', async (_label, upstream, name, goodUpstream, goodName) => {
+      // manifestToolPins' own words, at the pin's place in the file.
+      const [, member, reason] = /^MCPack: (?:tools\[1\]\.)?(upstream|name) (.*)\.$/s.exec(await refusalOf(() => manifestToolPins([{ name: 'fine' }, { name }], upstream)))!;
+      const bad = written(upstream, name);
+      const words = `manifest.tools[${member === 'upstream' ? 0 : 1}].${member} ${name.length > 200 ? 'has a "*", which no tool name may hold; rename the tool' : reason} (in the manifest file ${JSON.stringify(bad)}).`;
+      expect(await refusalOf(() => loadManifest(bad))).toBe(`MCPack: ${words}`);
+      for (const command of ['check', 'hash']) expect(await cli('manifest', command, bad)).toEqual({ code: MCPACK_EXIT.invalid, stdout: '', stderr: `mcpack: ${words}\n` });
+      expect((await cli('manifest', 'check', written(goodUpstream, goodName))).code).toBe(MCPACK_EXIT.ok);
+    });
+
+    it('a name over 128 bytes under local is none: build mode serves it with the pin that its refusal printed', async () => {
+      const tools = [{ ...named('n'.repeat(140)), handler: () => 'ok' }] as never;
+      const sealed = (pins: object[]) => {
+        const path = file(JSON.stringify({ mcpackManifest: 1, deployment: { id: 'n', generation: 1 }, rulebook: null, tools: pins }));
+        return createMCPackServer({ name: 's', version: '1', allowAll: true, tools, manifest: { file: path, hash: loadManifest(path).hash } });
+      };
+      const drift = await refusalOf(() => sealed([]));
+      await (await sealed([JSON.parse(drift.slice(drift.indexOf('entry: ') + 7)) as object])).handle.destroy();
+    });
+  });
+
   it('build and wrap mode keep their rules: MCPack\'s three names are refused, 128 bytes are the name alone', () => {
     for (const source of ['local', 'wrap']) {
       expect(manifestToolPins([{ name: 'n'.repeat(128) }], source)).toHaveLength(1);

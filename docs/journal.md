@@ -133,7 +133,7 @@ In this order, refusing with an `MCPack: …` message at the first problem:
 7. when the evidence sink keeps checkpoints, compares the journal with the checkpoint store's latest checkpoint, read before the journal's write lock is taken, and refuses on any mismatch (see [evidence](evidence.md#the-startup-check));
 8. compares this copy's configuration generation and fingerprint with the journal's (below); a copy whose keys or hash method differ from the journal's [switches](#switching-keys-or-the-hash-method) them;
 9. checks that the principal keys that [people's sessions](#peoples-sessions-and-the-principal-key) need are loaded;
-10. appends this copy's `writer` record;
+10. appends this copy's `writer` record, in proxy mode with its [`start` evidence record](evidence.md#who-confirmed-what);
 11. performs a clock reset an operator requested, if one is waiting (see [Recovering from a clock jump](#recovering-from-a-clock-jump)), anchors the journal's new checkpoint records in the checkpoint store, then serves.
 
 ### Configuration generations
@@ -846,7 +846,7 @@ Startup also checks the rulebook against the served tools and the roles, and the
 
 An invalid manifest exits 3 with the JSON path of the first problem (`mcpack: manifest.deployment.generation must be a positive integer, …`); a missing or unreadable file exits 4.
 
-`check` is structural. Its rulebook checks are the ones that need neither the tools' input schemas nor the roles: only known keys, `version` 1, every `tools` entry an object for a tool the manifest pins, `planApproverRole` a non-empty string, and the types of `planCaps`, `rollingCaps` and `admission`. **The full validation happens at startup**: each rule against its tool's input schema, every role name against the roles, the pins against the tools actually served, and a version for each code hook. A manifest `check` accepts can still be refused there.
+`check` is structural. Like `hash` and the gate's start, it refuses a pin that no gate can serve: a server ID MCPack keeps, or a [name no tool of a server may have](proxy.md#tool-names). Its rulebook checks are the ones that need neither the tools' input schemas nor the roles: only known keys, `version` 1, every `tools` entry an object for a tool the manifest pins, `planApproverRole` a non-empty string, and the types of `planCaps`, `rollingCaps` and `admission`. **The full validation happens at startup**: each rule against its tool's input schema, every role name against the roles, the pins against the tools actually served, and a version for each code hook. A manifest `check` accepts can still be refused there.
 
 #### `manifest check --json`
 

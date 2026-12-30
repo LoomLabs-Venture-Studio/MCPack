@@ -23,8 +23,8 @@
  *   within the tool's `handlerTimeoutMs`, or a thrown error: `uncertain`, still
  *   reserved (TM-16); for `sideEffects: 'none'`, `failed` and released. So is
  *   MCPack's own abort failure when the caller cancels (20-FIX-2,
- *   `isNoAnswer`): a failure without an answer, never the tool's result. An
- *   HTTP upstream's call that was never sent (21B, `isNotSent`) is `failed` and
+ *   `isNoAnswer`): a failure without an answer, never the tool's result. A
+ *   proxy upstream's call that was never sent (21B, `isNotSent`) is `failed` and
  *   released whatever the tool's `sideEffects`, unless an earlier attempt of the
  *   operation may have been sent: then it stays `uncertain` and charged. A
  *   tool error result of a `sideEffects: 'none'` tool is `failed` and
@@ -76,7 +76,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
-import { httpStatusOf, httpStatusWords, isNoAnswer, isNotSent, isWithheld, NOT_SENT_WORDS } from '../backend.js';
+import { httpStatusOf, httpStatusWords, isNoAnswer, isNotSent, isWithheld, NOT_SENT_WORDS, stoppedText } from '../backend.js';
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal, SessionView } from '../contracts.js';
@@ -1387,7 +1387,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         // The usage is given back only by that commit, so only once it is on disk does the text say so.
         const text = (released: boolean): CallToolResult =>
           neverSent
-            ? fixed(`Not run: ${NOT_SENT_WORDS[reason]}. Nothing was sent${released ? ', and its usage was given back' : ''}.`, call.decisionId)
+            ? fixed(
+                reason === 'stopped' ? stoppedText(call.tool) : `Not run: ${NOT_SENT_WORDS[reason]}. Nothing was sent${released ? ', and its usage was given back' : ''}.`,
+                call.decisionId,
+              )
             : fixed(status === undefined ? QUOTA_TEXTS.failed : `Failed: ${httpStatusWords(status)}.`, call.decisionId);
         const released = await update(
           opKey,

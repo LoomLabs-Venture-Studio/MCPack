@@ -79,7 +79,7 @@ MCPack: upstream "tracker": secret file for TRACKER_TOKEN (/srv/mcpack-gate/priv
 
 The reasons are `is a symbolic link`, `is not a regular file`, `is readable or writable by group or others (mode <octal>)`, `is not owned by the user running MCPack`, `is over 4,096 bytes`, `holds a NUL or a line break`, `isn't UTF-8` and `can't be read (<code>)`. A name on the launch-sensitive list (`PATH`, `HOME`, `NODE_*`, `LD_*` and the rest, in [enforce mode](enforce-mode.md#launch-sensitive-names)) is refused before any file is read: `MCPack: upstream "tracker": secretFiles can't set NODE_OPTIONS, a launch-sensitive variable; see docs/enforce-mode.md.` A name may not be in both `secretFiles` and `env`. Rotating a credential is a new configuration generation: the configuration's fingerprint includes each file's keyed digest.
 
-**What MCPack trusts about an upstream.** Starting the upstream and asking it to `initialize` and list its tools happen before MCPack can judge what it serves, and with its credentials. In enforce mode MCPack assumes they have no side effect on anything outside the upstream, and can't check that. The gate's own user is the boundary: upstreams of different trust belong behind different gates. How an enforce-mode gate judges what the upstream runs is in [enforce mode](enforce-mode.md#a-proxy-upstreams-launch).
+**What MCPack trusts about an upstream.** Starting the upstream and asking it to `initialize` and list its tools happen before MCPack can judge what it serves, and with its credentials. In enforce mode MCPack assumes they have no side effect on anything outside the upstream, and can't check that. The gate's own user is the boundary: give a stdio server you don't trust like the gate [its own user](enforce-mode.md#the-tool-server-as-its-own-user). How an enforce-mode gate judges what the upstream runs is in [enforce mode](enforce-mode.md#a-proxy-upstreams-launch).
 
 ## The environment: name variables, never values
 
@@ -93,6 +93,14 @@ The upstream gets **`PATH` plus exactly the variables you name in `env`**, copie
 
 > A stdio tool server runs as the gate's own OS user. It can read the gate's deployment keys, and read and change its journal. In enforce mode MCPack checks that its code belongs to root, so an agent can't replace it. It doesn't contain a tool server that is malicious, or that an agent can trick into reading or writing files. For that, run the server as its own user and give MCPack its URL ([how](enforce-mode.md#the-tool-server-as-its-own-user)).
 
+So enforce mode starts a tool server only when you confirm that you trust it like MCPack itself: `stdioServersTrustedAsGate: true` in [`config.enforce.declaration`](enforce-mode.md#what-the-check-proves-and-what-it-doesnt). In watch mode MCPack says it at each start, once for each such server:
+
+```
+MCPack: this gate starts tool server "tracker" as the gate's own user: it could read every key and credential, approve calls and change the record.
+```
+
+In both modes the start is [on the record](evidence.md#who-confirmed-what) when the gate has a journal.
+
 - **No shell.** The command starts with `shell: false`, so quoting, globs, `$VARS` and `&&` mean nothing.
 - **stderr is inherited.** The upstream's logs appear wherever MCPack's stderr goes; its stdout carries only MCP. There is no option to change this in this release.
 - **Startup.** MCPack runs the 2025-era `initialize` handshake (no protocol probe first, so servers that exit on an unexpected first request still start), then reads the tool list page by page and freezes it. A list whose pages repeat a cursor, that names one tool twice (also on a later page), or that goes past 1,000 pages, refuses the start. Tools the upstream adds later are refused, and `notifications/tools/list_changed` is ignored, as in wrap mode. An upstream that serves only protocol 2026-07-28 is refused at the handshake. An upstream that never answers `initialize` holds startup for up to 60 s (the SDK's request timeout).
@@ -103,7 +111,21 @@ The upstream gets **`PATH` plus exactly the variables you name in `env`**, copie
 
 ## No restart
 
-If the upstream exits after startup, MCPack doesn't restart it, and every call then fails until you restart the deployment. A call of a tool without a rulebook entry fails as `Tool "<name>" failed: …`. A call of a tool with one gets no answer: it is recorded as uncertain (`quota.uncertain_error`), its usage reserved for an operator to release, or as failed and released (`quota.failed_error`) for a tool without side effects. A run on approval that was going when the upstream exited becomes a dead letter with error class `lost_reply`. For a stdio deployment, that means reconnecting or restarting the client, so it starts MCPack and the upstream again.
+If the upstream exits after startup, MCPack doesn't restart it: its tools are unavailable until you restart the deployment. For a stdio deployment, that means reconnecting or restarting the client, so it starts MCPack and the upstream again. The operator reads one line on stderr:
+
+```
+MCPack: upstream "tracker" exited; its 12 tools are answered as not sent until a restart.
+```
+
+| When the call was made | The call |
+|---|---|
+| Before MCPack noticed that it went, and it gave no answer | **Unknown**: it may have run. A tool with side effects is recorded as uncertain (`quota.uncertain_error`), its usage reserved for an operator to release; one without as failed and released (`quota.failed_error`). A run on approval becomes a dead letter with error class `lost_reply`. |
+| After MCPack has noticed that it went | **Never sent**: nothing is written to it. Recorded with `call.not_sent`, and the usage is given back, whatever the tool's side effects. The agent reads `Tool "create_issue" failed: its tool server has stopped, so nothing was sent to it. It is unavailable until the gate restarts; tell the operator.` |
+| Approved after it went | **Never sent**, and the approval is used up. The agent reads `This call did not run: its tool server had stopped, so nothing was sent to it. The approval is used up. Ask again once the gate has been restarted.` |
+
+**"Never sent" is certain.** MCPack says it only of a call it hadn't begun to write. A write that fails, for example because the upstream closed its input, leaves that call unknown. From then on the upstream counts as gone, even if it runs on, and the line says `no longer takes calls` in place of `exited`; calls already in progress can still be answered. An upstream that MCPack stops for a message over 10 MiB counts as gone too, and calls in progress then get no answer.
+
+`handle.metrics().upstreams` has the upstream under its ID, with its `state` (`serving` or `exited`) and how many calls were `answered`, `notSent` and `unknown` ([contracts §13.1](contracts.md#131-handlemetrics-public-stable)).
 
 ## When the tool server or its credential changes
 
@@ -114,7 +136,7 @@ MCPack: ended 2 call holds, 1 plan: a tool server's ID, address or credential ch
 ```
 
 - **What ends nothing:** an unchanged restart, a secret file at another path with the same content, a trailing line break added to one or removed.
-- **Another `id`** ends what waits, also with the same command and secret. It renames every tool of the upstream too, so the rulebook and the roles need the new names. Decide what is waiting first.
+- **Another `id`** ends what waits, also with the same command and secret. It renames every tool of the upstream too, so the rulebook and the roles need the new names. Decide what is waiting first, and settle dead letters: under another `id` nobody sees them.
 - **Reordering the names in `env` counts as a change,** though the upstream gets the same variables: keep the order.
 - **A new key for the same account ends them too,** and so does an upgrade that changes the command line: MCPack can't tell either from another account. Decide what is waiting first.
 - **The change is noticed at startup only.** MCPack reads the files and variables once, and a start with other values needs a higher `deployment.generation`.
@@ -200,7 +222,7 @@ const { serveStdio } = await createMCPackProxy({
 await serveStdio();
 ```
 
-No `upstreamCode` is needed: MCPack starts no program. For a server on the gate's own machine, [run it as its own user](enforce-mode.md#the-tool-server-as-its-own-user). Enforce mode also tests at each start that the server refuses a missing and a wrong credential ([the login test](enforce-mode.md#the-login-test)). For the manifest's pins, write the manifest with `"tools": []`, then ask the server for them, as the gate's user (the credential file is that user's):
+No `upstreamCode` and no `stdioServersTrustedAsGate` is needed: MCPack starts no program. For a server on the gate's own machine, [run it as its own user](enforce-mode.md#the-tool-server-as-its-own-user). Enforce mode also tests at each start that the server refuses a missing and a wrong credential ([the login test](enforce-mode.md#the-login-test)). For the manifest's pins, write the manifest with `"tools": []`, then ask the server for them, as the gate's user (the credential file is that user's):
 
 ```sh
 sudo -u mcpack-gate /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js manifest pins --upstream billing --url https://mcp.example.com/mcp --header X-Org-Id=acme --bearer /srv/mcpack-gate/private/billing-token
@@ -252,7 +274,7 @@ MCPack holds one session for each copy of the gate, and every caller of the gate
 | The tool answered, errors included | Answered | The tool's result |
 | Any other HTTP status (401, 429, 500, a redirect), a lost connection, a reply MCPack can't use | **Unknown**: it may have run. A tool with side effects stays uncertain for an operator | `... may have run ...` |
 
-`handle.metrics().upstream` counts them: `answered`, `refused` (HTTP 400 to 499), `notSent`, `unknown`, `sessions` and `withheld`. A call the gate cancelled is `unknown` if it was sent and `notSent` if not. Each call in progress can take up to 10 MiB for its answer.
+`handle.metrics().upstreams` counts them under the server's `id`: `answered`, `refused` (HTTP 400 to 499), `notSent`, `unknown`, `sessions` and `withheld`; its `state` is `serving`, `unreachable` or `changed` (other tools than at startup). A call the gate cancelled is `unknown` if it was sent and `notSent` if not. Each call in progress can take up to 10 MiB for its answer.
 
 ### Operator lines
 
