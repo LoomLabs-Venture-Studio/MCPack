@@ -146,22 +146,25 @@ const OPS = ['call', 'check-back', 'approval'];
 export const KINDS = [
   ...['call', 'call of the second agent', 'check-back', 'approve', 'deny', 'again', 'compact', 'crash', 'reopen', 'configure', 'content key', 'principal key', 'clock reset', 'sweep', 'd9'],
   ...['deny', 'hold', 'allow!', 'hold!', 'throws'].map((says) => `engine says ${says}`),
-  ...['detector', 'tool', 'durable', 'answer'].map((limit) => `time out, ${limit}`),
+  ...['detector', 'tool', 'durable', 'durable, of a check-back', 'answer'].map((limit) => `time out, ${limit}`),
+  ...['approve', 'again'].map((what) => `${what} while D9 is on`),
   ...['a little', 'past 1 hour', 'past 24 hours', 'past 48 hours'].map((far) => `clock ${far}`),
-  ...['scores', 'nothing', 'throws', 'a score that is no number', 'a negative score', 'too late'].map((found) => `detector finds ${found}`),
+  ...['scores', 'nothing', 'throws', 'a score that is no number', 'a negative score', 'more scores than a session keeps', 'too late'].map((found) => `detector finds ${found}`),
 ].map((kind) => `step: ${kind}`).concat(
   OPS.flatMap((one, i) => OPS.slice(i).map((other) => `overlap: ${[one, other].sort().join(' and ')}`)),
   ['clock', 'compaction', 'crash'].map((what) => `overlap: ${what} and a call or a run`),
+  ['sweep', 'compact', 'clock reset'].map((what) => `last hour of a session: ${what}`),
+  ['tools', 'classes', 'scores'].flatMap((kind) => ['bytes', 'number'].map((limit) => `no room for one of ${kind}: by ${limit}`)),
 );
-/** At most so often in 2,500 cases. More means that an allowance excuses what it wasn't made for, or that the cases changed. */
-const MOST: Readonly<Record<Allowance, number>> = {
-  'a name under a full flag': 1_500,
-  'a dispatch that landed after its call was refused': 450,
-  'judged before a call at the same moment joined': 45,
-  "a run again that its own earlier run's class stops": 45,
-  'the clock jumped: the session ended while an answer or a start waited': 420,
-  'the clock jumped by more than a day during a check-back: old scores gone': 105,
-  "MCPack's own stored text joined at its hand-out": 40,
+/** At most so often in 2,500 cases with one copy, and in 500 with two. More means that an allowance excuses what it wasn't made for, or that the cases changed. */
+const MOST: Readonly<Record<Allowance, readonly [number, number]>> = {
+  'a name under a full flag': [2_000, 700],
+  'a dispatch that landed after its call was refused': [450, 90],
+  'judged before a call at the same moment joined': [40, 20],
+  "a run again that its own earlier run's class stops": [45, 5],
+  'the clock jumped: the session ended while an answer or a start waited': [420, 50],
+  'the clock jumped by more than a day during a check-back: old scores gone': [120, 15],
+  "MCPack's own stored text joined at its hand-out": [90, 18],
 };
 
 const story = (c: Case, { wrong }: Verdict, happened?: Happened): string => {
@@ -207,7 +210,7 @@ export function guarantees({ from, count, copies = 1, variants, least = LEAST, l
     expect(counts.get('overlap: a write lost to another of the same session') ?? 0).toBeGreaterThanOrEqual(lost);
     // Each allowance is used, so that it is tried, and seldom.
     const used = (Object.keys(ALLOWANCES) as Allowance[]).map((what) => [what, counts.get(`allowance: ${what}`) ?? 0] as const);
-    expect(used.filter(([what, times]) => times === 0 || times > (MOST[what] * count) / 2_500)).toEqual([]);
+    expect(used.filter(([what, times]) => times === 0 || times > MOST[what][copies - 1]!)).toEqual([]);
   });
 
   for (const [name, broken] of Object.entries(BROKEN).filter(([, { guarantee }]) => variants.includes(guarantee))) {

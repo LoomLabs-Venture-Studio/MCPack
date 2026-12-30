@@ -267,7 +267,8 @@ export async function runCase(root: string, c: Case, plant?: Plant): Promise<Hap
     await buffer.start({ freeBytes: async () => (d9 ? 0 : 2 ** 40), ackedEvidenceSeq: 0 });
     Object.assign(store, {
       commit: async (batch: CommitBatch, options?: Parameters<StateStore['commit']>[1]) => {
-        if (Object.keys(batch.expect ?? {}).some((key) => key.startsWith('session/'))) await reach('commit');
+        // Expected or only written: one that forgot to expect what it writes has to meet another's write, too.
+        if (Object.keys({ ...batch.expect, ...batch.put }).some((key) => key.startsWith('session/'))) await reach('commit');
         const done = await buffer.commit(under, batch, options);
         if (mine === life && !done.ok && done.conflict.startsWith('version:session/')) note({ kind: 'lost' });
         return done;

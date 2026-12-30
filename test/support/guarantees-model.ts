@@ -35,11 +35,12 @@ export const TOOLS: Readonly<Record<string, Tool>> = {
   wipe: { classes: [], denyIf: [unscreened], holdIf: [asked], sideEffects: 'once' },
   post: { classes: ['press'], denyIf: [reached('log')], holdIf: [asked, unscreened], sideEffects: 'once' },
 };
-/** The second configuration labels two tools anew and adds a rule. */
+/** The second configuration labels two tools anew, adds a rule, and takes a tool from a role. */
 export const toolsOf = (config: number): Readonly<Record<string, Tool>> => config === 1 ? TOOLS : {
   ...TOOLS,
   read_mail: { ...TOOLS['read_mail']!, classes: ['mail', 'secret'] },
   send: { ...TOOLS['send']!, classes: ['sent'], denyIf: [reached('secret')] },
+  post: { ...TOOLS['post']!, forbidden: ['agent'] },
 };
 
 // ── What happened (`guarantees-run.ts` notes it) ──
@@ -242,6 +243,8 @@ export function judge(happened: Happened, { mode, engine }: Setting): Verdict {
     const last = to === undefined ? events.length : indexOf.get(to)!;
     return events.slice(indexOf.get(from)! + 1, last).filter((event): event is Of<K> => event.kind === kind);
   };
+  /** D9 was on from one event to another: whatever was dispatched in between, it had to refuse. */
+  const d9During = (from: Event, to: Event): boolean => last(of('d9'), (event) => indexOf.get(event)! < indexOf.get(from)!)?.on === true && between('d9', from, to).length === 0;
   const configAt = (event: Event): number => 1 + (events.slice(0, indexOf.get(event)!).filter((e) => e.kind === 'moved' && e.why === 'configure').length % 2);
 
   /** The person's states up to the one before a dispatch's own join. The join comes first in its commit, then its evidence: that of its hold, too. */
@@ -347,7 +350,11 @@ export function judge(happened: Happened, { mode, engine }: Setting): Verdict {
   for (const moved of moves) {
     const from = last(events.slice(0, indexOf.get(moved)!), (event) => event.kind === 'moving' || event.kind === 'quiet');
     if (from === undefined) continue;
-    for (const who of persons.keys()) grows(who, stateAt(who, moved.why === 'crash' ? from.at : { ...from.at, flushed: from.at.size }), stateAt(who, moved.at), Math.max(from.now, moved.now), moved.step);
+    for (const who of persons.keys()) {
+      const before = stateAt(who, moved.why === 'crash' ? from.at : { ...from.at, flushed: from.at.size });
+      if (before !== undefined && !ended(before, from.now) && ended(before, from.now + HOUR)) count(`last hour of a session: ${moved.why}`);
+      grows(who, before, stateAt(who, moved.at), Math.max(from.now, moved.now), moved.step);
+    }
   }
 
   /** The names of `need` that are neither in the session nor excused by the flag of what didn't fit. */
@@ -357,14 +364,14 @@ export function judge(happened: Happened, { mode, engine }: Setting): Verdict {
     readonly scores?: Readonly<Record<string, number>>;
     readonly mark?: { readonly reason: string; readonly until: number } | undefined;
   }
-  const lacks = (session: Session | undefined, need: Need, excused: () => void = () => undefined): { readonly guarantee: 1 | 4; readonly what: string }[] => {
+  const lacks = (session: Session | undefined, need: Need, excused: (kind: Kind) => void = () => undefined): { readonly guarantee: 1 | 4; readonly what: string }[] => {
     if (session === undefined) return [{ guarantee: 4, what: 'the person has no session' }];
     const above = Object.entries(need.scores ?? {}).filter(([, score]) => score > 0);
     const out: { guarantee: 1 | 4; what: string }[] = [];
     for (const kind of KINDS) {
       for (const name of kind === 'scores' ? above.map(([each]) => each) : need[kind]) {
         if (namesOf(session, kind).includes(name)) continue;
-        if (session[`${kind}Full`] && !hasRoom(session, kind, name)) excused();
+        if (session[`${kind}Full`] && !hasRoom(session, kind, name)) excused(kind);
         else out.push({ guarantee: kind === 'scores' ? 1 : 4, what: `${name} isn't in ${kind}, ${session[`${kind}Full`] ? 'though it had room' : 'and no flag says so'}` });
       }
     }
@@ -381,7 +388,10 @@ export function judge(happened: Happened, { mode, engine }: Setting): Verdict {
   const covered = (who: number, event: Event, since: Event, within: number, need: Need, missing: (what: string, guarantee: 1 | 4) => void): void => {
     const recent = (session: Session): boolean => session.lastActivity + within + MINUTE >= since.now;
     const now = stateAt(who, event.at);
-    const lacking = lacks(now, need, () => allow('a name under a full flag'));
+    const lacking = lacks(now, need, (kind) => {
+      allow('a name under a full flag');
+      count(`no room for one of ${kind}: by ${namesOf(now, kind).length < LIMITS[kind].names ? 'bytes' : 'number'}`);
+    });
     if (lacking.length === 0 && recent(now!) && !ended(now!, event.now)) return;
     if (during(who, since, event).some((session) => ended(session, event.now) && recent(session) && lacks(session, need).length === 0)) return allow('the clock jumped: the session ended while an answer or a start waited');
     if (lacking.length === 0) missing(`the session's last activity is ${(since.now - now!.lastActivity) / HOUR} hours old`, 4);
@@ -394,7 +404,7 @@ export function judge(happened: Happened, { mode, engine }: Setting): Verdict {
     return event.of === n && event.action !== 'deny' && at !== undefined && indexOf.get(event)! < indexOf.get(at)! && (end === undefined || indexOf.get(end)! > indexOf.get(at)!);
   });
 
-  // ── Guarantee 4, and 3 for what a rule on the arguments refuses: each start ──
+  // ── Guarantee 4, and 3 for a run that D9 refuses: each start ──
   const authorized = evidence.filter(({ record }) => record['phase'] === 'authorized');
   const heldRules = new Map(evidence.filter(({ record }) => record['phase'] === 'held').map(({ record }) => [Number((record['args'] as { n?: number })?.n), record]));
   for (const start of starts) {
@@ -402,6 +412,7 @@ export function judge(happened: Happened, { mode, engine }: Setting): Verdict {
     const missing = (what: string, guarantee: 1 | 4): void => say(guarantee, start.step, `${start.tool} started (call ${start.n}): ${what}`);
     const asker = start.how === 'call' ? ask : approvalOf(start.n, start)!;
     count(start.how === 'call' ? 'tool started by a call' : 'tool started by an approval');
+    if (start.how === 'run' && d9During(asker, start)) say(3, start.step, `the run of call ${ask.n} (${ask.tool}) started, though D9 refuses it`);
     covered(ask.who, start, asker, 0, { tools: [start.tool], classes: toolsOf(configAt(start))[start.tool]!.classes }, missing);
   }
   // A dispatch in the file whose tool never ran.
@@ -470,8 +481,7 @@ export function judge(happened: Happened, { mode, engine }: Setting): Verdict {
     const possible = states.flatMap((state) => [ask.now, until.now].map((now) => judgeCall(ask, ask.config, state, now)));
     const can = (outcome: Judged['outcome']): boolean => possible.some((judged) => judged.outcome === outcome);
     const forbidden = toolsOf(ask.config)[ask.tool]!.forbidden?.includes(ask.role) === true;
-    const full = last(of('d9'), (event) => indexOf.get(event)! < indexOf.get(ask)!)?.on === true && between('d9', ask, until).length === 0;
-    const refusedBy = forbidden ? 'forbiddenFor' : full ? 'D9' : undefined;
+    const refusedBy = forbidden ? 'forbiddenFor' : d9During(ask, until) ? 'D9' : undefined;
     const kind = start !== undefined ? 'allow' : /"status":\s*"held"/.test(reply!.text) ? 'hold' : 'deny';
     if (start !== undefined && refusedBy !== undefined) { say(3, start.step, `call ${ask.n} of ${ask.tool} ran, though ${refusedBy} refuses it`); continue; }
     let said: Judged['outcome'] = kind;
@@ -531,6 +541,7 @@ export function judge(happened: Happened, { mode, engine }: Setting): Verdict {
   for (const { run: number } of of('asked')) {
     const script = String(asks.get(run.get(number)!.n)!.args['d'] ?? '{}');
     const found = foundIn(number)!;
+    if (Object.values(found.scores).filter((score) => score > 0).length > LIMITS.scores.names) count('step: detector finds more scores than a session keeps');
     count(`step: detector finds ${found.mark === 'response_timeout' ? 'too late' : script === 'throws' ? 'throws' : script.includes('NaN') ? 'a score that is no number' : script.includes(':-') ? 'a negative score' : Object.values(found.scores).some((score) => score > 0) ? 'scores' : 'nothing'}`);
   }
   overlaps(happened, count);
@@ -547,6 +558,7 @@ function overlaps({ events }: Happened, count: (what: string) => void): void {
   const meet = (one: Open): void => {
     for (const other of [...open.values(), ...runs.values()]) if (other.who === one.who && other.n !== one.n) count(`overlap: ${[one.what, other.what].sort().join(' and ')}`);
   };
+  let d9 = false;
   for (const event of events) {
     if (event.kind === 'ask') {
       const one: Open = { n: event.n, who: event.who, what: event.of === undefined ? 'call' : 'check-back', tool: false };
@@ -559,6 +571,7 @@ function overlaps({ events }: Happened, count: (what: string) => void): void {
       const one: Open = { n: event.n, who: asks.get(event.of)!.who, what: 'approval', tool: false };
       count(`step: ${event.action}`);
       if (event.action !== 'deny') meet(one);
+      if (event.action !== 'deny' && d9) count(`step: ${event.action} while D9 is on`);
       open.set(event.n, one);
     } else if (event.kind === 'reply' || event.kind === 'decided') open.delete(event.n);
     else if (event.kind === 'start' && event.how === 'run') runs.set(event.run, { n: -event.run, who: asks.get(event.n)!.who, what: 'approval', tool: true });
@@ -571,8 +584,13 @@ function overlaps({ events }: Happened, count: (what: string) => void): void {
       if (event.why === 'crash' && (event.underWay ?? 0) > 0) count('overlap: crash and a call or a run');
       if (event.why === 'crash') { open.clear(); runs.clear(); }
     } else if (event.kind === 'moved' && event.why !== 'begin') count(`step: ${event.why}${event.refused === true ? ', refused at first' : ''}`);
-    else if (event.kind === 'limit') count(`step: time out, ${event.limit}`);
-    else if (event.kind === 'd9') count('step: d9');
+    else if (event.kind === 'limit') {
+      count(`step: time out, ${event.limit}`);
+      if (event.limit === 'durable' && [...open.values()].some(({ what }) => what === 'check-back')) count('step: time out, durable, of a check-back');
+    } else if (event.kind === 'd9') {
+      count('step: d9');
+      d9 = event.on;
+    }
     else if (event.kind === 'lost') count('overlap: a write lost to another of the same session');
     else if (event.kind === 'quiet') runs.clear();
   }

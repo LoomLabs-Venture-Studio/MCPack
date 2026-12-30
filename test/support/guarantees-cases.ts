@@ -46,9 +46,10 @@ export interface Case {
 }
 
 const NAMES = Object.keys(TOOLS);
-/** Few names, so that answers meet on them; values that go up and down. */
+const SCORES = ['harm', 'leak', 'spam', 'x1', 'x2', 'x3'];
+/** Few names, so that answers meet on them; values that go up and down. Now and then more names than a session keeps. */
 const scores = (r: Seeded): string => {
-  const names = r.shuffle(['harm', 'leak', 'spam', 'x1', 'x2', 'x3']).slice(0, 1 + r.int(3));
+  const names = r.chance(0.08) ? r.shuffle([...SCORES, ...Array.from({ length: 16 }, (_, i) => `s_${String(i).padStart(2, '0')}`)]).slice(0, 18 + r.int(5)) : r.shuffle(SCORES).slice(0, 1 + r.int(3));
   return JSON.stringify(Object.fromEntries(names.map((name) => [name, r.pick([0, 0.2, 0.5, 0.5, 0.9, 7])])));
 };
 const detector = (r: Seeded): string | undefined => {
@@ -58,18 +59,21 @@ const detector = (r: Seeded): string | undefined => {
 
 /** A record at, or a name or two under, a limit: in number, or in bytes with long names. */
 function near(r: Seeded, who: number): Near {
-  const names = (kind: keyof typeof LIMITS, prefix: string): string[] => {
+  const names = (kind: keyof typeof LIMITS, prefix: string, taken = 0): string[] => {
     const { names: most, bytes } = LIMITS[kind];
-    const left = r.int(3);
-    if (r.chance(0.6)) return Array.from({ length: most - left }, (_, i) => `${prefix}${String(i).padStart(2, '0')}`);
-    // Each name takes its text, two quotes and a comma; a score 25 more.
-    const each = kind === 'classes' ? 64 : 120;
-    const wide = each + 3 + (kind === 'scores' ? 25 : 0);
-    return Array.from({ length: Math.min(most, Math.floor((bytes - 1 - left * 12) / wide)) }, (_, i) => `${prefix}${String(i).padStart(2, '0')}`.padEnd(each, 'y'));
+    const name = (i: number): string => `${prefix}${String(i).padStart(2, '0')}`;
+    if (r.chance(0.6)) return Array.from({ length: most - r.int(3) - Math.sign(taken) }, (_, i) => name(i));
+    // Names so long that the bytes run out before the number does: what is left has room for some of the names a case adds,
+    // and not for others. Each takes its text, two quotes and a comma; a score 25 more, so the shortest here needs 30.
+    // (Classes longer than a label may be: of real ones, 32 always fit.)
+    const more = kind === 'scores' ? 28 : 3;
+    const all = bytes - 1 - taken - r.int(13) - (kind === 'scores' ? 24 : 0);
+    const count = Math.ceil(all / ({ tools: 120, classes: 80, scores: 300 }[kind] + more));
+    return Array.from({ length: count }, (_, i) => name(i).padEnd(Math.floor((all + i) / count) - more, 'y'));
   };
   const which = r.int(4);
   const full = (i: number): boolean => which === i || which === 3;
-  const kept = full(2) ? ['harm', ...names('scores', 's_').slice(1)] : ['harm'];
+  const kept = ['harm', ...(full(2) ? names('scores', 's_', 32) : [])];
   return {
     who,
     record: {
@@ -107,8 +111,12 @@ export function generate(seed: number, copies = 1): Case {
   };
   /** Several steps that lead somewhere calls drawn one by one seldom do; other calls may still be under way. */
   const scenes: readonly (() => readonly Step[])[] = [
-    // A run that nobody answers in time: a dead letter, run again; or a stored text of MCPack's own.
-    () => [ask(r.pick(['pay', 'post', 'read_crm', 'send'])), { do: 'approve', hold: -1, 'hold at': 'tool' }, { do: 'time out', limit: 'tool' }, r.chance(0.6) ? { do: 'again', hold: -1 } : { do: 'back', hold: -1 }],
+    // A run that nobody answers in time: a dead letter, run again; or, of a tool that changes nothing, a stored text of MCPack's own.
+    () => {
+      const again = r.chance(0.65);
+      const end: readonly Step[] = again ? [...(r.chance(0.75) ? [{ do: 'd9' } as const] : []), { do: 'again', hold: -1 }] : [{ do: 'back', hold: -1 }];
+      return [ask(again ? r.pick(['pay', 'post', 'send']) : 'read_crm'), { do: 'approve', hold: -1, 'hold at': 'tool' }, { do: 'time out', limit: 'tool' }, ...end];
+    },
     // A stored answer whose check-back waits, while the clock may jump.
     () => [ask(r.pick(['pay', 'read_crm', 'audit'])), { do: 'approve', hold: -1 }, { do: 'back', hold: -1, 'hold at': r.pick(['flush', 'commit']) }, ...(r.chance(0.6) ? [{ do: 'clock', ms: 25 * HOUR } as const] : [{ do: r.pick(['approve', 'back', 'back'] as const), hold: -1 }])],
     // The same, and the clock jumps before the check-back has read the session: another call of the person has the turn.
@@ -118,15 +126,26 @@ export function generate(seed: number, copies = 1): Case {
       const args = engine === 'hook' ? { d: scores(r) } : {};
       const read = (at: Hold): Step => ({ do: 'call', who: 0, agent: 0, tool: r.pick(['read_mail', 'read_crm']), args, 'hold at': at });
       const [first, last] = engine === 'hook' ? (['detector', 'flush'] as const) : (['tool', 'commit'] as const);
-      return [read(first), read(first), read(last), { do: 'let go' }, { do: 'let go' }, ...(r.chance(0.8) ? [{ do: 'time out', limit: r.pick(['answer', 'answer', 'answer', 'durable'] as const) } as const] : [])];
+      return [read(first), read(first), read(last), { do: 'let go' }, { do: 'let go' }, { do: 'time out', limit: r.pick(['answer', 'answer', 'answer', 'answer', 'durable'] as const) }];
     },
     // A dispatch that the disk doesn't confirm in time.
     () => [{ ...ask(r.pick(NAMES)), args: {}, 'hold at': 'flush' }, { do: 'time out', limit: 'durable' }],
+    // The same for a check-back that has to write the session again: nobody gets its answer.
+    () => [ask(r.pick(['pay', 'read_crm', 'audit'])), { do: 'approve', hold: -1 }, { do: 'clock', ms: 90 * 60_000 }, { do: 'back', hold: -1, 'hold at': 'flush' }, { do: 'time out', limit: 'durable' }],
+    // A person approves while D9 is on.
+    () => [ask(r.pick(['pay', 'post', 'read_crm', 'send'])), { do: 'd9' }, { do: 'approve', hold: -1 }, ...(r.chance(0.7) ? [{ do: 'd9' } as const] : [])],
+    // What deletes ended sessions, in the last hour of a live one.
+    () => [{ ...ask(r.pick(NAMES)), args: {} }, { do: 'clock', ms: 23.5 * HOUR }, r.pick([{ do: 'sweep' }, { do: 'compact' }, { do: 'clock reset', ms: r.pick([HOUR, 25 * HOUR]) }] as const)],
   ];
   /** Two copies write one session: the first has read it, and commits only when the second's write is there. */
   const meet = (): readonly Step[] => {
-    const one = (copy: number): Step => ({ do: 'call', who: 0, agent: copy, tool: r.pick(NAMES), args: engine === 'hook' ? { d: scores(r) } : {}, copy });
+    const one = (copy: number, tool = r.pick(NAMES)): Step => ({ do: 'call', who: 0, agent: copy, tool, args: engine === 'hook' ? { d: scores(r) } : {}, copy });
     const first = r.int(2);
+    // Once its tool has joined, a call writes the session with its answer alone: it is that write which meets the other's.
+    if (r.chance(0.3)) {
+      const tool = r.pick(['read_crm', 'read_mail', 'pay']);
+      return [one(first, tool), { ...one(first, tool), 'hold at': 'commit' } as Step, one(1 - first), { do: 'let go' }];
+    }
     return [{ ...one(first), 'hold at': r.pick(['commit', 'commit', 'commit', 'commit', 'detector']) } as Step, one(1 - first), { do: 'let go' }];
   };
   const ask = (tool: string): Call => ({ do: 'call', who: 0, agent: 0, tool, args: { q: 'hold', ...(engine === 'hook' && r.chance(0.7) ? { d: scores(r) } : {}) } });
@@ -139,14 +158,14 @@ export function generate(seed: number, copies = 1): Case {
   };
   const kinds: readonly (readonly [number, () => void])[] = [
     [30, calling],
-    [copies === 1 ? 9 : 40, scene],
+    [copies === 1 ? 19 : 46, scene],
     [15, () => (holds === 0 ? calling() : void steps.push({ do: 'approve', hold: r.int(8), ...on(['tool', 'detector', 'flush', 'engine', 'commit'], held) }))],
     [10, () => (holds === 0 ? calling() : void steps.push({ do: 'back', hold: r.int(8), ...on(['flush', 'commit'], held) }))],
     [2, () => (holds === 0 ? calling() : void steps.push({ do: 'deny', hold: r.int(8), ...on(['commit'], 0.2) }))],
     [3, () => (holds === 0 ? calling() : void steps.push({ do: 'again', hold: r.int(8), ...on(['tool', 'commit'], held) }))],
     [3, () => void steps.push({ do: 'time out', limit: r.pick(['durable', 'answer', 'detector', 'tool', 'tool']) })],
     [9, () => void steps.push({ do: 'clock', ms: r.pick([61_000, HOUR + 1_000, 90 * 60_000, 23 * HOUR, 24 * HOUR + 60_001, 25 * HOUR, 48 * HOUR + 60_001]) })],
-    [3, () => void steps.push({ do: 'compact' })],
+    [4, () => void steps.push({ do: 'compact' })],
     [2, () => void steps.push({ do: 'crash', torn: r.pick([0, r.next(), 1]) })],
     [1.6, () => void steps.push({ do: 'reopen' })],
     [1.6, () => void steps.push({ do: 'configure' })],
