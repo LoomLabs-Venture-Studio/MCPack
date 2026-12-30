@@ -260,15 +260,17 @@ function starEntryId(entry: string): string | undefined {
 }
 
 /**
- * The refusal of a role entry that holds `*`, naming the role and the entry. For a `'<id>.*'` entry in `tools` it says
- * why this one is not accepted: there is no such server, or (without any) not proxy mode.
+ * The refusal of a role entry that holds `*`, naming the role and the entry. For a `'<id>.*'` entry it says why this one
+ * is not accepted: in `inherits` it belongs in `tools`; in `tools` there is no such server, or (without any) not proxy mode.
  */
 function starEntryError(role: string, field: 'tools' | 'inherits', entry: string, servers: ReadonlySet<string>): Error {
-  const id = field === 'tools' ? starEntryId(entry) : undefined;
+  const id = starEntryId(entry);
   const why =
     id === undefined
       ? ''
-      : servers.size === 0
+      : field === 'inherits'
+        ? " '<id>.*' belongs in tools, not in inherits: in proxy mode it means every tool of one tool server there."
+        : servers.size === 0
         ? " '<id>.*' means every tool of one tool server, which only proxy mode has."
         : ` '<id>.*' means every tool of one tool server, and ${JSON.stringify(id)} is not the ID of one in config.upstreams.`;
   return new Error(

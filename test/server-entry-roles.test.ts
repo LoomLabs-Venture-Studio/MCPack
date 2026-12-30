@@ -176,10 +176,24 @@ describe('the forms, in each mode', () => {
   });
 
   it.each([
-    ['in inherits', { a: { tools: [], inherits: ['files.*'] } }, 'role "a" lists "files.*" in inherits'],
+    [
+      'in inherits',
+      { a: { tools: [], inherits: ['files.*'] } },
+      `role "a" lists "files.*" in inherits, but a name can't contain "*". Only '*' alone, as a whole role or as its tools, means all tools. ` +
+        "'<id>.*' belongs in tools, not in inherits: in proxy mode it means every tool of one tool server there.",
+    ],
     ['as a role name', { 'files.*': '*' }, 'role name "files.*" contains "*"'],
   ])('refuses it %s, also in proxy mode', async (_label, roles, message) => {
     await expect(proxy(roles as unknown as RoleConfig)).rejects.toThrow(message);
+  });
+
+  it('says nothing of tools for a star of another form in inherits', async () => {
+    const error = await proxy({ a: { tools: [], inherits: ['fi*'] } }).then(
+      () => undefined,
+      (thrown: Error) => thrown.message,
+    );
+    expect(error).toContain('lists "fi*" in inherits');
+    expect(error).not.toContain('belongs in tools');
   });
 
   it('accepts it in proxy mode, as an entry and in a v1 list', async () => {
