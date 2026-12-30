@@ -333,9 +333,9 @@ export function alternatesOf(
 export type KnownExecutionErrorClass = 'handler_timeout' | 'lost_reply' | 'copy_died' | 'switch' | 'tool_error';
 
 /**
- * Why a run's outcome is unknown (ADR-004 `ExecutionErrorClass`); coarse, never upstream text. An open union: a later version may add a value. A reader that meets one it
- * doesn't know reads the hold again before deciding anything; an unknown value never means that the call did not run
- * (docs/contracts.md §6).
+ * Why a run's outcome is unknown (ADR-004 `ExecutionErrorClass`); coarse, never upstream text. An open union: a later version may add a value.
+ * A reader that meets one it doesn't know reads the hold again before deciding anything; an unknown value never means
+ * that the call did not run (docs/contracts.md §6).
  */
 export type ExecutionErrorClass = KnownExecutionErrorClass | (string & {});
 
@@ -409,9 +409,9 @@ export type KnownHoldRefusal =
   | 'upstream_changed';
 
 /**
- * Why an approved call did not run (ADR-004 `HoldRefusal`). An open union: a later version may add a value. A reader that meets one it
- * doesn't know reads the hold again before deciding anything; an unknown value never means that the call did not run
- * (docs/contracts.md §6).
+ * Why an approved call did not run (ADR-004 `HoldRefusal`). An open union: a later version may add a value.
+ * A reader that meets one it doesn't know reads the hold again before deciding anything; an unknown value never means
+ * that the call did not run (docs/contracts.md §6).
  */
 export type HoldRefusal = KnownHoldRefusal | (string & {});
 

@@ -97,9 +97,9 @@ export type KnownApprovalRefusal =
   | 'watch_mode';
 
 /**
- * Why a decision was not recorded (ADR-004 `ApprovalRefusal`). An open union: a later version may add a value. A reader that meets one it
- * doesn't know reads the hold again before deciding anything; an unknown value never means that the call did not run
- * (docs/contracts.md §6).
+ * Why a decision was not recorded (ADR-004 `ApprovalRefusal`). An open union: a later version may add a value.
+ * A reader that meets one it doesn't know reads the hold again before deciding anything; an unknown value never means
+ * that the call did not run (docs/contracts.md §6).
  *
  * @since v2.0 (Phase 18)
  */
