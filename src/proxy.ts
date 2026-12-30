@@ -6,8 +6,9 @@ import { has, isPlain, kindOf, readHttpUpstream, readHttpUpstreamFiles, readUpst
 import type { HttpUpstream } from './http-upstream.js';
 import { createHttpBackend } from './http-backend.js';
 import { remoteServerLine } from './http-login.js';
-import { modeOf } from './enforce/config.js';
+import { modeOf, stdioServers } from './enforce/config.js';
 import { launchSensitive } from './enforce/names.js';
+import { stdioServerLine } from './enforce/report.js';
 import { checkedFileReason, readCheckedFile } from './keys/file-provider.js';
 import type { SecretFileInput } from './manifest/fingerprint.js';
 import { PROXY_CONFIG_KEYS, assemble, checkAtStartup, servingSurface, snapshotForStartup, startAssembled } from './serve.js';
@@ -570,7 +571,12 @@ export async function startProxy(config: MCPackProxyConfig, internal: AssembleIn
     throw error;
   }
   // Before anything starts or any credential is read: the upstream runs as the gate's user, with its credentials.
+  // In enforce mode the check also refuses a stdio upstream the operator didn't confirm; in watch mode a line says it.
   checkAtStartup(snapshot, internal);
+  if (modeOf(snapshot) === 'watch') {
+    const log = internal.evidenceIo?.log ?? ((line: string) => console.error(line));
+    for (const id of stdioServers(snapshot) ?? []) log(stdioServerLine(id));
+  }
   // An own key only: nothing inherited turns a stdio upstream into an HTTP one.
   if (has(upstream, 'transport')) return startHttpProxy(snapshot, upstream, internal);
   // §1.5 step 3: the secret files, read by the gate itself, once, after the check and before the upstream starts.

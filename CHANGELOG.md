@@ -46,6 +46,11 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) says how to build and test, and what stays out of the public repository.
 - `package.json` names the license (MIT), the repository, the home page and the issue tracker.
 
+### Tool servers MCPack starts itself: the operator's confirmation (Phase 21D)
+
+- **Enforce mode asks you to confirm a tool server that MCPack starts itself (breaking).** A gate with a stdio upstream needs `stdioServersTrustedAsGate: true` in `config.enforce.declaration`. Such a server runs as the gate's own user: it could read every key and credential, approve calls and change the record. Without the line the gate refuses to start, names the server and starts nothing. Otherwise use the server's HTTPS address, or [run it as its own user](./docs/enforce-mode.md#the-tool-server-as-its-own-user). The line changes the configuration, so raise `deployment.generation`. In watch mode one startup line for each such server says it instead.
+- **The confirmation is on the record.** In proxy mode each start of a copy with a journal writes a `start` evidence record: the mode, the generation, the tool servers it started itself, and the statements you gave ([who confirmed what](./docs/evidence.md#who-confirmed-what)). New type `StartEvidence`; `GATE_PHASES` and `EvidencePhase` gain `'start'`, so a `switch` over every known phase needs one more case.
+
 ### Enforce mode runs on the durable journal; publishing waits
 
 - **Enforce mode with a rulebook or a risk engine keeps its state in the durable journal (Phase 19).** Plans, holds, approvals, quotas and evidence are kept on disk in `journal.dir`, survive restarts and crashes, and are shared by every copy of the deployment on its machine. Such a deployment needs `journal`, `keys` (with the new `principal` key) and a `manifest`; without `journal.dir` it refuses to start (`MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: …`). Phase 18's in-memory store stays for MCPack's own tests. Without a rulebook or a risk engine, 2.0 runs as a role gate and keeps no evidence unless you configure a journal.

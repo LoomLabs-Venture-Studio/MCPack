@@ -114,7 +114,7 @@ describe('UP-1: which phases are a later version\'s', () => {
     expect(() => started().add([{ kind: 'evidence', record: body(phase, OWN, 'x_1') as unknown as EvidenceBody }])).toThrow(why);
   });
 
-  it('isKnownEvidenceRecord: the 13 phases, and nothing else', () => {
+  it('isKnownEvidenceRecord: the 14 phases, and nothing else', () => {
     for (const phase of EVIDENCE_PHASES) {
       expect(isKnownEvidenceRecord({ phase } as unknown as EvidenceWireRecord)).toBe(true);
       expect(isUnknownPhase(phase)).toBe(false);

@@ -87,6 +87,12 @@ export interface EnforceConfig {
     readonly toolsCannotActAsGateUser: true;
     /** Approvals come from another device, or an account no agent uses. */
     readonly approvalsFromElsewhere: true;
+    /**
+     * Required when MCPack starts a tool server itself (a stdio upstream): you trust every such server like MCPack
+     * itself. It runs as the gate's user: it could read every key and credential, approve calls and change the record.
+     * If you don't, give the server's HTTPS address instead, or run it as its own user.
+     */
+    readonly stdioServersTrustedAsGate?: true;
     /** WSL only, and required there: every Windows account that can start processes in this distribution is trusted. */
     readonly windowsSideTrusted?: true;
   };
