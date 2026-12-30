@@ -931,7 +931,7 @@ interface ToolRule {
 - **One active token per stdio connection.** A second live call whose token (of the same type and value) is still relaying on that connection isn't relayed. Over HTTP each request has its own server instance, so the rule has nothing to judge.
 - **Lifetime:** from dispatch until the call settles (result, abort, the caller's cancellation, the connection's close); then later notifications are dropped.
 - **Bounds,** per copy. Per notification: `progress` and `total` finite and at least 0 (a notification whose `total` isn't is dropped whole), `progress` increasing, `message` dropped in 2.0 and the notification's own `_meta` dropped. Per call: 10 a second (a burst of 10), 1,000 in all, 32 sends handed to the transport and not yet done (newer ones are dropped). Per principal (`quotaKey`): 16 calls relaying at once (a seventeenth gets no slot) and 50 notifications a second. A failed send (a closed stream, a client that took a plain JSON response) is dropped quietly.
-- **A known limit:** a shared upstream sees every inner token on its connection, so a misbehaving one can send numbers for another of its calls. The relay carries numbers only. Put upstreams of different trust behind different gates.
+- **A known limit:** a shared upstream sees every inner token on its connection, so a misbehaving one can send numbers for another of its calls. The relay carries numbers only. Each server has its own connection, so it can't send progress for another's call. A server MCPack starts runs as the gate's user: see §13.4.
 - **Not relayed:** a run on approval, a re-dispatch, a held call, a check-back and a refusal. No evidence is written per notification.
 
 **What a result's `_meta` loses [PUBLIC, STABLE].** On every path (a live call, a run on approval, a reconcile's kept result, a held call's stored result at its check-back), in both modes and all three modes of serving, the result passed back loses these keys from its own `_meta`, from each content part's `_meta` and from each embedded resource's `_meta` (`resource._meta`):
@@ -1548,6 +1548,14 @@ export type EvidenceWireRecord = EvidenceRecord | UnknownPhaseRecord;
 export function isKnownEvidenceRecord(record: EvidenceWireRecord): record is EvidenceRecord;
 ```
 
+**The `start` record** (Phase 21D). In proxy mode each start of a copy with a journal writes one, in the same batch as the copy's `writer` record: neither is ever there without the other.
+
+- **What it says:** from when (`ts`), which tool servers this copy started as its own user (`stdioServers`), and which statements the operator gave (`declaration`; `stdioServersTrustedAsGate` is the confirmation for those servers, §13.4). The deployment's next `start` record says what holds from then on. It has IDs and names only, never an address, a path or a credential.
+- **When:** every proxy start, also one that starts no server (`stdioServers` is `[]`), so a reader sees a confirmation end. In watch mode `declaration` is `[]`. A start that changes a key writes it with its late `writer` record, after the switch's `checkpoint`. Build and wrap mode start no server and write none.
+- **If it can't be written, the copy doesn't start.** The tool servers are started before the journal is opened, so a start refused in between leaves no record.
+- **Only the journal writes it:** no caller's batch may carry the phase. Analytics ignore it, and so do the counts in a damaged journal's discard list.
+- **What it can't do.** A hostile server that runs as the gate's user can change the journal. It can't change what a sink or a checkpoint store elsewhere already has.
+
 **What `argHash` covers.** Every `argHash` is a keyed hash under the content key, but not every one hashes the same input. Three forms are in use, and two records' `argHash` values are comparable only when they are of the same form:
 
 | Form | What it hashes | The records that carry it |
@@ -2072,7 +2080,13 @@ MCPack: config.mode is gone in 2.0: give config.enforce to enforce; without it, 
 | `paths` | At most 64 more paths the gate's user must own with no group or other access |
 | `upstreamCode` | Proxy mode, required there for a stdio upstream: the root-owned code the upstream runs, 1 to 16 paths. A directory is walked as a code tree; a file names a program |
 | `declaredPrograms` | Proxy mode: programs the operator vouches for (an interpreter such as Perl or Python, or any program that isn't this machine's own native executable), at most one entry per upstream and 16 in all: `{ upstream, program, code }`. For an upstream named here the `upstream` check skips its refused list, its identification of the program's form and Node's option allow-list, and reports `declared`, not `pass`. The rest still applies, and MCPack doesn't learn the program's search path or loader variables: the protection is only as good as `code`. An upstream reached by URL can't be named here |
-| `declaration` | What the check can't see, in the operator's words; every statement `true`: `noAgentRunsAsGateUser`, `agentCannotBecomeGateUser`, `startedOnlyThroughLauncher`, `toolsCannotActAsGateUser`, `approvalsFromElsewhere`, and, on WSL, `windowsSideTrusted` |
+| `declaration` | What the check can't see, in the operator's words; every statement `true`: `noAgentRunsAsGateUser`, `agentCannotBecomeGateUser`, `startedOnlyThroughLauncher`, `toolsCannotActAsGateUser`, `approvalsFromElsewhere`; for a gate that starts a tool server itself (a stdio upstream), one or more, `stdioServersTrustedAsGate`; and, on WSL, `windowsSideTrusted` |
+
+**`stdioServersTrustedAsGate`** (Phase 21D) says that the operator trusts every tool server MCPack starts itself like MCPack. Such a server runs as the gate's user: it could read every key and credential, approve calls and change the record, and no setting of MCPack's prevents it. Without the statement the `declaration` check fails and names the servers, before a credential file is read and before anything is started. The two ways out are the server's HTTPS address and [its own user](enforce-mode.md#the-tool-server-as-its-own-user). Given without such a server, it is accepted and says nothing. In watch mode one startup line for each such server says it instead [DOCUMENTED]:
+
+```
+MCPack: this gate starts tool server "files" as its own user: it could read every key and credential, approve calls and change the record.
+```
 
 **The checks.** Eleven, run in this order, each with a status of `pass`, `fail`, `declared` or `unreadable`: `root`, `privileges`, `ancestor_user`, `owner`, `mode`, `launcher`, `upstream`, `sudo`, `wsl`, `developer_approver`, `declaration`. The set of IDs is open: a reader ignores an ID it doesn't know. `upstream` is also `declared`, never `pass`, for an upstream MCPack reaches by URL: it can't see what the server runs. `declared` and `unreadable` are not failures; an `unreadable` `sudo` or `ancestor_user` is covered by the declaration. `wsl` is `declared` on WSL when `windowsSideTrusted` is `true`, and fails on WSL without it (so `mcpack enforce check`, which reads no declaration, fails there). The gate runs the check in both modes for a gated deployment; in watch mode a failure blocks nothing.
 
@@ -2086,7 +2100,7 @@ MCPack: watch mode (config.enforce isn't given): this copy records what enforce 
 
 `Tamper alarm:` is `remote`, `local (not off-machine)` or `none`. A detail is fixed text from the check; its paths are display-escaped, and no secret and no environment value is in one.
 
-**Where else it shows.** `handle.metrics().copy.mode` and `.copy.enforcement` (§13.1), and the journal's `writer` record, which carries the copy's `mode` and `enforcement { checked, failed }` (the IDs only, at most 16). A writer record written before Phase 21 has no `enforcement` and is still read. `mcpack journal verify` prints one `writer:` line per writer record, and a `writers` key in `--json`, additively.
+**Where else it shows.** `handle.metrics().copy.mode` and `.copy.enforcement` (§13.1), and the journal's `writer` record, which carries the copy's `mode` and `enforcement { checked, failed }` (the IDs only, at most 16). In proxy mode also the `start` evidence record (§9.1), which reaches the sink: the tool servers the copy started and the statements given. A writer record written before Phase 21 has no `enforcement` and is still read. `mcpack journal verify` prints one `writer:` line per writer record, and a `writers` key in `--json`, additively.
 
 **`mcpack enforce check`** is a dry run of the file and account checks for one gate user, to run before the first start. It runs the checks that need no running gate (`root`, `privileges`, `owner`, `mode`, `sudo`, `wsl`) and prints the five it can't run (`ancestor_user`, `launcher`, `upstream`, `developer_approver`, `declaration`) as `not run here`, a word only this command prints. **Exit codes** are the shared set (§13.3): 0 no check it ran failed, 1 a check failed (an unreadable path included), 2 usage error, 4 I/O error. Exit 0 still lists every `unreadable`, `declared` and `not run here` item, so a clean exit never reads as "everything verified". `--json` prints `{ "checks": [{ "id", "status", "detail" }] }`; the output text is [DOCUMENTED], and a stable machine interface is not promised in 2.0. `--policy-root <dir>` reads `sudoers`, `doas.conf` and `nsswitch.conf` from `<dir>/etc/`, and must name an existing directory. `--ca <file>` judges a remote upstream's `caFile`: root's, like every directory above it, and not a link.
 

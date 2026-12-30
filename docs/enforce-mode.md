@@ -32,6 +32,7 @@ The check reads what the machine says: user IDs, groups, file owners and modes, 
 | `startedOnlyThroughLauncher` | The gate is started only through `launcher`. |
 | `toolsCannotActAsGateUser` | No tool the gate serves lets an agent read or change the gate's files, or run code, as the gate's user. A proxy upstream and a build-mode handler run as that user, so a filesystem or shell tool served through the gate could otherwise reach the journal and the key file within the rulebook's rules. |
 | `approvalsFromElsewhere` | Approvals come from another device, or an account no agent uses. |
+| `stdioServersTrustedAsGate` | Required when MCPack starts a tool server itself (a stdio upstream), one or more: you trust each like MCPack itself. It runs as the gate's user, so it could read every key and credential, approve calls and change the record. If you don't, use the server's HTTPS address or [give it its own user](#the-tool-server-as-its-own-user). |
 | `windowsSideTrusted` | WSL only, and required there: every Windows account that can start processes in this distribution is trusted. Enforce mode on WSL is **experimental, not verified on a real machine**. |
 
 Limits you should know before you rely on it:
@@ -39,7 +40,7 @@ Limits you should know before you rely on it:
 - **The gate user's account is the boundary.** If an administrator can lie to the machine's own answers (a kernel that hides WSL's marks, a PID namespace that hides the starter, a tool that reports the wrong owner), the check believes the lie. The check is an audit of a correctly set-up machine. It isn't proof against someone with administrator rights, who by definition can do what the agent mustn't. Admins keep control through administrator rights, which the agent must not have.
 - **Declared is the operator's word.** `declared` and `unreadable` are never shown as `pass`. They don't refuse a start on their own, because the `declaration` check, which must pass, covers them.
 - **It checks the launch, not what the upstream does.** The upstream's tool pins check what it says, the `upstream` check checks what runs. A proxy upstream's start and its `initialize` and `tools/list` happen before the generation check and the pins can be judged (they need the running upstream), with its credentials. **An upstream whose start or discovery acts on something outside itself (a send, a write, a charge) isn't supported in enforce mode.** MCPack can't check this, as it can't check the tools themselves.
-- **Upstreams of different trust belong behind different gates.** A shared upstream connection sees every inner request of every caller of that gate.
+- **Give a stdio server you don't trust like the gate [its own user](#the-tool-server-as-its-own-user).** A gate of its own isn't enough: a server MCPack starts can read that gate's keys and change its journal. An upstream also sees every inner request of every caller of its gate.
 - **Evidence files aren't yours to rotate by hand.** Don't rotate, move or replace files in the evidence directory while MCPack runs: the sink doesn't notice a replaced file and keeps appending to the old one. In enforce mode the agent's user can't write there (it is in the private set, below).
 
 ## The reference layout
@@ -188,6 +189,8 @@ const { serveStdio } = await createMCPackProxy({
       startedOnlyThroughLauncher: true,
       toolsCannotActAsGateUser: true,
       approvalsFromElsewhere: true,
+      // This gate starts `billing` itself, as its own user: you trust that server like MCPack.
+      stdioServersTrustedAsGate: true,
     },
   },
 });
@@ -248,7 +251,7 @@ Every other check fails closed. A file that may legitimately not exist and doesn
 | `sudo` | A grant lets another user run anything but `launcher.wrapper` with no arguments and none of the caller's environment as the gate's user; a launcher grant has no applicable `secure_path`; a line can't be judged ([the reader](#the-sudo-and-doas-reader)) | `declared`: a run-as list `ALL` or root, or `doas` `as root` (an administrator's right). `unreadable`: a file that exists and can't be read (the gate usually can't read `/etc/sudoers`, mode 0440 root), or a `sudoers:` source other than `files` |
 | `wsl` | The machine is WSL (a kernel release or `/proc/version` naming `WSL` or `microsoft`, a `WSLInterop` entry in `binfmt_misc`, or `/run/WSL`) and `windowsSideTrusted` isn't `true`; `/proc` can't be read | `declared`: WSL with `windowsSideTrusted` |
 | `developer_approver` | `config.developerApprover` is set. The option is inert in 2.0: enforce refuses to start with it, and a watch copy makes no holds, so it approves nothing. It is kept for 2.1's same-user work | |
-| `declaration` | `config.enforce` isn't given, or a required statement isn't `true` | |
+| `declaration` | `config.enforce` isn't given, or a required statement isn't `true`; `stdioServersTrustedAsGate` is required when MCPack starts a tool server itself | |
 
 Enforce mode on WSL is **experimental, not verified on a real machine** ([Platforms](#platforms)). `wsl` is `pass` on macOS. Native Windows is refused before any check runs. A gate reparented to PID 1 (or a subreaper) shows no starter, and one in a PID namespace sees only that namespace: the declaration covers both.
 
@@ -268,7 +271,7 @@ The detail is fixed text. Operator paths are display-escaped, and no secret or e
 | `sudo` | `<file>:<line> lets another user run something other than the launcher with no arguments as the gate's user` / `<file>:<line> can't be judged` / `<file>:<line> includes <path>, which doesn't exist` / `<file>:<line> grants an administrator's right` (`declared`) / `<path> can't be read` (`unreadable`) / `/etc/nsswitch.conf:<line> names a sudoers source other than files` (`unreadable`) / `/etc/sudo.conf:<line> names a sudo policy other than /etc/sudoers` (`unreadable`) / `/etc/sudo.conf:<line> developer_mode lets sudo load plugins root doesn't own` |
 | `wsl` | `this is WSL, and config.enforce.declaration.windowsSideTrusted isn't true` / `/proc can't be read` / `/run/WSL can't be examined` |
 | `developer_approver` | `config.developerApprover is set; the developer approver is a same-user convenience` |
-| `declaration` | `config.enforce isn't given` / `not every statement of config.enforce.declaration is true` |
+| `declaration` | `config.enforce isn't given` / `not every statement of config.enforce.declaration is true` / `config.enforce.declaration.stdioServersTrustedAsGate isn't true, and MCPack would start tool server "<id>" as its own user: it could read every key and credential, approve calls and change the record. Give the server's HTTPS address instead, run it under its own user, or set the statement if you trust it like MCPack itself` |
 
 **When an upstream's argument names a path that doesn't exist yet,** MCPack judges the [nearest existing directory](#a-proxy-upstreams-launch), and a failure found there, or in a directory or link above it, names the argument. `upstream` has its own text, in the table. `owner` and `mode` add this after their `belongs to user`, `is writable by group or others` and `has an ACL entry` texts:
 

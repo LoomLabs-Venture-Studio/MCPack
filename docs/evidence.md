@@ -11,7 +11,7 @@ Every decision MCPack makes leaves an evidence record: each call it allows, hold
 Each record is one JSON object. Every record carries the common fields: `v` (0), `seq` (its place in the journal), `ts` (the gate's time, whole milliseconds), `phase`, `decisionId`, `policyHash` (the hash of the rulebook in force), the two chain links `prev` and `evidenceSeq`/`evidencePrev`, and its own `hash`. Then there are two kinds:
 
 - **Caller records**, a decision about someone's request: `authorized` (a call may run), `completed`, `denied`, `held`, `uncertain`, `expired`, `plan` (a `declare_intent`), `approval` and `dead_letter`. They add who asked, as a pseudonym (`principalKey`, keyed with the deployment's `principal` key) and the caller's `role`; the tool (its name, or a keyed hash of a name the gate doesn't serve or one over 128 bytes); the arguments as a keyed hash (`argHash`); the `outcome` (`allow`, `deny` or `hold`) and the rule IDs that fired (`rulesFired`; [the evidence vocabulary](evidence-rules.md) lists them); the plan and hold IDs; and, in wrap and proxy mode, the `upstream` (`wrap`, or the upstream's ID).
-- **Gate records**, about the gate itself, with no caller fields: `checkpoint` (the first record, and each hash or key switch or compaction snapshot), `gap` (a repaired torn tail, an accepted truncation), `alarm_gap` (history a checkpoint store can no longer verify, after compaction) and `clock` (the clock alarm raised or cleared, or an operator's clock reset).
+- **Gate records**, about the gate itself, with no caller fields: `checkpoint` (the first record, and each hash or key switch or compaction snapshot), `gap` (a repaired torn tail, an accepted truncation), `alarm_gap` (history a checkpoint store can no longer verify, after compaction), `clock` (the clock alarm raised or cleared, or an operator's clock reset) and `start` (a proxy gate's copy started: [who confirmed what](#who-confirmed-what)).
 
 **The evidence profile** (the manifest's `evidence.profile`) decides what a caller record may show in clear. Everything else is a keyed hash, which only the deployment's keys can match against a value:
 
@@ -47,6 +47,35 @@ All are optional fields: a reader ignores one it doesn't know ([contracts, §9](
 **Don't rotate, move or replace evidence files by hand while MCPack runs.** The file sink doesn't notice a replaced file and keeps appending to the old one. Compaction and the sink's own checkpoint file are MCPack's to manage. In every mode the file sink holds its directory and files to the key file's rules (not a link, the right type, owned by the user running MCPack, no group or other access); one that fails refuses startup with `MCPack: the evidence file sink's <directory|file> <path> <reason>; see docs/evidence.md.` (the reasons are `is a symlink`, `is not a directory`, `is not a regular file`, `is readable or writable by group or others (mode <octal>)` and `is not owned by the user running MCPack`).
 
 The record union is exported as the type `EvidenceRecord` (with `CallerEvidenceRecord` and `GateEvidenceRecord`). Stored records are `EvidenceWireRecord`s: one of these, or a record of a phase this version doesn't know. `isKnownEvidenceRecord(record)` tells them apart, for a record that a sink received or that `verifyEvidenceChain` accepted.
+
+### Who confirmed what
+
+A tool server that MCPack starts itself runs as the gate's own user: it could read every key and credential, approve calls and change the record. In enforce mode the operator confirms that they trust it that much ([`stdioServersTrustedAsGate`](enforce-mode.md#what-the-check-proves-and-what-it-doesnt)). Each start of a proxy copy with a journal puts that on the record:
+
+```json
+{ "phase": "start", "decisionId": "wr_…", "ts": 1798624800000, "policyHash": "sha384:…",
+  "start": {
+    "mode": "enforce",
+    "generation": 7,
+    "stdioServers": ["files"],
+    "declaration": ["agentCannotBecomeGateUser", "approvalsFromElsewhere", "noAgentRunsAsGateUser", "startedOnlyThroughLauncher", "stdioServersTrustedAsGate", "toolsCannotActAsGateUser"]
+  } }
+```
+
+(The chain fields are left out here.) To read it:
+
+- **For which servers:** `stdioServers`, by ID: those this copy started as its own user. `[]` means it started none; remote servers aren't listed.
+- **Was it confirmed:** yes if `declaration` holds `stdioServersTrustedAsGate`. In watch mode `declaration` is always `[]`: the servers ran, and nobody confirmed them.
+- **From when, and until when:** from `ts` until the deployment's next `start` record. Copies that run side by side each write one; they agree unless a newer configuration generation is taking over.
+- **Who:** whoever controls the gate's configuration. The record names no person. `generation` says which configuration it was, and `decisionId` is the `writerId` of that copy's `writer` record in the journal.
+
+All `start` records of a file sink, one line each:
+
+```sh
+jq -c 'select(.phase == "start") | {ts, start}' <evidence directory>/evidence-*
+```
+
+What it can't tell you: a start that was refused before the journal opened leaves no record, though its tool server may have run for a moment. And a hostile server that runs as the gate's user can change the journal; it can't change what a sink or a checkpoint store elsewhere already has. Build and wrap mode start no server and write no `start` record.
 
 ### Order of records
 
