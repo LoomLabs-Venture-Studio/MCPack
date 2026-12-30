@@ -720,7 +720,7 @@ A journal that an earlier 2.0 development build started on in this state, or rep
 
 ## Recovering from a clock jump
 
-A system clock that jumps **ahead** (a misconfigured time server sets it a day forward, say) looks like real time while it lasts: plans and holds expire early, which refuses more, never less. But records written then carry the future time, and the gate's time never goes back, so once the clock is fixed every copy holds the gate's time at the future time and stays in the clock alarm until the system clock gets there: up to the size of the jump.
+A system clock that jumps **ahead** (a misconfigured time server sets it a day forward, say) looks like real time while it lasts. Plans and holds expire early, which refuses more. Limits do the opposite: what a rolling cap or usage window had counted longer ago than its period, by the jumped time, is dropped, so people may use that allowance again (the first limit below). And records written then carry the future time, and the gate's time never goes back, so once the clock is fixed every copy holds the gate's time at the future time and stays in the clock alarm until the system clock gets there: up to the size of the jump.
 
 To recover in minutes instead (board decision Q8 (a)):
 
@@ -736,6 +736,11 @@ The time the gate resets to (the record's `wall`) is the system clock, but never
 
 `mcpack journal verify` accepts a batch time lower than the one before it only in the batch holding a reset record and in the batch right after it.
 
+**A limit of 2.0: a jump gives back allowances whose period ended in it.** While a copy runs during the jump, it drops what a rolling cap or usage window counted longer ago than its period, by the jumped time, and a reset doesn't bring that back. With a cap of 7 calls an hour, all used, a jump of two hours leaves the cap at zero used, also after the reset, so 7 more calls run. What is newer than one period by the jumped time still counts: after a jump of half an hour, those 7 calls still do. If that matters to you:
+
+- look at the evidence records from before and during the jump, to see what was used;
+- until one period has passed since the reset, lower the cap, or the tool's approval threshold, in the rulebook. That is a configuration change: a new manifest hash and a higher generation.
+
 **A limit of 2.0: plans and holds created during the jump keep their later expiry.** A plan declared while the clock was a day ahead was given an expiry a day ahead too, and a reset doesn't shorten it: after the reset it stays usable for up to the size of the jump longer than its requested lifetime. The same goes for a hold made then. So the copy that performs the reset lists every such plan and hold that is still open, by count and ID only:
 
 ```
@@ -746,7 +751,7 @@ At most 20 IDs of each kind are listed, then how many more. Review them: deny th
 
 A start that stops half way leaves the rest to the next one, and `clock-reset` can be run again before a start has finished. What was lowered already carries the old gate time and isn't taken for ended. When the second request has an earlier time than the first (the system clock was still wrong), those answers and sessions are lowered again, to the earlier time; otherwise they are left alone.
 
-Also left as they were: rolling caps, usage windows and per-person counters that started during the jump keep counting until the system clock passes them, so they refuse more, not less. `expiredAtReset` counts what the copy that wrote the record expired; when two copies start at once, the other may have expired some first.
+Also left as they were: rolling caps, usage windows and per-person counters that started during the jump keep counting until the system clock passes them, so those refuse more, not less. `expiredAtReset` counts what the copy that wrote the record expired; when two copies start at once, the other may have expired some first.
 
 On a slow disk the start waits until each expired plan and hold, each lowered answer and session, and then the reset itself, is on disk, since before that the gate still has the old time. For what takes longer than `durableWaitTimeoutMs` it waits up to a minute more, one minute for the whole reset. If the copy can't complete the reset (the journal refuses a record, fails, or doesn't confirm one in that time), it doesn't start, and the next start goes on where it stopped. The refusal reads: `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be recorded (the journal refused it: …), so the gate won't start. Check the journal with mcpack journal verify <dir>, then start again.`
 

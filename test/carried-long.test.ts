@@ -357,6 +357,20 @@ describe('a content-key change with a long list', () => {
 });
 
 describe('what the longer record leaves as it was', () => {
+  it('the list, the retired key IDs and the switch checkpoint are one batch, alone in it: a crash leaves all three or none (19-FORMAT-DRAFT §5.5)', async () => {
+    const h = await home();
+    const old = await start(h, C1);
+    await usedUp(old);
+    await windows(old, 'c1', 200);
+    await old.close();
+    await (await start(h, C2)).close();
+    const batches: string[][] = [];
+    const nameOf = (r: JournalRecord): string => (r.kind === 'state' ? r.key : r.kind === 'evidence' ? `${r.record.phase} ${String((r.record as { reason?: string }).reason)}` : r.kind);
+    await inspectJournal(join(h.dir, 'journal'), createFileOps(), { onBatch: (b) => void batches.push(b.records.map(nameOf)) });
+    const three = [CARRIED_KEY, 'mcpack/retired', 'checkpoint switch'];
+    expect(batches.filter((names) => names.some((name) => three.includes(name)))).toEqual([three]);
+  });
+
   it('a list over the old limit of one record, and under it, and an empty change: the frame is the only one over 17,408 bytes', async () => {
     const h = await home();
     const old = await start(h, C1);
