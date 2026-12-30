@@ -92,7 +92,7 @@ const { serveStdio } = await createMCPackProxy({
     handler: async ({ text }, { principal }) => `Noted for ${principal.subject}: ${text}`,
   }],
   roles: {
-    agent: { tools: ['files.read', 'billing.lookup_invoice', 'note'] },
+    agent: { tools: ['files.*', 'billing.lookup_invoice', 'note'] }, // files.*: every tool of the server "files"
     admin: '*',         // every tool of every server, and every tool of your own
   },
   defaultRole: 'agent',
@@ -103,10 +103,14 @@ await serveStdio();
 
 - **`upstreams`** holds 1 to 64 servers, local and remote ones in any order, each with an `id` of its own. For your own tools alone, use `createMCPackServer`.
 - **`tools`** are your own, written as for `createMCPackServer`. Their names have **no dot**: a dot refuses the start. So a name alone says where a tool comes from.
+- **`'<id>.*'` in a role** means every tool that the server `<id>` listed at startup. It is replaced by those names at startup, so it grants what listing them would: a tool the server adds appears at the next start, and a rulebook still needs an entry for each tool. Only that exact form works: `local.*`, `fi*` or an ID you didn't configure refuse the start.
 - **`'*'` in a role** means every tool of every server and every tool of your own. It grows with each one you add. To give a role less, list the names.
+- **A name that nobody has** in a role refuses nothing. The start says so once for each role: `MCPack: role "agent" lists names that no tool has: "read" (write "files.read"), "nope".`
 - **Two accounts on one server** are two entries with the same address, for example `github-work` and `github-home`. Each has its own credential and its own approvals.
 - **The start.** MCPack checks the configuration and your own tools, reads every credential file, and then starts all servers at the same time. If one can't be used, the gate doesn't start: it stops the others, and names every server that failed and why.
 - **Search.** If several servers do similar things, tell your agents to name the server when they search: `billing refund` puts that server's tool first.
+
+**A runnable example** with a server the gate starts, a server over HTTPS on this machine and a tool of your own is in [`examples/gateway`](https://github.com/LoomLabs-Venture-Studio/MCPack/tree/main/examples/gateway): `npm ci && npm run build && npm run example:gateway`. No credential and no network. It runs in watch mode, so an email sent after customer data was read is forwarded and recorded as would-be held.
 
 **Your own tools follow the rules of build mode, the servers' tools those of proxy mode,** side by side in one gate:
 
