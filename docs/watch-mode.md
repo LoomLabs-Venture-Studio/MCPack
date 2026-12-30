@@ -56,7 +56,7 @@ Two optional fields on a caller record ([contracts](contracts.md#910-watch-mode-
 A real record from `npm run example:e2e`, a 25,000-cent refund over the rulebook's 10,000-cent threshold, forwarded and delivered once (hashes and times left out):
 
 ```json
-{"phase":"authorized","outcome":"allow","tool":"issue_refund","role":"agent","upstream":"counting","rulesFired":["hold.threshold"],"facts":{"cumulative":25000,"effect":"refund","measure":25000,"target":"inv_1002","unit":"cents"},"wouldBe":{"outcome":"hold","stage":"rules"},"cumulativeSkipped":["approval_window","plan_usage"],"meta":{"received":["baggage","e2e-agent/note","mcpack/execution-id","mcpack/idempotency-key","traceparent","tracestate"],"dropped":2,"wouldDrop":["baggage","e2e-agent/note"]}}
+{"phase":"authorized","outcome":"allow","tool":"counting.issue_refund","role":"agent","upstream":"counting","rulesFired":["hold.threshold"],"facts":{"cumulative":25000,"effect":"refund","measure":25000,"target":"inv_1002","unit":"cents"},"wouldBe":{"outcome":"hold","stage":"rules"},"cumulativeSkipped":["approval_window","plan_usage"],"meta":{"received":["baggage","e2e-agent/note","mcpack/execution-id","mcpack/idempotency-key","traceparent","tracestate"],"dropped":2,"wouldDrop":["baggage","e2e-agent/note"]}}
 ```
 
 - **One decision record per call**, then its `completed` record: `outcome: 'allow'` says what happened, `wouldBe` says what enforce would have done. There is no second record and no `watch.*` rule ID.

@@ -162,7 +162,7 @@ import { createMCPackProxy, fileKeyProvider } from '@llvs/mcpack';
 
 const priv = '/srv/mcpack-gate/private';
 const { serveStdio } = await createMCPackProxy({
-  roles: { agent: { tools: ['lookup_invoice', 'issue_refund'] }, finance: { tools: [] } },
+  roles: { agent: { tools: ['billing.lookup_invoice', 'billing.issue_refund'] }, finance: { tools: [] } },
   defaultRole: 'agent',
   upstreams: [{
     id: 'billing',

@@ -282,7 +282,7 @@ Put MCPack in front of an MCP server you start as a command, or one you reach by
 import { createMCPackProxy } from '@llvs/mcpack';
 
 const { serveStdio } = await createMCPackProxy({
-  roles: { agent: { tools: ['list_issues', 'create_issue'] }, admin: '*' },
+  roles: { agent: { tools: ['tracker.list_issues', 'tracker.create_issue'] }, admin: '*' },
   defaultRole: 'agent',
   upstreams: [{ id: 'tracker', transport: 'stdio', command: 'node', args: ['tracker-server.js'], env: ['TRACKER_TOKEN'] }],
 });
@@ -290,7 +290,7 @@ const { serveStdio } = await createMCPackProxy({
 await serveStdio();
 ```
 
-One upstream per proxy in this release. See [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md) for the environment rule, [remote servers](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md#a-remote-tool-server), Windows notes and limits.
+Each of its tools carries the upstream's `id` in front: `create_issue` is `tracker.create_issue`. One upstream per proxy in this release. See [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md) for the environment rule, [remote servers](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md#a-remote-tool-server), Windows notes and limits.
 
 All three modes use the same engine. Same RBAC enforcement. Same `search_tools` interface. Same session-aware behavior.
 

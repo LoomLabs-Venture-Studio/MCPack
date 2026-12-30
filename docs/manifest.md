@@ -45,7 +45,7 @@ const server = await createMCPackServer({
   "deployment": { "id": "payments-prod", "generation": 7 },
   "evidence": { "profile": "facts" },
   "hooks": { "roleMapping": "2026-12-01", "riskEngine": "rules-1.4" },
-  "rulebook": { "version": 1, "planApproverRole": "finance-lead", "planCaps": {}, "tools": { "refund_payment": { "needsPlan": true } } },
+  "rulebook": { "version": 1, "planApproverRole": "finance-lead", "planCaps": {}, "tools": { "payments.refund_payment": { "needsPlan": true } } },
   "tools": [
     { "name": "list_invoices",  "upstream": "payments", "inputSchema": "sha384:1f0c…", "description": "sha384:9a2e…" },
     { "name": "refund_payment", "upstream": "payments", "inputSchema": "sha384:77ab…", "description": "sha384:c410…" }
@@ -87,6 +87,7 @@ Each entry pins one tool by name and by where it comes from:
 | Wrap | `"wrap"` | the wrapped server's `tools/list` at startup |
 | Proxy | the upstream's `id` | the upstream's `tools/list` at startup |
 
+- `name` is the tool's name **as its server lists it**. In proxy mode the rulebook, the roles and everything else use the full name, `<upstream>.<name>` ([tool names](proxy.md#tool-names)): the pin `refund_payment` under `payments` is the tool `payments.refund_payment`. Under `local` and `wrap` the two are the same. `mcpack manifest check` compares the rulebook with the pins by full name.
 - `inputSchema` is the `sha384` of the canonical JSON of the tool's input schema **as its server declares it**, before MCPack adds `plan_handle` to the schema it shows agents. A tool without a schema pins the digest of `null`.
 - `description` is the `sha384` of the description's UTF-8 bytes; a tool without one pins the digest of `""`.
 
@@ -152,7 +153,7 @@ console.log(JSON.stringify(pins, null, 2));
 
 It is the computation startup uses, with the schema as the server declares it (JSON Schema, not a zod definition); the result is sorted by name and frozen, and other members of a tool are ignored. `mcpack manifest pins --tools <file> --upstream <local|wrap|id>` does the same for a JSON array of tools saved from `tools/list` (`{ name, description?, inputSchema? }`).
 
-Both refuse a list a deployment couldn't start with, naming the tool by its position (`tools[3]`), never by its value: a name that is empty, over 128 bytes in UTF-8, holds a lone surrogate, is an `Object.prototype` member name (such as `constructor`) or one of `search_tools`, `declare_intent` and `call_tool`, or is listed twice; a description that isn't a string; a schema that isn't an object, isn't JSON (NaN or an infinity included) or holds a lone surrogate. `manifestToolPins` throws `MCPack: tools[3].name …`.
+Both refuse a list a deployment couldn't start with, naming the tool by its position (`tools[3]`), never by its value: a name that is empty, over 128 bytes in UTF-8 (a server's with its ID and the dot in front), holds a lone surrogate or a `*`, is an `Object.prototype` member name (such as `constructor`), or is listed twice; under `local` and `wrap`, one of `search_tools`, `declare_intent` and `call_tool`; under a server's ID, one with an invisible, control or BiDi character; a description that isn't a string; a schema that isn't an object, isn't JSON (NaN or an infinity included) or holds a lone surrogate. `manifestToolPins` throws `MCPack: tools[3].name …`.
 
 **Exit codes** of `manifest pins`:
 
@@ -171,8 +172,8 @@ The gate also prints every entry you need. Start with an empty list, `"tools": [
 
 ```
 MCPack: tool surface drift in 2 entries:
-  tool "list_invoices" from upstream "payments" isn't in the manifest. After review, add this manifest entry: {"name":"list_invoices","upstream":"payments","inputSchema":"sha384:1f0c…","description":"sha384:9a2e…"}
-  tool "refund_payment" from upstream "payments" isn't in the manifest. After review, add this manifest entry: {"name":"refund_payment","upstream":"payments","inputSchema":"sha384:77ab…","description":"sha384:c410…"}
+  tool "payments.list_invoices" from upstream "payments" isn't in the manifest. After review, add this manifest entry: {"name":"list_invoices","upstream":"payments","inputSchema":"sha384:1f0c…","description":"sha384:9a2e…"}
+  tool "payments.refund_payment" from upstream "payments" isn't in the manifest. After review, add this manifest entry: {"name":"refund_payment","upstream":"payments","inputSchema":"sha384:77ab…","description":"sha384:c410…"}
 ```
 
 ### When a tool changes
@@ -180,7 +181,7 @@ MCPack: tool surface drift in 2 entries:
 After an upstream upgrade, a changed tool stops startup with both digests and the replacement entry:
 
 ```
-MCPack: tool surface drift: tool "refund_payment" from upstream "payments" has an input schema digest sha384:77ab… but the manifest pins sha384:1f0c…. After review, use this manifest entry: {"name":"refund_payment","upstream":"payments","inputSchema":"sha384:77ab…","description":"sha384:c410…"}
+MCPack: tool surface drift: tool "payments.refund_payment" from upstream "payments" has an input schema digest sha384:77ab… but the manifest pins sha384:1f0c…. After review, use this manifest entry: {"name":"refund_payment","upstream":"payments","inputSchema":"sha384:77ab…","description":"sha384:c410…"}
 ```
 
 A tool the upstream no longer serves is reported with the entry to remove, and a new tool with the entry to add. Every drifted entry is listed in one message.
