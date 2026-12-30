@@ -179,7 +179,8 @@ function readDeclaration(value: unknown): EnforceSnapshot['declaration'] {
   const path = 'config.enforce.declaration';
   const declaration = plainObject(value, path);
   refuseUnknown(declaration, DECLARATION_NAMES, path);
-  const out: Partial<Record<DeclarationName, boolean>> = {};
+  // No prototype: a statement that was not given is not read from `Object.prototype`.
+  const out = Object.create(null) as Partial<Record<DeclarationName, boolean>>;
   for (const name of DECLARATION_NAMES) {
     const statement = read(declaration, name);
     if (statement === undefined) continue;
