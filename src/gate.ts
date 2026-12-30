@@ -467,7 +467,9 @@ export interface Gate {
    * plan not closed (`plan.legacy`), each with its record and its person's limits given back, one batch each; one whose
    * record can't be made, since a key changed, ends without either. Holds `executing` or `uncertain` are left to
    * settle. It also counts what it leaves but the rulebook in force blocks: items made under another one, and dead letters
-   * that no role may settle (an enforcing copy only). Rejects when a batch is refused for a reason other than another copy having ended the record, and with what
+   * that no role may settle (an enforcing copy only).
+   *
+   * Rejects when a batch is refused for a reason other than another copy having ended the record, and with what
    * `stopIfSuperseded` throws once this copy has read a higher configuration generation.
    */
   legacyPass(stopIfSuperseded?: () => void): Promise<LegacyReport>;

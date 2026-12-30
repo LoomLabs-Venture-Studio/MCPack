@@ -17,8 +17,8 @@
  * given back, and counted ({@link LegacyReport.unrecorded}): refusing would refuse every start. That is asked of the item
  * and the keys, before anything is built; any other failure still refuses the start.
  *
- * **What it leaves but the rulebook blocks** (21D). An item made under another rulebook ends nothing and changes nothing:
- * with that rulebook back it can be used again, until it expires. The pass counts such items in the scan it makes anyway
+ * **What it leaves but the rulebook blocks** (21D). An item made under another rulebook is neither ended nor changed: with
+ * that rulebook back it can be used again, until it expires. The pass counts such items in the scan it makes anyway
  * ({@link LegacyReport.blocked}), and the dead letters that no role may settle ({@link LegacyReport.unsettleable}).
  *
  * **Several copies.** Once this copy's `writer` record is on disk, no copy of an older generation can create or approve
@@ -288,7 +288,8 @@ export interface LegacyPassOptions {
  * limits in it: a crash leaves every item untouched or ended whole, and the
  * next start ends the rest. A record another copy ended first (or an approver
  * decided) is read again and judged as it is now. Resolves with what this copy
- * ended, and what it left that the rules in force block, as the scan found it; throws when a batch is refused for any other reason (D9, a failed
+ * ended, and what it left that the rules in force block, as the scan found it;
+ * throws when a batch is refused for any other reason (D9, a failed
  * journal), an end can't be built or a newer generation started, so a copy
  * never serves with a hold or plan it could not end.
  */
