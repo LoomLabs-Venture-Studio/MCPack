@@ -115,12 +115,14 @@ sudo -u mcpack-gate /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llv
 exec /usr/bin/env -i PATH=/opt/mcpack-node/bin:/usr/bin:/bin HOME=/srv/mcpack-gate /bin/sh -c '
 umask 077
 cd /srv/mcpack-gate || exit 1
-exec /usr/bin/env -u OLDPWD -u PWD -u SHLVL /opt/mcpack-node/bin/node /opt/mcpack-gate/gate.mjs'
+exec /usr/bin/env -u OLDPWD -u PWD -u SHLVL /opt/mcpack-node/bin/node --disable-sigusr1 /opt/mcpack-gate/gate.mjs'
 ```
 
 ```sh
 sudo install -o root -g root -m 0755 mcpack-gate-launcher /usr/local/sbin/mcpack-gate-launcher
 ```
+
+`--disable-sigusr1` stops another process of the gate's user from opening Node's debugger with `kill -USR1`, and so running code in the gate. It doesn't contain a hostile tool server: one that runs as the gate's user can still read the gate's files and memory ([its own user](#the-tool-server-as-its-own-user) does). Node has the option from 22.14.0 and 23.7.0; on an earlier Node (22.13.0 is MCPack's minimum) take it out of both the launcher and `launcher.command`, or Node won't start.
 
 What it does: `env -i` drops whatever `sudo`, `doas` or a service manager passed (before any shell of the gate's reads a variable), and the final `env -u` removes the `PWD`, `OLDPWD` and `SHLVL` that `dash` and `bash` export after `cd`. It holds no secret. A caller's argument makes it exit 64.
 
@@ -179,7 +181,7 @@ const { serveStdio } = await createMCPackProxy({
     launcher: {
       wrapper: '/usr/local/sbin/mcpack-gate-launcher',
       cwd: '/srv/mcpack-gate',
-      command: ['/opt/mcpack-node/bin/node', '/opt/mcpack-gate/gate.mjs'],
+      command: ['/opt/mcpack-node/bin/node', '--disable-sigusr1', '/opt/mcpack-gate/gate.mjs'],
       env: { PATH: '/opt/mcpack-node/bin:/usr/bin:/bin', HOME: '/srv/mcpack-gate' },
     },
     upstreamCode: ['/opt/mcpack-upstream'],
@@ -304,9 +306,11 @@ The list only grows. The agent's account must stay out of all of them too: `agen
 
 The gate's own `launcher.command`, and a Node upstream's command, may give Node only these options before the script. Any other option is refused, in either spelling (`--x v`, `--x=v`) and as a short flag:
 
-`--enable-source-maps`, `--no-warnings`, `--no-deprecation`, `--trace-warnings`, `--trace-uncaught`, `--disable-warning=<code>`, `--max-old-space-size=<n>`, `--max-semi-space-size=<n>`, `--stack-size=<n>`, `--unhandled-rejections=<mode>`, `--title=<text>`, and `--`, which ends them.
+`--enable-source-maps`, `--no-warnings`, `--no-deprecation`, `--trace-warnings`, `--trace-uncaught`, `--disable-warning=<code>`, `--max-old-space-size=<n>`, `--max-semi-space-size=<n>`, `--stack-size=<n>`, `--unhandled-rejections=<mode>`, `--title=<text>`, `--disable-sigusr1` (only where Node has it: 22.14.0 and later in the 22 line, 23.7.0 and later; elsewhere it is refused, and the check says so), and `--`, which ends them.
 
 So `--require`, `--import`, `--loader`, `-e`, `-p`, the REPL, `--env-file`, `--test`, `--run`, `--openssl-config`, `--snapshot-blob`, `--experimental-sea-config`, the inspector and Node's underscore spelling and negations are refused. The list only grows.
+
+`--disable-sigusr1` closes one way in: another process of the same user can otherwise make a running Node open its debugger with a signal, and run code in it. It doesn't contain a hostile tool server, which can still read what its user can read. A Node upstream that runs a different Node from the gate's is judged by the gate's version; if the option is on the list but that Node doesn't have it, the upstream fails to start.
 
 ### Launch-sensitive names
 
@@ -337,7 +341,7 @@ Rotating a credential is a new configuration generation: the fingerprint holds e
 
 In enforce mode MCPack must be able to verify what an upstream runs. The `upstream` check judges each upstream before it starts, so before any secret file is read:
 
-- `config.enforce.upstreamCode` is required, 1 to 16 paths. A directory is walked as a code tree; a file names a program.
+- `config.enforce.upstreamCode` is required, 1 to 64 paths. A directory is walked as a code tree; a file names a program.
 - `command` is an absolute path (`spawn` would otherwise search `PATH` or the working directory).
 - The program is positively identified, never inferred, in one of two forms. **The Node form:** `command` resolves to the gate's own Node, or to a file named `node` that `upstreamCode` names itself (another installation, such as `/opt/node20/bin/node`). Its options are the [allow-list](#nodes-option-allow-list), and its entry point, resolved against the upstream's `cwd` (else the gate's), must be a regular file `upstreamCode` names or that lies inside a listed directory. **The native form:** `command` resolves to a regular file that `upstreamCode` names itself (a file merely inside a listed directory isn't enough), is this machine's own executable, and isn't on the refused list.
 - Everything it loads is root's: the entry point's directory is walked in full, every `node_modules` and `package.json` from there up to `/`, the selected Node's own `<prefix>/lib/node` folder, and, when the upstream gets a `HOME`, the CommonJS folders under it.
@@ -372,7 +376,7 @@ The list only grows. A wrapper such as `timeout 10 python3 -c …` hands code to
 
 ### Declared programs
 
-`config.enforce.declaredPrograms` is for an upstream the refused list or the native test would otherwise stop: an interpreter such as Perl or Python, a runtime, or any program that isn't this machine's own native executable. You vouch for it, and MCPack checks the rest. It is a proxy-mode setting: at most 16 entries, one per upstream.
+`config.enforce.declaredPrograms` is for an upstream the refused list or the native test would otherwise stop: an interpreter such as Perl or Python, a runtime, or any program that isn't this machine's own native executable. You vouch for it, and MCPack checks the rest. It is a proxy-mode setting: at most 64 entries, one per upstream.
 
 ```js
 declaredPrograms: [{
@@ -664,11 +668,11 @@ A dry run of the file and account checks for one gate user, to run before the fi
 
 ```
 mcpack enforce check [--gate-user <name|uid>] [--policy-root <dir>] [--journal <dir>] [--keys <file>] [--manifest <file>]
-                     [--wrapper <file>] [--service-file <file>] [--script <file>] [--upstream-code <p>]... [--path <p>]... [--ca <file>] [--json]
+                     [--wrapper <file>] [--service-file <file>] [--script <file>] [--upstream-code <p>]... [--path <p>]... [--ca <file>]... [--json]
 ```
 
 - **Which user it judges.** Without `--gate-user`, the user running it, which must not be root (`root` fails). With `--gate-user`, that account, whoever runs the command: `root` judges its ID, `privileges` its groups (`id -Gn <user>`), `owner` and `mode` its ID, `sudo` the grants that let another user run as it. The capability sets belong to a process, so for another account they're `not run here`.
-- **What it runs:** `root`, `privileges`, `owner`, `mode`, `sudo`, `wsl`. Paths: `--journal`, `--keys`, `--manifest`, `--path` are private; `--wrapper`, `--service-file`, `--script` (with its code tree), `--upstream-code` and `--ca` are trusted. `--ca` is a [remote tool server's](#a-remote-tool-server) `caFile`, which must be a regular file and not a link; give its credential files with `--path`. `sudo` is judged against `--wrapper`; without it, any grant is "something other than the launcher".
+- **What it runs:** `root`, `privileges`, `owner`, `mode`, `sudo`, `wsl`. Paths: `--journal`, `--keys`, `--manifest`, `--path` are private; `--wrapper`, `--service-file`, `--script` (with its code tree), `--upstream-code` and `--ca` are trusted. `--ca` is a [remote tool server's](#a-remote-tool-server) `caFile`, which must be a regular file and not a link; give it once for each remote server (each file is judged and named on its own; a file named twice is judged once), and their credential files with `--path`. `sudo` is judged against `--wrapper`; without it, any grant is "something other than the launcher".
 - **What it can't run:** `ancestor_user`, `launcher`, `upstream`, `developer_approver` and `declaration` are about the gate's own process and configuration. It prints them as `not run here`, a word only this command prints.
 - **It reads declarations from `config.enforce` only, and has no flag to give one.** So on WSL `wsl` fails there unless the configuration the gate reads declares `windowsSideTrusted`.
 - **Unprivileged, `sudo` reads `unreadable`.** The gate's user (and any ordinary user) can't read `/etc/sudoers`. `unreadable` is listed and isn't a failure. Run as root, it reads `sudoers`. `--policy-root <dir>` reads `sudoers`, its includes, `doas.conf`, `nsswitch.conf` and `sudo.conf` from `<dir>/etc/` instead, to audit a staged policy, and must name an existing directory.
