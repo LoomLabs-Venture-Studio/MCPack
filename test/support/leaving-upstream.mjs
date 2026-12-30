@@ -5,7 +5,7 @@
  *
  * Tools, each with an integer `n` that names the call, an optional `pad`, and an optional `extra`, how many characters
  * to add to the answer:
- * - `work`, `read`: answer `did <n>`;
+ * - `work`, `read`: answer `did <n>`, and with `ask` as a 2026-07-28 server does that wants the call sent again;
  * - `slow`: answers once the file `--release=<file>` exists;
  * - `leave`: answers, then exits;
  * - `crash`: exits without an answer;
@@ -20,7 +20,7 @@ import { appendFileSync, closeSync, existsSync } from 'node:fs';
 const option = (name) => process.argv.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
 const file = option('log');
 const log = (entry) => appendFileSync(file, `${JSON.stringify(entry)}\n`);
-const inputSchema = { type: 'object', properties: { n: { type: 'integer', minimum: 0 }, pad: { type: 'string', maxLength: 4_000_000 }, extra: { type: 'integer', minimum: 0 } }, required: ['n'] };
+const inputSchema = { type: 'object', properties: { n: { type: 'integer', minimum: 0 }, pad: { type: 'string', maxLength: 4_000_000 }, extra: { type: 'integer', minimum: 0 }, ask: { type: 'boolean' } }, required: ['n'] };
 const TOOLS = ['work', 'read', 'slow', 'leave', 'crash', 'deafen', 'choke', 'fork'].map((name) => ({ name, description: name, inputSchema }));
 let choking = false;
 
@@ -52,7 +52,7 @@ const after = {
 function call(id, { name, arguments: args }) {
   log({ event: 'call', name, n: args.n });
   if (name === 'crash') process.exit(5);
-  const answer = () => send(id, { content: [{ type: 'text', text: `did ${args.n}${'.'.repeat(args.extra ?? 0)}` }] }, after[name]);
+  const answer = () => send(id, { content: [{ type: 'text', text: `did ${args.n}${'.'.repeat(args.extra ?? 0)}` }], ...(args.ask === true ? { resultType: 'input_required', requestState: 'again' } : {}) }, after[name]);
   if (name !== 'slow') return answer();
   const timer = setInterval(() => existsSync(option('release')) && (clearInterval(timer), answer()), 10);
 }

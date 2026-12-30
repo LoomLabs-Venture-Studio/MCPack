@@ -757,8 +757,9 @@ export interface MCPackHandle {
    * 19-FORMAT-DRAFT §8): decisions, plans, holds, the clock, the journal,
    * record sizes and hold-event delivery. Counts and timings only: no
    * tokens, request contents, arguments, identities, pseudonyms or hold IDs.
-   * Sections are `null` when their feature isn't configured. Like
-   * `getAnalytics`, reachable only from host-process code holding the handle.
+   * Sections are `null` when their feature isn't configured; `upstreams` is
+   * `{}` without a tool server. Like `getAnalytics`, reachable only from
+   * host-process code holding the handle.
    *
    * @since v2.0 (Phase 19)
    */

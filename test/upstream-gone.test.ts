@@ -24,6 +24,7 @@ import type { ProxyUpstream } from '../src/proxy.js';
 import type { AssembleInternals } from '../src/serve.js';
 import type { CallerEvidenceRecord } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
+import { StdioMonitor } from '../src/stdio-monitor.js';
 import type { MCPackProxyConfig, UpstreamConfig } from '../src/types.js';
 import { textOf } from './support/counting-upstream.js';
 import { enforceFixture, HEALTHY_IO } from './support/enforce.js';
@@ -411,6 +412,14 @@ describe('GW-F: the transport between the question and the write', () => {
     expect(monitor.metrics()).toMatchObject({ notSent: 0, unknown: 2 });
   }, TIMEOUT);
 
+  it('each call is written once, also when the server asks for it again: a refused second write would hide the first', async () => {
+    const upstream = server();
+    const { backend: proxied } = await backend(upstream);
+    const result = await proxied.call('work', { n: 1, ask: true }, context(new AbortController().signal));
+    expect(textOf(result)).toBe('did 1');
+    expect(upstream.received()).toEqual([1]);
+  }, TIMEOUT);
+
   it('a server stopped for a message over the limit no longer takes calls', async () => {
     const upstream = server();
     const { call, monitor, lines } = await backend(upstream, { maxMessageBytes: 8_192 });
@@ -432,6 +441,18 @@ describe('GW-M1: metrics per tool server, and the operator line', () => {
     cleanups.push(() => handle.destroy());
     expect(handle.metrics().upstreams).toEqual({});
     expect('upstream' in handle.metrics()).toBe(false);
+  });
+
+  it('a server that goes before the gate serves is said once it does; a log that throws changes nothing', () => {
+    const lines: string[] = [];
+    const monitor = new StdioMonitor('files', (line) => {
+      lines.push(line);
+      throw new Error('broken');
+    });
+    monitor.onGone(true);
+    expect(lines).toEqual([]);
+    monitor.serving(8, () => false);
+    expect(lines).toEqual([EXITED]);
   });
 
   it('a server that exits while the gate stops says nothing new', async () => {

@@ -23,7 +23,7 @@ import type { GateMode } from './contracts.js';
 
 /**
  * One frozen snapshot of this copy (19-FORMAT-DRAFT §8). Sections are `null`
- * when the feature isn't configured. Field names, units and meanings are
+ * when the feature isn't configured; `upstreams` is then `{}`. Field names, units and meanings are
  * stable from 2.0.0; minor releases may add fields, and `v` changes only on a
  * breaking change. It still reads after `destroy()`, with the last values.
  *
