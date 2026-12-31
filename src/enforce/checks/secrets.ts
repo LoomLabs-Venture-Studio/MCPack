@@ -82,7 +82,8 @@ function judge(path: string, io: StorageIo): Storage {
 /** The key file's path as the reader will open it, or as given when the working directory can't be read. */
 function resolved(path: string, io: PathCheckIo): string {
   try {
-    return posix.isAbsolute(path) ? path : posix.resolve(pathFactsOf(io).cwd, path);
+    // Not folded: the reader follows a link before a `..` that comes after it.
+    return posix.isAbsolute(path) ? path : `${pathFactsOf(io).cwd}/${path}`;
   } catch {
     return path;
   }

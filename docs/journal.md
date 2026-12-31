@@ -877,6 +877,7 @@ Writes a new key file in the shape `fileKeyProvider` reads: the five purposes (`
 - **It never overwrites.** If anything is at the path (a file, a directory or a symbolic link), it refuses with exit 1 and changes nothing. A key file's keys open the deployment's sealed data and verify its evidence, so losing them can't be undone.
 - **Mode 600, whatever the umask.** It creates the file exclusively with mode 600 and sets 600 again on the open file, then writes the keys and `fsync`s the file and its directory. The directory must exist (exit 4 otherwise): create it yourself, readable by the gate's user only. If a write fails, the file it created is removed, so you can run it again.
 - **POSIX only**, like `fileKeyProvider`: on Windows it refuses with exit 1.
+- **Enforce mode takes a key file only from memory,** so not from a path such as this one in `/etc`: see [keys at rest](enforce-mode.md#keys-at-rest).
 - **Back the file up** where only the deployment's operators can read it. To rotate a key later, edit the file: move the active key to `retired` and add a new active key with a new ID (see [switching keys](#switching-keys-or-the-hash-method)).
 
 #### `keys init --json`
