@@ -14,6 +14,7 @@ import type { DeadLetterAction, ProofVerifier } from '../src/approvals/dead-lett
 import type { ToolBackend } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
 import type { Digest } from '../src/crypto/digest.js';
+import { HOLD_TEXTS } from '../src/holds/check-back.js';
 import { holdKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord, HoldStore } from '../src/holds/hold-store.js';
 import { runLegacyPass } from '../src/holds/legacy.js';
@@ -23,6 +24,7 @@ import { inspectJournal } from '../src/journal/recover.js';
 import type { LoadedKey } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { createProxyBackend } from '../src/proxy.js';
+import { PLAN_HINT_TEXTS } from '../src/pipeline/refusals.js';
 import { assemble, blockedByRulebookLine, startAssembled, unsettleableLine } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
 import type { StateStore } from '../src/state/store.js';
@@ -443,6 +445,48 @@ describe('the pass itself', () => {
     expect(not.report).toEqual({ holds: 0, planHolds: 0, plans: 0 });
     expect([counted.scans, not.scans]).toEqual([['plan/', 'hold/', 'plan/'], ['plan/', 'hold/', 'plan/']]);
   });
+});
+
+describe('the check-back of a call another rulebook blocked', () => {
+  const told = async (g: Served, tool: string, holdId: string, through: 'direct' | 'call_tool' = 'direct'): Promise<Fields> => {
+    const args = { hold_id: holdId };
+    const { message, decision, ...rest } = JSON.parse(await (through === 'direct' ? g.agent(tool, args) : g.agent('call_tool', { name: tool, arguments: args }))) as Fields;
+    return { ...rest, message: (message as string).replace(` (decision ${String(decision)})`, '') };
+  };
+  it('is told to call again where it had no plan, and to declare a new one where it had: direct, through call_tool and on a watch copy', async () => {
+    const { h, table } = await home();
+    const first = await serve(h, table);
+    const ids = await waiting(first);
+    await stop(first);
+    const g = await serve(h, table, { generation: 2, cap: 6 });
+    for (const id of [ids.wire, ids.pay]) expect(await approve(g, id)).toEqual({ ok: true, status: 'refused', refusal: 'policy_changed' });
+    const recorded = (await evidence(h)).length;
+    const noPlan = { status: 'refused', hold_id: ids.wire, message: HOLD_TEXTS.expired };
+    const withPlan = { status: 'refused', hold_id: ids.pay, message: PLAN_HINT_TEXTS.expired };
+    const both = async (copy: Served): Promise<void> => {
+      for (const through of ['direct', 'call_tool'] as const) {
+        expect(await told(copy, 'mail.wire', ids.wire, through)).toEqual(noPlan);
+        expect(await told(copy, 'mail.pay', ids.pay, through)).toEqual(withPlan);
+      }
+    };
+    await both(g);
+    // Each check-back records what it did before, with a plan or without: the two records differ in the tool only.
+    const shape = (r: Fields): unknown => ({ phase: r['phase'], outcome: r['outcome'], rules: r['rulesFired'], holdId: r['holdId'], planId: r['planId'], argHash: r['argHash'], facts: r['facts'] });
+    const one = { phase: 'denied', outcome: 'deny', rules: ['hold.check_back'], holdId: null, planId: null, argHash: null, facts: null };
+    expect((await evidence(h)).slice(recorded).map(shape)).toEqual([one, one, one, one]);
+    await stop(g);
+    await both(await serve(h, table, { generation: 3, cap: 6, watch: true }));
+  }, 60_000);
+
+  it('a dead letter run again under another rulebook stays uncertain, and the agent reads that', async () => {
+    const { h, table } = await home();
+    const first = await serve(h, table);
+    const id = await deadLetter(first, 'mail.wire');
+    await stop(first);
+    const g = await serve(h, table, { generation: 2, cap: 6 });
+    expect(await act(g, 'ops', id, 'redispatch')).toEqual({ ok: true, status: 'uncertain', refusal: 'policy_changed' });
+    expect(await told(g, 'mail.wire', id)).toEqual({ status: 'uncertain', hold_id: id, message: HOLD_TEXTS.uncertain });
+  }, 60_000);
 });
 
 describe("config.proofVerifiers with a server's own tool name", () => {
