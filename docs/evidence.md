@@ -58,7 +58,7 @@ A tool server that MCPack starts itself runs as the gate's own user: it could re
     "mode": "enforce",
     "generation": 7,
     "stdioServers": ["files"],
-    "declaration": ["agentCannotBecomeGateUser", "approvalsFromElsewhere", "noAgentRunsAsGateUser", "startedOnlyThroughLauncher", "stdioServersTrustedAsGate", "toolsCannotActAsGateUser"]
+    "declaration": ["agentCannotBecomeGateUser", "approvalsFromElsewhere", "noAgentRunsAsGateUser", "noSecretReadableFromDisk", "startedOnlyThroughLauncher", "stdioServersTrustedAsGate", "toolsCannotActAsGateUser"]
   } }
 ```
 

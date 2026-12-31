@@ -29,7 +29,7 @@ const { handle, serveStdio } = await createMCPackProxy({
     command: 'node',          // run without a shell: looked up on PATH, or a path
     args: ['tracker-server.js'],
     env: ['TRACKER_REGION'],  // the NAMES of variables to copy from MCPack's environment
-    secretFiles: { TRACKER_TOKEN: '/srv/mcpack-gate/private/tracker-token' },  // a credential: name -> a file MCPack reads
+    secretFiles: { TRACKER_TOKEN: '/run/mcpack-keys/tracker-token' },  // a credential: name -> a file MCPack reads
     cwd: 'services/tracker',  // optional; default MCPack's own
   }],
 });
@@ -178,15 +178,15 @@ So decide what is waiting before any change to the list of servers, and settle d
 
 This is about a stdio tool server, which runs as the gate's own user ([what it can read](#how-the-upstream-runs)). For a remote one, see [the credential file](#the-credential-file).
 
-A credential belongs in a file, not in MCPack's environment. `secretFiles: { TRACKER_TOKEN: '/srv/mcpack-gate/private/tracker-token' }` makes the gate read that file once, after the startup check and before the upstream starts, in both modes, and give the value to the upstream's environment as `TRACKER_TOKEN`: not to MCPack's own environment, not to an argument.
+A credential belongs in a file, not in MCPack's environment. `secretFiles: { TRACKER_TOKEN: '/run/mcpack-keys/tracker-token' }` makes the gate read that file once, after the startup check and before the upstream starts, in both modes, and give the value to the upstream's environment as `TRACKER_TOKEN`: not to MCPack's own environment, not to an argument.
 
 The file is read as the key file is: opened without following a link, a regular file this user owns, with no group or other access; at most 4,096 bytes of UTF-8 without a NUL; one trailing `\n` or `\r\n` is removed and any other line break is refused. An empty file is an empty value. POSIX only. A file that fails stops startup with
 
 ```
-MCPack: upstream "tracker": secret file for TRACKER_TOKEN (/srv/mcpack-gate/private/tracker-token) is readable or writable by group or others (mode 644); see docs/proxy.md.
+MCPack: upstream "tracker": secret file for TRACKER_TOKEN (/run/mcpack-keys/tracker-token) is readable or writable by group or others (mode 644); see docs/proxy.md.
 ```
 
-The reasons are `is a symbolic link`, `is not a regular file`, `is readable or writable by group or others (mode <octal>)`, `is not owned by the user running MCPack`, `is over 4,096 bytes`, `holds a NUL or a line break`, `isn't UTF-8` and `can't be read (<code>)`. A name on the launch-sensitive list (`PATH`, `HOME`, `NODE_*`, `LD_*` and the rest, in [enforce mode](enforce-mode.md#launch-sensitive-names)) is refused before any file is read: `MCPack: upstream "tracker": secretFiles can't set NODE_OPTIONS, a launch-sensitive variable; see docs/enforce-mode.md.` A name may not be in both `secretFiles` and `env`. Rotating a credential is a new configuration generation: the configuration's fingerprint includes each file's keyed digest.
+The reasons are `is a symbolic link`, `is not a regular file`, `is readable or writable by group or others (mode <octal>)`, `is not owned by the user running MCPack`, `is over 4,096 bytes`, `holds a NUL or a line break`, `isn't UTF-8` and `can't be read (<code>)`; in enforce mode, where the file must be [in memory](enforce-mode.md#keys-at-rest), also `is on a disk in plain text: keep it only in memory` and `may be on a disk: MCPack can't tell on this system whether a file is in memory`. A name on the launch-sensitive list (`PATH`, `HOME`, `NODE_*`, `LD_*` and the rest, in [enforce mode](enforce-mode.md#launch-sensitive-names)) is refused before any file is read: `MCPack: upstream "tracker": secretFiles can't set NODE_OPTIONS, a launch-sensitive variable; see docs/enforce-mode.md.` A name may not be in both `secretFiles` and `env`. Rotating a credential is a new configuration generation: the configuration's fingerprint includes each file's keyed digest.
 
 **What MCPack trusts about an upstream.** Starting the upstream and asking it to `initialize` and list its tools happen before MCPack can judge what it serves, and with its credentials. In enforce mode MCPack assumes they have no side effect on anything outside the upstream, and can't check that. The gate's own user is the boundary: give a stdio server you don't trust like the gate [its own user](enforce-mode.md#the-tool-server-as-its-own-user). How an enforce-mode gate judges what the upstream runs is in [enforce mode](enforce-mode.md#a-proxy-upstreams-launch).
 
@@ -301,6 +301,7 @@ import { readFileSync } from 'node:fs';
 import { createMCPackProxy, fileKeyProvider } from '@llvs/mcpack';
 
 const priv = '/srv/mcpack-gate/private';
+const keys = '/run/mcpack-keys';  // in memory: enforce mode takes a key or credential from nowhere else
 const { serveStdio } = await createMCPackProxy({
   roles: { agent: { tools: ['billing.lookup_invoice', 'billing.issue_refund'] }, finance: { tools: [] } },
   defaultRole: 'agent',
@@ -309,10 +310,10 @@ const { serveStdio } = await createMCPackProxy({
     transport: 'http',
     url: 'https://mcp.example.com/mcp',
     headers: { 'X-Org-Id': 'acme' },
-    secretHeaders: { Authorization: { scheme: 'Bearer', file: `${priv}/billing-token` } },
+    secretHeaders: { Authorization: { scheme: 'Bearer', file: `${keys}/billing-token` } },
   }],
   manifest: { file: `${priv}/manifest.json`, hash: readFileSync('/opt/mcpack-gate/manifest.sha384', 'utf8').trim() },
-  keys: fileKeyProvider({ path: `${priv}/keys.json` }),
+  keys: fileKeyProvider({ path: `${keys}/keys.json` }),
   journal: { dir: `${priv}/journal` },
   enforce: {
     launcher: {
@@ -327,6 +328,7 @@ const { serveStdio } = await createMCPackProxy({
       startedOnlyThroughLauncher: true,
       toolsCannotActAsGateUser: true,
       approvalsFromElsewhere: true,
+      noSecretReadableFromDisk: true,
     },
   },
 });
@@ -337,7 +339,7 @@ await serveStdio();
 No `upstreamCode` and no `stdioServersTrustedAsGate` is needed: MCPack starts no program. For a server on the gate's own machine, [run it as its own user](enforce-mode.md#the-tool-server-as-its-own-user). Enforce mode also tests at each start that the server refuses a missing and a wrong credential ([the login test](enforce-mode.md#the-login-test)). For the manifest's pins, write the manifest with `"tools": []`, then ask the server for them, as the gate's user (the credential file is that user's):
 
 ```sh
-sudo -u mcpack-gate /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js manifest pins --upstream billing --url https://mcp.example.com/mcp --header X-Org-Id=acme --bearer /srv/mcpack-gate/private/billing-token
+sudo -u mcpack-gate /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js manifest pins --upstream billing --url https://mcp.example.com/mcp --header X-Org-Id=acme --bearer /run/mcpack-keys/billing-token
 ```
 
 Review the tools, paste the printed array into `"tools"`, then [hash and pin](manifest.md#the-workflow) the manifest. Give `--url`, `--header`, `--secret-header` (or `--bearer`) and `--ca` the same values as the entry. The command sends the credential to the server and runs no login test ([pins from a URL](manifest.md#pins-from-a-url)). You can also start with `"tools": []` and paste the entries the first refusal prints.

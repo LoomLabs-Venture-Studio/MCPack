@@ -348,9 +348,9 @@ mcpack enforce check --journal "$PRIV/journal" --keys "$KEYS_DIR/keys.json" --ma
 echo "exit $?"
 ```
 
-Success on **macOS** prints `root pass`, `privileges pass`, `owner pass`, `mode pass`, `sudo unreadable: /etc/sudoers can't be read`, `wsl pass`, five `not run here` lines, then `enforce check: none of the 6 checks it ran failed; ...` and `exit 0`. `unreadable` is not a failure: the gate's user can't read `/etc/sudoers`.
+On **macOS** it prints `root pass`, `privileges pass`, `owner pass`, `mode pass`, `sudo unreadable: /etc/sudoers can't be read`, `wsl pass`, five `not run here` lines, and one failure, which is expected today: `secrets fail (...: MCPack can't tell on this system whether a file is in memory)`, then `enforce check: failed: secrets.` and `exit 1` ([keys at rest](enforce-mode.md#keys-at-rest)). `unreadable` is not a failure: the gate's user can't read `/etc/sudoers`.
 
-Success on **WSL** is the same except `wsl fail (this is WSL, and config.enforce.declaration.windowsSideTrusted isn't true)`, the last line `enforce check: failed: wsl.` and `exit 1`. That is expected: this command has no way to declare `windowsSideTrusted`; the gate's own start in step 11 declares it.
+Success on **WSL** is the same except `secrets declared: ...` (the key file is in memory), `wsl fail (this is WSL, and config.enforce.declaration.windowsSideTrusted isn't true)`, the last line `enforce check: failed: wsl.` and `exit 1`. That is expected: this command has no way to declare `windowsSideTrusted`; the gate's own start in step 11 declares it.
 
 ### Step 11. Start the gate the way the agent's client does
 
@@ -365,7 +365,7 @@ Success prints, among MCP's JSON answers on stdout, these lines on stderr:
 
 ```
 su-gate: environment names HOME,PATH
-MCPack: enforce mode: the separate-OS-user check passed: root pass; privileges pass; ancestor_user pass; owner pass (N paths); mode pass; launcher pass; upstream pass; sudo unreadable (config.enforce.declaration covers it); wsl pass; developer_approver pass; declaration pass. Tamper alarm: local (not off-machine).
+MCPack: enforce mode: the separate-OS-user check passed: root pass; privileges pass; ancestor_user pass; owner pass (N paths); mode pass; secrets declared; launcher pass; upstream pass; sudo unreadable (config.enforce.declaration covers it); wsl pass; developer_approver pass; declaration pass. Tamper alarm: local (not off-machine).
 su-gate: ready pid N
 su-gate: metrics().copy {"writer":1,"generation":1,"startedAt":N,"mode":"enforce","enforcement":{"checked":true,"failed":[]}}
 su-gate: stopped (stdin ended): handle.destroy() finished in N ms
