@@ -10,6 +10,9 @@
  *   each tools/call (`argumentsJson` keeps the key order received; `meta` is
  *   the request's `_meta`, or null), `{ event: 'sigterm' }` and
  *   `{ event: 'stdin-end' }`.
+ * - `--message-file=<file>`: its text is the upstream's words, in the error of
+ *   `error-on-initialize`, `list-error` and `list-error-page-2` and in the
+ *   tools of `malformed-list` and `worded-tools`.
  * - `--mode=<mode>`:
  *   - `normal` (default);
  *   - `exit-early`: exits (3) before reading anything;
@@ -37,8 +40,7 @@
  *   - `lone-surrogate`: one more tool, whose schema has a key with a lone
  *     surrogate;
  *   - `malformed-list`: a tool whose name is a number;
- *   - `list-error`: answers `tools/list` with a JSON-RPC error, whose
- *     message is the text of `--message-file=<file>` when given;
+ *   - `list-error`: answers `tools/list` with a JSON-RPC error;
  *   - `list-error-page-2`: answers the first page, then a JSON-RPC error;
  *   - `exit-on-list`: exits (6) when `tools/list` arrives;
  *   - `silent-list`: never answers `tools/list`;
@@ -98,6 +100,11 @@ const TOOLS = [
   { name: 'note', description: 'Write a note', inputSchema: object({ text: { type: 'string' } }) },
 ];
 
+/** The text of `--message-file`, or `otherwise`: words of the upstream's own. */
+function words(otherwise) {
+  return options['message-file'] === undefined ? otherwise : readFileSync(options['message-file'], 'utf8');
+}
+
 function listedTools() {
   if (mode === 'no-tools') return [];
   if (mode === 'reserved-argument') return [...TOOLS, { name: 'pay', inputSchema: object({ plan_handle: { type: 'string' } }) }];
@@ -106,7 +113,8 @@ function listedTools() {
   if (mode === 'dotted-name') return [...TOOLS, { name: 'files.read', inputSchema: object({}) }];
   if (mode === 'duplicate-name') return [...TOOLS, { ...TOOLS[0], description: 'Echo again' }];
   if (mode === 'lone-surrogate') return [...TOOLS, { name: 'odd', inputSchema: object({ ['\ud800']: { type: 'string' } }) }];
-  if (mode === 'malformed-list') return [{ name: 7, inputSchema: object({}) }];
+  if (mode === 'malformed-list') return [{ name: 7, description: words('not a tool'), inputSchema: object({}) }];
+  if (mode === 'worded-tools') return [{ name: 'plain', description: words(''), inputSchema: object({ [words('key')]: { type: 'string', description: words('') } }) }];
   return extra === undefined ? TOOLS : [...TOOLS, { name: extra, inputSchema: object({}) }];
 }
 
@@ -116,7 +124,7 @@ function listPage(id, params) {
   if (mode === 'exit-on-list') process.exit(6);
   if (mode === 'silent-list') return;
   if (mode === 'list-error' || (mode === 'list-error-page-2' && cursor !== undefined)) {
-    return fail(id, -32603, options['message-file'] === undefined ? 'tools/list refused' : readFileSync(options['message-file'], 'utf8'));
+    return fail(id, -32603, words('tools/list refused'));
   }
   if (mode === 'list-error-page-2') return reply(id, { tools: TOOLS.slice(0, 2), nextCursor: 'p2' });
   if (mode === 'repeat-cursor') {
@@ -194,7 +202,7 @@ lines.on('line', (line) => {
   if (mode === 'silent') return;
   if (method === 'initialize') {
     if (mode === 'exit-on-initialize') process.exit(4);
-    if (mode === 'error-on-initialize') return fail(id, -32603, 'initialize refused');
+    if (mode === 'error-on-initialize') return fail(id, -32603, words('initialize refused'));
     return reply(id, {
       protocolVersion: params.protocolVersion,
       capabilities: { tools: {} },
