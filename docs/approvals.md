@@ -526,7 +526,7 @@ rm -rf /dev/shm/mcpack-approver && mkdir -m 700 /dev/shm/mcpack-approver && (uma
 mcpack-approve list --status pending --socket /path/to/approver.sock --token-file /dev/shm/mcpack-approver/approver.token
 ```
 
-The token must be one RFC 6750 bearer token (letters, digits, `-._~+/`, then any `=` padding), at most 8,192 characters. An agent's token for the MCP endpoint is refused here (401): one token never serves both. Tokens expire: when the API answers 401, run the whole command again for a fresh one. The directory is gone after a restart, and on many systems after your last logout, and then another account can take the name; `rm` or `mkdir` then fails and nothing is written.
+The token must be one RFC 6750 bearer token (letters, digits, `-._~+/`, then any `=` padding), at most 8,192 characters. An agent's token for the MCP endpoint is refused here (401): one token never serves both. Tokens expire: when the API answers 401, run the whole command again for a fresh one. The directory is gone after a restart, and on many systems after your last logout, and then another account can take the name; `rm` or `mkdir` then fails and nothing is written. If the name stays taken, use another name for the directory, here and in `--token-file`.
 
 ### With the developer approver
 
@@ -538,7 +538,7 @@ Enable the developer approver, start the approver listener on its default socket
 rm -rf /dev/shm/mcpack-approver && mkdir -m 700 /dev/shm/mcpack-approver && (umask 077 && node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))" > /dev/shm/mcpack-approver/approver.token)
 ```
 
-The directory is gone after a restart, and on many systems after your last logout, and then another account can take the name; `rm` or `mkdir` then fails and nothing is written.
+The directory is gone after a restart, and on many systems after your last logout, and then another account can take the name; `rm` or `mkdir` then fails and nothing is written. If the name stays taken, use another name for the directory, here, in `tokenFile` and in `--token-file`.
 
 ```ts
 const server = await createMCPackServer({

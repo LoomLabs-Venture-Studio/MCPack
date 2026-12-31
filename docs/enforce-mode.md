@@ -168,7 +168,7 @@ import { createMCPackProxy, fileKeyProvider } from '@llvs/mcpack';
 
 const priv = '/srv/mcpack-gate/private';
 const keys = '/run/mcpack-keys';  // in memory
-const { serveStdio } = await createMCPackProxy({
+const { handle, serveStdio } = await createMCPackProxy({
   roles: { agent: { tools: ['billing.lookup_invoice', 'billing.issue_refund'] }, finance: { tools: [] } },
   defaultRole: 'agent',
   upstreams: [{
@@ -201,6 +201,14 @@ const { serveStdio } = await createMCPackProxy({
     },
   },
 });
+
+// The agent closing its side ends stdin; a client that stops waiting sends SIGTERM. Either way, shut down once and exit.
+let stopping;
+function stop() {
+  stopping ??= handle.destroy().then(() => process.exit(0));
+}
+process.stdin.once('end', stop);
+process.on('SIGTERM', stop);
 
 await serveStdio();
 ```
