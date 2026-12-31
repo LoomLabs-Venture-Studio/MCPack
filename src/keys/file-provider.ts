@@ -12,7 +12,7 @@
  * do not describe who can read the file there.
  *
  * While an enforce start loads its keys, the open file must also be in memory
- * (`src/enforce/storage.ts`), whoever calls `load`.
+ * (`src/enforce/storage.ts`), when `load` is called from that start's own calls.
  *
  * @since v2.0 (Phase 18)
  */

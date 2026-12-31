@@ -701,7 +701,7 @@ The check runs before anything starts, so it doesn't use the network. For an HTT
 
 `src/enforce/paths.ts` gains one contributor, shaped like `upstreamSecretFiles`:
 
-- **Each `secretHeaders` file and its directory** join the private set: the gate user's, with no group or other access, under directories nobody else can write.
+- **Each `secretHeaders` file and its directory** join the private set: the gate user's, with no group or other access, under directories nobody else can write, except above a secret file a sticky directory of root's in memory.
 - **`caFile`** joins the trusted set as a leaf: root's, along with every directory above it, and **not a link**, so the check and §1.5 agree.
 
 `owner` and `mode` judge them with today's texts. The URL needs no check of its own: it is in the gate's script or a file listed in `config.enforce.paths`. `mcpack enforce check` takes the credential files with `--path`, and gains **`--ca <path>`** for the CA file, which `--path` would judge as private.

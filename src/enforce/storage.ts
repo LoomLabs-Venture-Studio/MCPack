@@ -3,9 +3,9 @@
  *
  * In enforce mode a key file, a `secretFiles` or a `secretHeaders` file must be on `tmpfs` or `ramfs`. It is judged
  * twice: by its path, by the `secrets` check, before anything is read or started; and on the open file, by MCPack's
- * own readers, before they read a byte. The second look holds for whoever calls the reader while an enforce start loads
- * its secrets, a `KeyProvider` wrapped around `fileKeyProvider` included, so a file that was swapped, or that the
- * configuration doesn't show, is refused too. In watch mode, and in the commands, nothing here refuses anything.
+ * own readers, before they read a byte. The second look holds for a call of the reader made from the start's own calls
+ * while an enforce start loads its secrets, a `KeyProvider` wrapped around `fileKeyProvider` included, so a file that was
+ * swapped, or that the configuration doesn't show, is refused too. In watch mode, and in the commands, nothing here refuses anything.
  *
  * Node has no `fstatfs`, so the open file is judged through `/proc/self/fd/<n>`: the kernel's own link to that file,
  * whatever its name leads to by then. Where that can't be read, the answer is "can't tell", which is refused. So is

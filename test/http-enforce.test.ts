@@ -188,7 +188,7 @@ describe('HU-E1: the upstream check and the files', () => {
     const upstream = entry(URL_, { secretHeaders: { Authorization: { file: '/srv/a/one' }, 'X-Two': { file: '/srv/b/two', scheme: 'Token' } }, caFile: '/opt/ca.pem' });
     const sets = (config: object) => gatePathSets({ config: config as never, enforce: undefined, gate: { platform: 'linux', wsl: false, uid: 0, execPath: '/n', cwd: '/', packageDir: '/p' } });
     const [without, withIt] = [sets({}), sets({ upstreams: [upstream] })];
-    expect(withIt.private.slice(without.private.length)).toEqual(['/srv/a', '/srv/a/one', '/srv/b', '/srv/b/two'].map((path) => ({ path, kind: 'leaf' })));
+    expect(withIt.private.slice(without.private.length)).toEqual(['/srv/a', '/srv/a/one', '/srv/b', '/srv/b/two'].map((path) => ({ path, kind: 'leaf', secret: true, ...(/one|two/.test(path) ? { regularFile: true } : {}) })));
     expect(withIt.trusted.slice(without.trusted.length)).toEqual([{ path: '/opt/ca.pem', kind: 'leaf', regularFile: true }]);
   });
 
@@ -212,6 +212,7 @@ describe('HU-E1: the upstream check and the files', () => {
   const FAULTS: readonly (readonly [string, Record<string, object>, 'owner' | 'mode', string])[] = [
     ["a credential another user's", { '/srv/private/token': { type: 'file', uid: 1500, mode: 0o100600 } }, 'owner', '/srv/private/token belongs to user 1500, not user 1990'],
     ['a credential others can read', { '/srv/private/token': { type: 'file', uid: GATE, mode: 0o100640 } }, 'mode', '/srv/private/token has mode 0640'],
+    ['a directory as a credential', { '/srv/private/token': { type: 'directory', uid: GATE, mode: 0o40700 } }, 'owner', "/srv/private/token can't be examined (not a regular file)"],
     ['a linked credential', { '/srv/private/token': LINK }, 'owner', '/srv/private/token is a symbolic link'],
     ["a credential's directory others can enter", { '/srv/private': { type: 'directory', uid: GATE, mode: 0o40750 } }, 'mode', '/srv/private has mode 0750'],
     ['a directory above it others can write', { '/srv': { type: 'directory', uid: 0, mode: 0o40777 } }, 'mode', '/srv is writable by group or others'],
@@ -237,7 +238,7 @@ describe('HU-E1: the upstream check and the files', () => {
     const run = async (io: EnforceIo) => {
       let out = '';
       const sink = { write: (text: string) => ((out += text), true) };
-      const args = ['enforce', 'check', '--path', '/srv/private/token', '--path', '/srv/private', '--ca', '/opt/ca/ca.pem'];
+      const args = ['enforce', 'check', '--secret', '/srv/private/token', '--ca', '/opt/ca/ca.pem'];
       const code = await runMcpackCli(args, { stdout: sink, stderr: sink, checkReads: io } as never);
       return { code, out };
     };
