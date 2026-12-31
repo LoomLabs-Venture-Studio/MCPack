@@ -264,7 +264,9 @@ const enforceOn = tweak.mode === 'enforce' || (!process.argv[6] && tweak.mode !=
 globalThis.mcpackTakeOver = tweak.takeOver;
 const enforceConfig = {
   launcher: { wrapper: '/opt/mcpack-test/launch', cwd: '/opt/mcpack-test', command: ['/usr/bin/node', '/opt/mcpack-test/server.js'], env: { PATH: '/usr/bin:/bin', HOME: '/var/lib/mcpack-test' } },
-  declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true, noSecretReadableFromDisk: true },
+  declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true,
+    // An older build refuses a statement it doesn't know.
+    ...(process.argv[6] ? {} : { noSecretReadableFromDisk: true }) },
 };
 // The copy's system clock (19-14): the real one plus an offset, or pinned at a time; never a real clock change.
 let wallOffset = Number(process.argv[5] ?? '0');
