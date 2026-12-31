@@ -5,7 +5,7 @@
  * - **What it serves** is read from deployment.json beside it, which the installer writes root-owned: the profile
  *   (`flow`, the counting upstream with holds and the approver API; `tool`, the same with the tools behind the HTTPS
  *   server that runs as mcpack-tool, on a journal of its own; or `perl`, a declared program), the launcher's facts as
- *   the operator states them, and the private directory. Its paths are relative to where this file lies, so the dry
+ *   the operator states them, the private directory and the memory directory. Its paths are relative to where this file lies, so the dry
  *   run serves the same bytes from under a staging root.
  * - **Enforce mode** with no argument: `config.enforce` is the launcher's statement, `paths` names the token table,
  *   `upstreamCode` this directory (none for the remote server), and the perl profile declares Perl. `--watch` (only a client of the gate's own
@@ -55,6 +55,8 @@ if (args.length > 0 && !watch) {
 
 const deployment = JSON.parse(readFileSync(join(here, 'deployment.json'), 'utf8'));
 const priv = deployment.private;
+/** The memory directory: the deployment keys and the credentials the gate reads. The rest is in `priv`, on the disk. */
+const memory = deployment.keys;
 /**
  * The approver tokens' issuer (no one the stdio caller can act as); the approver API's audience and the MCP
  * endpoint's (a token of the second is refused at the first, AP-6); the agent's person, which the self-approval token
@@ -105,7 +107,7 @@ function flowConfig() {
             id: 'counting',
             transport: 'http',
             url: remote.url,
-            secretHeaders: { Authorization: { scheme: 'Bearer', file: join(priv, 'tool-token') } },
+            secretHeaders: { Authorization: { scheme: 'Bearer', file: join(memory, 'tool-token') } },
             caFile: join(here, 'tool-ca.pem'),
           }
         : {
@@ -113,11 +115,11 @@ function flowConfig() {
             transport: 'stdio',
             command: process.execPath,
             args: [join(here, 'counting-upstream.mjs'), `--ledger=${join(priv, 'ledger.jsonl')}`, `--journal=${join(journalDir, 'journal')}`],
-            secretFiles: { UPSTREAM_TOKEN: join(priv, 'upstream-token') },
+            secretFiles: { UPSTREAM_TOKEN: join(memory, 'upstream-token') },
           },
     ],
     manifest: remote !== undefined ? { file: join(priv, 'manifest-tool.json'), hash: remote.manifestHash } : { file: join(priv, 'manifest-flow.json'), hash: deployment.flow.manifestHash },
-    keys: fileKeyProvider({ path: join(priv, 'keys.json') }),
+    keys: fileKeyProvider({ path: join(memory, 'keys.json') }),
     journal: { dir: journalDir },
     identity: {
       issuers: [{ issuer: ISSUER, namespace: AGENT.tenant, tenant: 'single', person: { claim: 'oid' } }],
@@ -135,7 +137,7 @@ function perlConfig() {
     roles: { agent: { tools: ['perl.perl_echo'] }, finance: { tools: [] } },
     upstreams: [{ id: 'perl', transport: 'stdio', command: perl.program, args: [perl.script] }],
     manifest: { file: join(priv, 'manifest-perl.json'), hash: perl.manifestHash },
-    keys: fileKeyProvider({ path: join(priv, 'keys.json') }),
+    keys: fileKeyProvider({ path: join(memory, 'keys.json') }),
     journal: { dir: join(priv, 'perl-journal') },
     identity: { static: AGENT },
     ...(watch

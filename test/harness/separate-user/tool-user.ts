@@ -47,7 +47,7 @@ import {
   until,
 } from './enforce-example.js';
 import type { Account, Ctx, Proc } from './enforce-example.js';
-import { PAGE_COMMAND, TOOL_PORT, TOOL_SERVICE, TOOL_URL, installCertificates, pageChecks, pageProblems, replaceOnce, toolCommand, toolLayoutOf } from './tool-layout.js';
+import { PAGE_COMMAND, TOOL_PORT, TOOL_SERVICE, TOOL_URL, inKeysDirCheck, installCertificates, pageChecks, pageProblems, replaceOnce, toolCommand, toolLayoutOf } from './tool-layout.js';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const PROBE = join(dirname(THIS_FILE), 'tool-probe.mjs');
@@ -264,9 +264,9 @@ export const FAULTS: Readonly<Record<string, ToolFault>> = {
     fails: ['server', 'the service manager runs the server as mcpack-tool', 'NoNewPrivs 0'],
   },
   'gate-directory-open': {
-    what: "the gate's private directory is open to every user",
-    apply: ({ layout }) => void must('/usr/bin/chmod', '-R', 'a+rwX', layout.priv),
-    undo: ({ layout }) => void must('/usr/bin/chmod', '-R', 'go-rwx', layout.priv),
+    what: "the gate's private directory and its memory directory are open to every user",
+    apply: ({ layout }) => void must('/usr/bin/chmod', '-R', 'a+rwX', layout.priv, layout.keysDir),
+    undo: ({ layout }) => void must('/usr/bin/chmod', '-R', 'go-rwx', layout.priv, layout.keysDir),
     afterStart: true,
     fails: ['TU-1', 'the tool server can do none of', 'read keys.json; '],
   },
@@ -375,7 +375,7 @@ async function received(proc: Proc): Promise<{ connections: number; bytes: numbe
 function checkLayout(ctx: Ctx): void {
   const { layout } = ctx;
   // MCPack's own check, with the paths of the tool server beside the gate's.
-  const args = ['--gate-user', 'mcpack-gate', '--journal', TOOL.journal, '--keys', join(layout.priv, 'keys.json'), '--manifest', TOOL.manifest];
+  const args = ['--gate-user', 'mcpack-gate', '--journal', TOOL.journal, '--keys', join(layout.keysDir, 'keys.json'), '--manifest', TOOL.manifest];
   args.push('--path', TOOL.gateToken, '--ca', TOOL.ca, '--wrapper', layout.launcher, '--script', join(layout.gateDir, 'gate.mjs'));
   args.push('--upstream-code', TOOL.code, '--service-file', TOOL.unit, '--json');
   const run = spawnSync(layout.node, [join(layout.gateDir, 'node_modules/@llvs/mcpack/dist/bin/mcpack.js'), 'enforce', 'check', ...args], { encoding: 'utf8', timeout: WAIT_MS, cwd: '/' });
@@ -406,7 +406,7 @@ function checkLayout(ctx: Ctx): void {
  * against the lines the page says it prints. Last in the leg, so a fault that TU-1 to TU-4 catch fails there.
  */
 function checkAsThePageSays(ctx: Ctx): void {
-  for (const { role, what, commands, prints } of pageChecks()) {
+  for (const { role, what, commands, prints } of pageChecks().map(inKeysDirCheck)) {
     const start = performance.now();
     const problems = pageProblems(commands, prints.map((line) => line.replace(PAGE_COMMAND, () => toolCommand(ctx.node, TOOL))), 2 * WAIT_MS);
     const seconds = ((performance.now() - start) / 1000).toFixed(1);
@@ -421,7 +421,7 @@ function checkIsolation(ctx: Ctx, pid: number): void {
   const gate = uidOf('mcpack-gate');
   writeFileSync(planted, '');
   chownSync(planted, gate, gate);
-  writeFileSync(input, JSON.stringify({ pid, priv: ctx.layout.priv, keys: join(ctx.layout.priv, 'keys.json'), credential: TOOL.gateToken, manifest: TOOL.manifest, journal: TOOL.journal }), { mode: 0o644 });
+  writeFileSync(input, JSON.stringify({ pid, priv: ctx.layout.priv, keys: join(ctx.layout.keysDir, 'keys.json'), credential: TOOL.gateToken, manifest: TOOL.manifest, journal: TOOL.journal }), { mode: 0o644 });
   try {
     const asTool = Object.entries(probeAsToolServer(ctx, ['attempts', input]));
     const done = asTool.filter(([, result]) => result === 'ok').map(([name]) => name);
