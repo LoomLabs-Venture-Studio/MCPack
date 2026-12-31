@@ -366,7 +366,7 @@ On Linux with **systemd 250 or later and a TPM 2.0 chip** (a virtual one counts)
 install -d -m 0700 /etc/credstore.encrypted
 ```
 
-**The keys file.** `keys init` makes it in a directory in memory. Copy it off the machine (to your password manager) before you run the second line: without that copy, a lost chip loses the keys.
+**The keys file.** `keys init` makes it in a directory in memory. Copy it off the machine (to your password manager) before you run the second line: without that copy, a lost chip loses the keys. These commands are for the first time only: run again, `keys init` makes new keys.
 
 ```sh
 d=$(mktemp -d -p /dev/shm) && /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js keys init "$d/keys.json"
@@ -432,9 +432,23 @@ After=mcpack-keys.service
 **Changing and losing keys.** Keep every change in memory, and keep the off-machine copy up to date:
 
 - **The same values, in another place:** raise `deployment.generation` once. No hold or plan ends.
-- **What unlocks them** (another chip): encrypt again from the files in memory, with the two commands above. No new generation and no restart of a running gate.
+- **What unlocks them** (another chip): **don't run `keys init` again, because it makes new keys.** In a root shell, only encrypt again, from the files in memory, which stay. This replaces the old encrypted files. No new generation and no restart of a running gate.
+
+  ```sh
+  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=keys.json /run/mcpack-keys/keys.json /etc/credstore.encrypted/mcpack.keys.json
+  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=tool-token /run/mcpack-keys/tool-token /etc/credstore.encrypted/mcpack.tool-token
+  ```
+
 - **A credential:** raise the generation, encrypt the new value, then `sudo systemctl restart mcpack-keys`. It ends what waits for that server, and nothing else. A copy that is already running keeps the old value until it exits.
-- **MCPack's own keys:** edit `keys.json` in a directory in memory, then do as for a credential. The rules of [the journal](journal.md#switching-keys-or-the-hash-method) stay: a new content key closes waiting holds.
+- **MCPack's own keys:** raise the generation. In a root shell, copy the file to a private directory in memory and edit it there. Bring your off-machine copy up to date before the old one goes. Then encrypt it and restart the service. The rules of [the journal](journal.md#switching-keys-or-the-hash-method) stay: a new content key closes waiting holds.
+
+  ```sh
+  d=$(mktemp -d -p /dev/shm) && cp /run/mcpack-keys/keys.json "$d/keys.json"
+  # now edit "$d/keys.json" and copy it off the machine
+  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=keys.json "$d/keys.json" /etc/credstore.encrypted/mcpack.keys.json && rm -r "$d"
+  systemctl restart mcpack-keys
+  ```
+
 - **Lost:** with a dead chip the encrypted files are useless. The off-machine copy brings everything back. Without it, held requests can't be opened and the journal can't go on: the deployment needs a new one.
 
 The repository's `separate-user` CI job runs this service and these commands on Ubuntu 24.04, with one change: the runner has no chip, so it uses `--with-key=host`. That protects nothing against someone who has the disk. **A real chip hasn't been tried.**

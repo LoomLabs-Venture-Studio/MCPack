@@ -27,7 +27,7 @@ import { PARSER_ONLY, PROBE_PATH, comparedCases } from './harness/separate-user/
 import { selfCheck } from './harness/separate-user/self-check.js';
 import { PAGE_COMMAND, TOOL_FILES, TOOL_URL, pageChecks, pageProblems, toolLayoutOf, toolUnit } from './harness/separate-user/tool-layout.js';
 import { FAULTS } from './harness/separate-user/tool-user.js';
-import { credentialCommands, diskMounts, keyCommands, keyIdsOf, keysUnit } from './harness/separate-user/keys-service.js';
+import { credentialCommands, encryptAgainCommands, diskMounts, keyCommands, keyIdsOf, keysUnit } from './harness/separate-user/keys-service.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const HARNESS = join(ROOT, 'test/harness/separate-user');
@@ -437,7 +437,11 @@ describe("the keys service (docs/enforce-mode.md, 'A server with a security chip
     expect(credentialCommands('upstream-token')).toContain('--name=upstream-token "$d/upstream-token" /etc/credstore.encrypted/mcpack.upstream-token');
     // The page itself names only the chip.
     const page = readFileSync(join(ROOT, 'docs/enforce-mode.md'), 'utf8');
-    expect([...page.matchAll(/systemd-creds encrypt (\S+)/g)].map((match) => match[1])).toEqual(['--with-key=tpm2', '--with-key=tpm2']);
+    expect([...page.matchAll(/systemd-creds encrypt (\S+)/g)].map((match) => match[1])).toEqual(Array<string>(5).fill('--with-key=tpm2'));
+
+    const again = encryptAgainCommands();
+    expect(again).not.toContain('keys init');
+    for (const name of ['keys.json', 'upstream-token', 'tool-token']) expect(again).toContain(`--with-key=host --name=${name} /run/mcpack-keys/${name} `);
   });
 
   it("is the page's unit, with one more line and name by the page's own rule for the flow's credential", () => {

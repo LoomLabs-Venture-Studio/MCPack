@@ -58,6 +58,14 @@ const withHostKey = (block: string): string => replaceOnce(block, '--with-key=tp
 export const keyCommands = (): string => withHostKey(pageBlock('**The keys file.**'));
 export const credentialCommands = (name: string): string => withHostKey(pageBlock('**Each credential.**')).replaceAll('tool-token', name);
 
+/** The page's commands for another chip: each file in memory encrypted again, one line for each. */
+export function encryptAgainCommands(): string {
+  const block = pageBlock('**What unlocks them**').replaceAll('--with-key=tpm2 --tpm2-pcrs=', '--with-key=host');
+  const credential = block.split('\n').find((line) => line.includes('tool-token'));
+  if (credential === undefined || /tpm2|keys init/.test(block)) throw new Error("keys-service: the page's commands to encrypt again aren't as expected");
+  return block + CREDENTIALS.filter((name) => name !== 'tool-token').map((name) => `${credential.replaceAll('tool-token', name)}\n`).join('');
+}
+
 /** The page's unit, with its own rule for another file: one `LoadCredentialEncrypted=` line and one name in `ExecStart=`. */
 export function keysUnit(): string {
   let unit = pageBlock('**The service.**', 'ini');
@@ -224,6 +232,17 @@ async function legKeys(ctx: Ctx): Promise<void> {
     rmSync(NEEDS_FILE, { force: true });
     systemctl('daemon-reload');
   }
+
+  // Encrypted again from the files in memory (the page's commands for another chip): the service gives the same bytes.
+  const read = (): readonly Buffer[] => FILES.map((name) => readFileSync(join(KEYS_DIR, name)));
+  const held = read();
+  shell(encryptAgainCommands());
+  systemctl('restart', KEYS_SERVICE);
+  check(
+    read().every((bytes, i) => bytes.equals(held[i]!)),
+    'service',
+    `the page's commands encrypt the files in memory again, over the old ones; after a restart ${FILES.join(', ')} hold the same bytes`,
+  );
 
   // The gate, after the service was stopped and started again.
   const a = startAgentThroughGrant(ctx, 'agent after the restart');
