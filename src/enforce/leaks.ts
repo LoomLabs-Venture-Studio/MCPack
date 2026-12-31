@@ -4,6 +4,10 @@
  * It refuses nothing. MCPack can't tell encrypted swap from plain, and a container reads its host's swap. A file that
  * can't be read gives no reason.
  *
+ * A `core_pattern` that starts with `|` pipes dumps to a program, and the soft limit doesn't hold that program back:
+ * apport stores the memory at a limit of 0. systemd-coredump stores no memory then, but its source shows it still
+ * writes the process's environment to the journal, so it counts like any other.
+ *
  * @since v2.0 (Phase 21)
  */
 import { SYSTEM_READS } from './io.js';
@@ -21,9 +25,10 @@ export function memoryLeakWarning(io: EnforceIo): string | undefined {
   // One header line, then one line for each swap area.
   const [header, ...areas] = text('/proc/swaps').split('\n');
   if (header!.startsWith('Filename') && areas.some((line) => line.trim() !== '')) reasons.push('it has swap');
+  const piped = text('/proc/sys/kernel/core_pattern').startsWith('|');
   // The soft limit: a number of bytes, or `unlimited`.
   const soft = /^Max core file size\s+(\d+|unlimited)\s/m.exec(text('/proc/self/limits'))?.[1];
-  if (soft !== undefined && soft !== '0') reasons.push('the gate may leave a core dump');
+  if (piped || (soft !== undefined && soft !== '0')) reasons.push('the gate may leave a core dump');
   if (reasons.length === 0) return undefined;
   return `MCPack: warning: keys in memory could reach this machine's disk: ${reasons.join(' and ')}. See docs/enforce-mode.md.`;
 }

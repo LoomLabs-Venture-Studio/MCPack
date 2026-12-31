@@ -238,11 +238,16 @@ const coreLimit = (soft: string): string =>
 const NO_SWAP = SWAPS_HEADER;
 const SWAP = `${SWAPS_HEADER}/swapfile                               file\t\t4194300\t\t0\t\t-2\n`;
 
-/** The healthy seam whose `/proc/swaps` and `/proc/self/limits` answer as given (undefined: not there). */
-const machine = (swaps: string | undefined, limits: string | undefined): EnforceIo =>
+const PLAIN = 'core\n';
+const APPORT = '|/usr/share/apport/apport -p%p -s%s -c%c -d%d -P%P -u%u -g%g -- %E\n';
+const COREDUMP = '|/usr/lib/systemd/systemd-coredump %P %u %g %s %t %c %h\n';
+
+/** The healthy seam whose `/proc/swaps`, `/proc/self/limits` and `core_pattern` answer as given (undefined: not there). */
+const machine = (swaps: string | undefined, limits: string | undefined, pattern?: string): EnforceIo =>
   degrade({
     readTextFile: (path: string) => {
-      const text = path === '/proc/swaps' ? swaps : path === '/proc/self/limits' ? limits : undefined;
+      const files: Readonly<Record<string, string | undefined>> = { '/proc/swaps': swaps, '/proc/self/limits': limits, '/proc/sys/kernel/core_pattern': pattern };
+      const text = files[path];
       return text === undefined ? 'missing' : { text };
     },
   });
@@ -257,8 +262,13 @@ describe('keys in memory could reach the disk: one warning at an enforce start (
     ['both, in one line', SWAP, coreLimit('unlimited'), 'it has swap and the gate may leave a core dump'],
     ['swap, the limits unreadable', SWAP, undefined, 'it has swap'],
     ['core dumps, the swaps unreadable', undefined, coreLimit('unlimited'), 'the gate may leave a core dump'],
-  ])('%s: the start is not refused and says it once, after its own line', async (_name, swaps, limits, reason) => {
-    const s = await start('enforce', { io: machine(swaps, limits) });
+    ['apport and a core limit of 0', NO_SWAP, coreLimit('0'), 'the gate may leave a core dump', APPORT],
+    ['systemd-coredump and a core limit of 0', NO_SWAP, coreLimit('0'), 'the gate may leave a core dump', COREDUMP],
+    ['systemd-coredump and no core limit', NO_SWAP, coreLimit('unlimited'), 'the gate may leave a core dump', COREDUMP],
+    ['a pipe, the limits unreadable', NO_SWAP, undefined, 'the gate may leave a core dump', APPORT],
+    ['a plain pattern and no core limit', NO_SWAP, coreLimit('unlimited'), 'the gate may leave a core dump', PLAIN],
+  ])('%s: the start is not refused and says it once, after its own line', async (_name, swaps, limits, reason, pattern?: string) => {
+    const s = await start('enforce', { io: machine(swaps, limits, pattern) });
     expect(s.lines).toHaveLength(2);
     expect(s.lines[0]).toMatch(/^MCPack: enforce mode: /);
     expect(s.lines[1]).toBe(warning(reason));
@@ -266,10 +276,11 @@ describe('keys in memory could reach the disk: one warning at an enforce start (
 
   it.each([
     ['no swap and a core limit of 0', NO_SWAP, coreLimit('0')],
-    ['neither file readable', undefined, undefined],
+    ['a plain pattern and a core limit of 0', NO_SWAP, coreLimit('0'), PLAIN],
+    ['nothing readable', undefined, undefined],
     ['text that is neither table', 'nonsense\nmore\n', 'Max core file size\n'],
-  ])('%s: no line', async (_name, swaps, limits) => {
-    const s = await start('enforce', { io: machine(swaps, limits) });
+  ])('%s: no line', async (_name, swaps, limits, pattern?: string) => {
+    const s = await start('enforce', { io: machine(swaps, limits, pattern) });
     expect(s.lines).toHaveLength(1);
   });
 
