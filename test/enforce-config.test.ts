@@ -3,6 +3,7 @@
  * (§1.2), the enforce check's stub registry and its internal seam (§1.10), admission in both modes (§2.9, A-7), and the
  * rule that no public option, environment variable or flag lets a same-user deployment enforce (Q2 (a)).
  */
+import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -298,16 +299,16 @@ describe('EN-9c: the check\'s registry: every check built, and none a stub (21A-
   // 21A-11: a machine whose account reads all fail (the other checks keep HEALTHY_IO's answers), so the account checks fail closed whatever this machine is.
   const BLIND: EnforceIo = { ...HEALTHY_IO, platform: 'unsupported', userIds: () => 'unreadable', groupIds: () => 'unreadable', groupNames: () => 'unreadable' };
   const DECLARED = { enforce: readEnforceConfig(enforceFixture()), developerApprover: undefined };
-  // 21A-11, 21A-12a, 21A-13a, 21A-13b and 21A-14 built all eleven checks: no stub is left. HEALTHY_IO answers every check's reads, so the exact
+  // 21A-11, 21A-12a, 21A-13a, 21A-13b and 21A-14 built the checks: no stub is left. HEALTHY_IO answers every check's reads, so the exact
   // texts below don't depend on this machine (test/enforce-accounts.test.ts, enforce-paths.test.ts, enforce-launcher.test.ts,
   // enforce-upstream.test.ts and enforce-sudo.test.ts judge them).
   it('every ID in §1.4\'s order, each one built: no `not built`', () => {
-    expect(CHECK_IDS).toEqual(['root', 'privileges', 'ancestor_user', 'owner', 'mode', 'launcher', 'upstream', 'sudo', 'wsl', 'developer_approver', 'declaration']);
+    expect(CHECK_IDS).toEqual(['root', 'privileges', 'ancestor_user', 'owner', 'mode', 'secrets', 'launcher', 'upstream', 'sudo', 'wsl', 'developer_approver', 'declaration']);
     const closed = runEnforceCheck({ enforce: undefined, developerApprover: {} }, BLIND);
     expect(closed.map((result) => result.id)).toEqual([...CHECK_IDS]);
-    // `owner`, `mode` and `sudo` pass on HEALTHY_IO's answers, `upstream` as this isn't a proxy deployment; every other check fails (`launcher` as
+    // `owner`, `mode` and `sudo` pass on HEALTHY_IO's answers, `secrets` as there is no key or credential, `upstream` as this isn't a proxy deployment; every other check fails (`launcher` as
     // config.enforce isn't given).
-    expect(closed.filter((result) => result.status === 'pass').map((result) => result.id)).toEqual(['owner', 'mode', 'upstream', 'sudo']);
+    expect(closed.filter((result) => result.status === 'pass').map((result) => result.id)).toEqual(['owner', 'mode', 'secrets', 'upstream', 'sudo']);
     expect(closed.filter((result) => /not built/.test(result.detail))).toEqual([]);
     expect(enforceFailText(closed)).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: root \(.+\); privileges \(.+\); ancestor_user \(.+\); launcher \(config\.enforce isn't given\); wsl/);
     const open = runEnforceCheck(DECLARED, HEALTHY_IO);
@@ -499,13 +500,15 @@ describe('EN-9f: nothing public reaches the seam (Q2 (a); the board checkpoint)'
   });
 });
 
+const KEY_FIELDS = Object.fromEntries(['request', 'requestState', 'content', 'webhook', 'principal'].map((purpose) => [purpose, { active: { id: purpose, key: randomBytes(32) } }]));
+
 describe('EN-15: no check is a stub: each fails on its own degraded read, in enforce mode and in the report (21A-15)', () => {
   const walk = (dir: string): string[] =>
     readdirSync(dir).flatMap((name) => {
       const path = join(dir, name);
       return statSync(path).isDirectory() ? walk(path) : path.endsWith('.ts') ? [path] : [];
     });
-  // One case for each of the 11 CHECK_IDS, named here so that a twelfth or a stubbed one can't pass unseen. `config` is what the check
+  // One case for each of the 12 CHECK_IDS, named here so that a thirteenth or a stubbed one can't pass unseen. `config` is what the check
   // judges when it isn't a read.
   const declared = enforceFixture();
   const CASES: readonly (readonly [
@@ -523,6 +526,8 @@ describe('EN-15: no check is a stub: each fails on its own degraded read, in enf
     ['ancestor_user', { io: degraded('ancestor_user') }],
     ['owner', { io: degraded('owner') }],
     ['mode', { io: degraded('mode') }],
+    // The keys themselves, in the configuration.
+    ['secrets', { io: HEALTHY_IO, config: { keys: KEY_FIELDS } }],
     ['launcher', { io: degraded('launcher') }],
     // A proxy deployment whose config.enforce names no upstreamCode.
     ['upstream', { io: HEALTHY_IO, config: { upstreams: [{ id: 'up', transport: 'stdio', command: '/usr/bin/node' }] }, enforce: { launcher: declared.launcher, declaration: declared.declaration } }],
@@ -532,9 +537,9 @@ describe('EN-15: no check is a stub: each fails on its own degraded read, in enf
     ['declaration', { io: HEALTHY_IO, enforce: { ...declared, declaration: { ...declared.declaration, noAgentRunsAsGateUser: false } as never } }],
   ];
 
-  it('the cases are exactly the registry: the 11 IDs, each named once', () => {
+  it('the cases are exactly the registry: the 12 IDs, each named once', () => {
     expect(CASES.map(([id]) => id)).toEqual([...CHECK_IDS]);
-    expect(CHECK_IDS).toHaveLength(11);
+    expect(CHECK_IDS).toHaveLength(12);
   });
 
   it('no source under src/enforce/ holds a stub: no `not built`, no unbuilt-check wording', () => {

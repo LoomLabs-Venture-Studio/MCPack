@@ -262,15 +262,18 @@ const named = (of) => Object.fromEntries(Object.entries(of).map(([name, value]) 
 // which has no config.enforce and no seam.
 const enforceOn = tweak.mode === 'enforce' || (!process.argv[6] && tweak.mode !== 'watch');
 globalThis.mcpackTakeOver = tweak.takeOver;
+const load = (path) => import(new URL(path, process.argv[6] || cfg.dist).href);
+// The statements this copy's own build knows, older or newer: it refuses any other.
+const { DECLARATION_NAMES: statements = [] } = enforceOn ? await load('enforce/config.js') : {};
 const enforceConfig = {
   launcher: { wrapper: '/opt/mcpack-test/launch', cwd: '/opt/mcpack-test', command: ['/usr/bin/node', '/opt/mcpack-test/server.js'], env: { PATH: '/usr/bin:/bin', HOME: '/var/lib/mcpack-test' } },
-  declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true },
+  declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true,
+    ...(statements.includes('noSecretReadableFromDisk') ? { noSecretReadableFromDisk: true } : {}) },
 };
 // The copy's system clock (19-14): the real one plus an offset, or pinned at a time; never a real clock change.
 let wallOffset = Number(process.argv[5] ?? '0');
 let wallAt = null;
 const wall = () => wallAt ?? Date.now() + wallOffset;
-const load = (path) => import(new URL(path, process.argv[6] || cfg.dist).href);
 const { assemble, servingSurface, startAssembled } = await load('serve.js');
 const { createBuildBackend } = await load('backend.js');
 const { loadManifest, manifestToolEntry } = await load('manifest/manifest.js');

@@ -72,6 +72,7 @@ const declaration = {
   startedOnlyThroughLauncher: true,
   toolsCannotActAsGateUser: true,
   approvalsFromElsewhere: true,
+  noSecretReadableFromDisk: true,
 };
 /** With the confirmation a gate needs that starts its tool server itself. */
 const startsServer = { ...declaration, stdioServersTrustedAsGate: true };

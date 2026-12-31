@@ -507,21 +507,25 @@ describe('EN-11e: developer_approver and declaration read the configuration, not
   });
 
   it('declaration: fails when config.enforce isn\'t given, when the block is missing, or when any required statement isn\'t true', () => {
-    expect(REQUIRED_STATEMENTS).toEqual(['noAgentRunsAsGateUser', 'agentCannotBecomeGateUser', 'startedOnlyThroughLauncher', 'toolsCannotActAsGateUser', 'approvalsFromElsewhere']);
+    expect(REQUIRED_STATEMENTS).toEqual(['noAgentRunsAsGateUser', 'agentCannotBecomeGateUser', 'startedOnlyThroughLauncher', 'toolsCannotActAsGateUser', 'approvalsFromElsewhere', 'noSecretReadableFromDisk']);
     expect(declarationCheck({ enforce: undefined, developerApprover: undefined })).toEqual(fail('declaration', "config.enforce isn't given"));
     const notTrue = fail('declaration', 'not every statement of config.enforce.declaration is true');
-    expect(declarationCheck(inputWith(undefined))).toEqual(notTrue);
-    expect(declarationCheck(inputWith({}))).toEqual(notTrue);
+    // The statement about keys at rest says for itself what it wants.
+    const secrets = fail('declaration', "config.enforce.declaration.noSecretReadableFromDisk isn't true: say that no key or credential of this gate can be read from a disk");
+    const both = fail('declaration', `${notTrue.detail}; ${secrets.detail}`);
+    expect(declarationCheck(inputWith(undefined))).toEqual(both);
+    expect(declarationCheck(inputWith({}))).toEqual(both);
     const all = enforceFixture().declaration as Record<string, boolean>;
     for (const name of REQUIRED_STATEMENTS) {
       const without = Object.fromEntries(Object.entries(all).filter(([key]) => key !== name));
-      expect(declarationCheck(inputWith(without)), `${name} absent`).toEqual(notTrue);
-      expect(declarationCheck(inputWith({ ...all, [name]: false })), `${name} false`).toEqual(notTrue);
+      const refused = name === 'noSecretReadableFromDisk' ? secrets : notTrue;
+      expect(declarationCheck(inputWith(without)), `${name} absent`).toEqual(refused);
+      expect(declarationCheck(inputWith({ ...all, [name]: false })), `${name} false`).toEqual(refused);
     }
     expect(declarationCheck(FIXTURE_INPUT)).toEqual(pass('declaration'));
     // windowsSideTrusted is WSL's, judged by wsl: not required here.
     expect(declarationCheck(inputWith({ ...all, windowsSideTrusted: true }))).toEqual(pass('declaration'));
-    expect(DECLARATION_DETAIL).toEqual({ notGiven: "config.enforce isn't given", notTrue: 'not every statement of config.enforce.declaration is true' });
+    expect(DECLARATION_DETAIL).toEqual({ notGiven: "config.enforce isn't given", notTrue: 'not every statement of config.enforce.declaration is true', secretsOnDisk: secrets.detail });
   });
 });
 
@@ -846,7 +850,7 @@ describe('EN-11i: B-21A-4 and M8 at startup: the developer approver and the decl
     ];
     for (const enforce of variants) {
       expect(await refusal({ enforce, io: HEALTHY_IO })).toMatch(
-        /^MCPack: config\.enforce is given, but the separate-OS-user check failed: declaration \(not every statement of config\.enforce\.declaration is true\)\. /,
+        /^MCPack: config\.enforce is given, but the separate-OS-user check failed: declaration \(not every statement of config\.enforce\.declaration is true(?:\)\. |; config\.enforce\.declaration\.noSecretReadableFromDisk isn't true: )/,
       );
     }
   });

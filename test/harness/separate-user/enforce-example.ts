@@ -878,9 +878,9 @@ async function legInstalled(ctx: Ctx): Promise<void> {
     const checks = (JSON.parse(run.stdout || '{"checks":[]}') as { checks: { id: string; status: string; detail: string }[] }).checks;
     const of = (id: string): { status: string; detail: string } => checks.find((entry) => entry.id === id) ?? { status: 'missing', detail: '' };
     check(
-      of('owner').status === 'pass' && of('mode').status === 'pass',
+      of('owner').status === 'pass' && of('mode').status === 'pass' && of('secrets').status === 'declared',
       'installed',
-      `mcpack enforce check --gate-user mcpack-gate on the installed layout (journal, keys, manifest, launcher, gate.mjs, its code, the token table): owner ${of('owner').status}, mode ${of('mode').status}, as built, no check relaxed`,
+      `mcpack enforce check --gate-user mcpack-gate on the installed layout (journal, keys, manifest, launcher, gate.mjs, its code, the token table): owner ${of('owner').status}, mode ${of('mode').status}, secrets ${of('secrets').status} (the key file is in memory), as built, no check relaxed`,
       `exit ${String(run.status)}: ${JSON.stringify(checks)} ${run.stderr}`,
     );
     note('installed', `the same command's other checks on this runner: ${checks.map((entry) => `${entry.id} ${entry.status}`).join('; ')} (sudo: ${of('sudo').detail || 'no detail'})`);
@@ -979,6 +979,7 @@ async function legFlow(ctx: Ctx): Promise<void> {
       /ancestor_user pass/.test(startedA.startupLine) &&
       /owner pass \(\d+ paths?\)/.test(startedA.startupLine) &&
       /mode pass/.test(startedA.startupLine) &&
+      /secrets declared/.test(startedA.startupLine) &&
       /launcher pass/.test(startedA.startupLine) &&
       /upstream pass/.test(startedA.startupLine),
     'gate',

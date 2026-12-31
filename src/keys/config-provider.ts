@@ -24,8 +24,18 @@ export function configKeyProvider(keys: DeploymentKeysConfig): KeyProvider {
   if (extra.length > 0) {
     throw new Error(`MCPack: config.keys has unknown purpose ${JSON.stringify(extra[0])}.`);
   }
-  return Object.freeze({
+  const provider: KeyProvider = Object.freeze({
     name: 'config',
     load: async (purpose: string) => rings.get(purpose) as KeyRing,
   });
+  CONFIG_PROVIDERS.add(provider);
+  return provider;
+}
+
+/** Every provider {@link configKeyProvider} made. The `secrets` check refuses one in enforce mode: its keys are in the configuration. */
+const CONFIG_PROVIDERS = new WeakSet<object>();
+
+/** Whether `provider` is {@link configKeyProvider}'s own. @internal */
+export function isConfigKeyProvider(provider: unknown): boolean {
+  return typeof provider === 'object' && provider !== null && CONFIG_PROVIDERS.has(provider);
 }

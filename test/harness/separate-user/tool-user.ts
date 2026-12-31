@@ -47,7 +47,7 @@ import {
   until,
 } from './enforce-example.js';
 import type { Account, Ctx, Proc } from './enforce-example.js';
-import { PAGE_COMMAND, TOOL_PORT, TOOL_SERVICE, TOOL_URL, inKeysDirCheck, installCertificates, pageChecks, pageProblems, replaceOnce, toolCommand, toolLayoutOf } from './tool-layout.js';
+import { PAGE_COMMAND, TOOL_PORT, TOOL_SERVICE, TOOL_URL, installCertificates, pageChecks, pageProblems, replaceOnce, toolCommand, toolLayoutOf } from './tool-layout.js';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const PROBE = join(dirname(THIS_FILE), 'tool-probe.mjs');
@@ -84,6 +84,7 @@ const FAULT_COPY = '/srv/mcpack-gate/tool-token.bak';
 /** Where the page makes the CA. */
 const FAULT_CA_KEY = '/dev/shm/ca-key.pem';
 const DROP_IN = `${TOOL.unit}.d`;
+const FAULT_KEYS = '/srv/mcpack-gate/keys-fault.json';
 const grant = (line: string) => ({
   apply: (): void => writeFileSync(FAULT_GRANT, `${line}\n`, { mode: 0o440 }),
   undo: (): void => rmSync(FAULT_GRANT, { force: true }),
@@ -275,6 +276,18 @@ export const FAULTS: Readonly<Record<string, ToolFault>> = {
     apply: () => void must('/usr/bin/chmod', '-R', 'a+rX', TOOL.data),
     fails: ['files', "no other account can read the server's credential", `${TOOL.token}: ok`],
   },
+  'key-file-on-a-disk': {
+    what: "the gate's key file is on the disk, mounted into its memory directory",
+    apply: ({ layout }) => {
+      must('/usr/bin/install', '-o', 'mcpack-gate', '-g', 'mcpack-gate', '-m', '0600', join(layout.keysDir, 'keys.json'), FAULT_KEYS);
+      must('/usr/bin/mount', '--bind', FAULT_KEYS, join(layout.keysDir, 'keys.json'));
+    },
+    undo: ({ layout }) => {
+      must('/usr/bin/umount', join(layout.keysDir, 'keys.json'));
+      rmSync(FAULT_KEYS, { force: true });
+    },
+    fails: ['gate', 'an enforce start against the remote server', 'secrets (the key file /run/mcpack-keys/keys.json is on a disk in plain text: keep it only in memory'],
+  },
   'delivers-twice': {
     what: 'the server records the approved refund twice, as if it had been sent twice',
     apply: () => edit(TOOL.unit, (text) => replaceOnce(text, 'NoNewPrivileges=yes', 'NoNewPrivileges=yes\nEnvironment=MCPACK_E2E_FAULT=https-deliver-twice')),
@@ -406,7 +419,7 @@ function checkLayout(ctx: Ctx): void {
  * against the lines the page says it prints. Last in the leg, so a fault that TU-1 to TU-4 catch fails there.
  */
 function checkAsThePageSays(ctx: Ctx): void {
-  for (const { role, what, commands, prints } of pageChecks().map(inKeysDirCheck)) {
+  for (const { role, what, commands, prints } of pageChecks()) {
     const start = performance.now();
     const problems = pageProblems(commands, prints.map((line) => line.replace(PAGE_COMMAND, () => toolCommand(ctx.node, TOOL))), 2 * WAIT_MS);
     const seconds = ((performance.now() - start) / 1000).toFixed(1);

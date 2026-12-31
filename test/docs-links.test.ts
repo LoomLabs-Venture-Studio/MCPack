@@ -108,8 +108,9 @@ describe('docs/enforce-mode.md says what the code does', () => {
     expect(page, text).toContain(`\`${text}\``);
   };
 
-  it('names each of the eleven checks, and the four statuses', () => {
-    expect(CHECK_IDS).toHaveLength(11);
+  it('names each of the twelve checks, and the four statuses; a link to the old heading still works', () => {
+    expect(CHECK_IDS).toHaveLength(12);
+    expect(page).toContain('<a id="the-eleven-checks"></a>\n\n## The checks\n');
     for (const id of CHECK_IDS) has(id);
     for (const status of ['pass', 'fail', 'declared', 'unreadable']) has(status);
     // The order of the table is the code's order.

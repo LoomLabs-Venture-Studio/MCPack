@@ -99,6 +99,12 @@ export interface EnforceIo {
   /** Whether the script (`argv[1]`) is a regular file itself (`lstat`: a link isn't). */
   readonly scriptIsFile?: import('./checks/launcher.js').LauncherIo['scriptIsFile'];
 
+  /**
+   * The `secrets` check's read, and the readers' second look (`src/enforce/storage.ts`): the file system a path is on, or,
+   * given a descriptor, an open file: `statfs`'s type, or the error's code. Asked only where `platform` is `linux`.
+   */
+  readonly fileSystem?: import('./storage.js').FileSystemRead;
+
   // 21A-13b: the `upstream` check's read beyond the walk's (draft §1.4 row `upstream`, §1.10). Left out, the file is read
   // (`src/enforce/binary.ts`).
   /** A proxy upstream's command: its first bytes (an ELF or Mach-O header, a `#!` line), or the error's code. */

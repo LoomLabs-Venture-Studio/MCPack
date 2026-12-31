@@ -42,7 +42,7 @@ type Platform = 'wsl' | 'macos' | 'linux';
 type Raw = Record<string, string>;
 
 const MANIFEST_HASH = `sha384:${randomBytes(48).toString('hex')}`;
-const IDS = 'root pass; privileges pass; ancestor_user pass; owner pass (12 paths); mode pass; launcher pass; upstream pass; sudo unreadable (config.enforce.declaration covers it)';
+const IDS = 'root pass; privileges pass; ancestor_user pass; owner pass (12 paths); mode pass; secrets declared; launcher pass; upstream pass; sudo unreadable (config.enforce.declaration covers it)';
 
 function goodFiles(platform: Platform): Raw {
   const mac = platform === 'macos';
@@ -52,7 +52,7 @@ function goodFiles(platform: Platform): Raw {
   const checkLast =
     platform === 'wsl'
       ? 'enforce check: failed: wsl.'
-      : "enforce check: none of the 6 checks it ran failed; this is a dry run of 6 of 11 checks, not a verification of the deployment.";
+      : "enforce check: none of the 7 checks it ran failed; this is a dry run of 7 of 12 checks, not a verification of the deployment.";
   const wheel = mac ? 'wheel' : 'root';
   return {
     'facts.txt': [
@@ -83,6 +83,7 @@ function goodFiles(platform: Platform): Raw {
       "ancestor_user not run here: it judges the gate's own process, which doesn't exist yet",
       'owner pass',
       'mode pass',
+      'secrets declared: MCPack sees only that the system reports a memory file system',
       "launcher not run here: it judges the gate's own process, which doesn't exist yet",
       "upstream not run here: it judges the configuration's proxy upstreams, which this command isn't given",
       "sudo unreadable: /etc/sudoers can't be read",
@@ -157,7 +158,7 @@ describe('enforce-live-capture.sh assemble: a good run', () => {
     expect(outcome.status, outcome.stderr + outcome.stdout).toBe(0);
     expect(failed(outcome)).toEqual([]);
     expect(passed(outcome)).toEqual(
-      expect.arrayContaining(['layout.home', 'layout.private', 'check.root', 'check.privileges', 'check.owner', 'check.mode', 'check.sudo', 'check.wsl', 'check.failed', 'start.line', 'start.metrics', 'start.environment', 'start.serving', 'start.stop', 'refusal', 'journal.writers', 'journal.damage', 'journal.evidence']),
+      expect.arrayContaining(['layout.home', 'layout.private', 'check.root', 'check.privileges', 'check.owner', 'check.mode', 'check.secrets', 'check.sudo', 'check.wsl', 'check.failed', 'start.line', 'start.metrics', 'start.environment', 'start.serving', 'start.stop', 'refusal', 'journal.writers', 'journal.damage', 'journal.evidence']),
     );
     expect(outcome.stdout).toMatch(/^RESULT: PASS \(\d+ checks\)$/m);
     expect(readdirSync(outcome.out)).toEqual(['capture.txt']);
@@ -230,6 +231,7 @@ describe('enforce-live-capture.sh assemble: each defect fails its own check and 
     ['journal.damage', 'damage reported', swap('verify.txt', 'damage: none', 'damage: a batch fails its hash')],
     ['journal.evidence', 'the checkpoints diverge', swap('verify.txt', 'the journal matches every one', 'the journal diverges from checkpoint 1')],
     ['check.privileges', 'the gate user is in the sudo group', swap('check.txt', 'privileges pass', 'privileges fail (the gate\'s user is in group "sudo")')],
+    ['check.secrets', 'the key file is on a disk', swap('check.txt', 'secrets declared', 'secrets fail (the key file /srv/keys.json is on a disk)')],
     ['check.owner', 'a path is another user\'s', swap('check.txt', 'owner pass', 'owner fail (/srv/mcpack-gate belongs to user 1000)')],
     ['check.sudo', 'a grant is more than the launcher', swap('check.txt', "sudo unreadable: /etc/sudoers can't be read", 'sudo fail (/etc/sudoers.d/mcpack-gate:2 lets another user run something other than the launcher)')],
     ['layout.private', 'the private directory is group-readable', swap('layout.txt', 'drwx------', 'drwxr-x---')],

@@ -143,8 +143,8 @@ describe('the page names what the package exports', () => {
 });
 
 describe('the page states what the code fixes', () => {
-  it('the eleven check IDs, in the order the check runs them', () => {
-    expect(CHECK_IDS).toHaveLength(11);
+  it('the twelve check IDs, in the order the check runs them', () => {
+    expect(CHECK_IDS).toHaveLength(12);
     const start = PAGE.indexOf('**The checks.**');
     const paragraph = PAGE.slice(start, PAGE.indexOf('\n\n', start));
     const at = CHECK_IDS.map((id) => paragraph.indexOf(`\`${id}\``));

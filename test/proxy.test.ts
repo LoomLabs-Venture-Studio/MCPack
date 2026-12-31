@@ -1152,12 +1152,12 @@ describe('21A-09b: nothing starts and no credential is read until the check has 
   it('a key file named in the configuration is not opened when the check fails', async () => {
     const { fileKeyProvider } = await import('../src/keys/file-provider.js');
     const up = upstream();
-    // The file does not exist: opening it would fail with its own text, not the check's.
+    // The file does not exist: opening it would fail with the reader's text, not the check's (`secrets` names the path).
     const keys = fileKeyProvider({ path: join(dir, `${randomBytes(4).toString('hex')}-missing-keys.json`) });
     const error = await startProxy({ allowAll: true, enforce: enforceFixture(), keys, upstreams: [up.config] }).then(() => undefined, (e: unknown) => e as Error);
     expect(error?.message).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: /);
     // (The check itself may name a path it can't examine on this machine, ENOENT included: 21A-13b's upstream check.)
-    expect(error?.message).not.toMatch(/key file|missing-keys/);
+    expect(error?.message).not.toMatch(/failed to load|the key file/);
     expect(events(up.log)).toEqual([]);
   }, SPAWN_TIMEOUT);
 

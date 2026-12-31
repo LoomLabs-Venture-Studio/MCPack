@@ -116,7 +116,7 @@ Read more:
 - [The journal](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/journal.md): storage, several copies on one machine, compaction, the gate's clock, recovery and the `mcpack` command.
 - [Evidence](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/evidence.md): what a record holds, sinks, checkpoints, and what happens when evidence can't be written.
 - [Adapter contracts](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/contracts.md) (ADR-004 v1): the interfaces a risk engine, an evidence sink or a checkpoint store implements, what each must do, the stability of every public type, format and message, and the conformance suite (`@llvs/mcpack/conformance`) that checks an adapter.
-- [Enforce mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/enforce-mode.md): the reference layout (accounts, launcher, one `sudo` grant), the eleven startup checks and what each failure says, `mcpack enforce check`, upstream credentials in `secretFiles`, and what the check can't prove.
+- [Enforce mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/enforce-mode.md): the reference layout (accounts, launcher, one `sudo` grant), the startup checks and what each failure says, `mcpack enforce check`, upstream credentials in `secretFiles`, and what the check can't prove.
 - [Watch mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/watch-mode.md): what still blocks, `wouldBe` and `cumulativeSkipped` in the evidence, what isn't predicted, and what the upstream receives (including the caller's `_meta`).
 - [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md): one or several tool servers, started as a command or reached by URL, and your own tools beside them; what each receives, and the limits.
 - [Migrating from 1.1 to 2.0](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/migration-v2.md): each change for a 1.1 user, what you see if you don't make it, and how to go back.
@@ -286,7 +286,10 @@ import { createMCPackProxy } from '@llvs/mcpack';
 const { serveStdio } = await createMCPackProxy({
   roles: { agent: { tools: ['tracker.list_issues', 'tracker.create_issue'] }, admin: '*' },
   defaultRole: 'agent',
-  upstreams: [{ id: 'tracker', transport: 'stdio', command: 'node', args: ['tracker-server.js'], env: ['TRACKER_TOKEN'] }],
+  upstreams: [{
+    id: 'tracker', transport: 'stdio', command: 'node', args: ['tracker-server.js'],
+    secretFiles: { TRACKER_TOKEN: '/run/mcpack-keys/tracker-token' },  // a private file, in memory
+  }],
 });
 
 await serveStdio();
