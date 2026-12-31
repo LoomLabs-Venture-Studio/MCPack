@@ -683,7 +683,7 @@ jobs:
   separate-user:
     name: separate-user (ubuntu-24.04, Node 22.13.0)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -767,6 +767,25 @@ jobs:
 
       - name: 'Self-test: every fault in the tool-user layout fails the leg, for its own reason'
         run: sudo --preserve-env=CI "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/tool-user.ts self-test
+
+      # docs/enforce-mode.md, "A server with a security chip": install-fixture.sh already brought the keys and the
+      # credentials in through the page's service (with the host's key; the runner has no chip). This comes last, so the
+      # disk search also covers what every leg above left behind.
+      - name: 'Leg keys: the service stopped and started, an enforce start on its files, no key or credential on any disk'
+        timeout-minutes: 10
+        run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/keys-service.ts run
+
+      - name: 'Self-test: a key planted on the disk fails the search (exit 1)'
+        timeout-minutes: 10
+        run: |
+          log="$(mktemp)"
+          code=0
+          sudo --preserve-env=CI "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/keys-service.ts run --fault key-on-disk > "$log" 2>&1 || code=$?
+          cat "$log"
+          echo "--fault key-on-disk: exit $code"
+          test "$code" -eq 1
+          grep -qF "FAIL  disk      no file on any mounted disk file system holds the text of a key or credential the gate reads" "$log"
+          grep -qF "      /srv/mcpack-gate/private/planted-key" "$log"
 
   # The macOS spike (plan 21A-25): whether a macOS runner can create a separate account with sysadminctl and run a
   # process as it. Reported in the 21A-25 summary whatever the outcome; it never gates CI (continue-on-error), and the
