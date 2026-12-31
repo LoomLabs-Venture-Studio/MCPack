@@ -165,7 +165,7 @@ Both refuse a list a deployment couldn't start with, naming the tool by its posi
 | 3 | Something can't be pinned: a refused tool (above), a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list. With `--url` also a repeated cursor, two definitions for one name, a list over its limits (one page's whole response body counts towards the 10 MiB), or a repeated credential |
 | 4 | The command couldn't start or didn't answer within `--timeout-ms`, or the `--tools` file couldn't be read. With `--url`: a file that can't be read or trusted, or a connection, certificate, redirect, HTTP status or timeout problem (an HTTP status counts whatever the body says) |
 
-Unlike startup, `manifest pins` never takes a failed first page of `tools/list` for an empty list. When the upstream answers with a JSON-RPC error, the refusal prints the upstream's own message, escaped like every line `mcpack` prints and cut to 256 bytes (ending with "…" when cut).
+Unlike startup, `manifest pins` never takes a failed first page of `tools/list` for an empty list. When the upstream answers with a JSON-RPC error, the refusal names the upstream, the page and the error's code, as the gate's start does, and never the upstream's words: `upstream "payments": tools/list page 2 failed (JSON-RPC error -32603).` What the command itself writes to its stderr goes straight to your terminal, unchanged, as in proxy mode.
 
 ### Pins from a refusal
 

@@ -18,6 +18,8 @@ import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { SessionRecord } from '../src/session/record.js';
 import { sessionNames } from '../src/session/store.js';
 import type { CallerEvidenceRecord } from '../src/state/store.js';
+import { createBuildBackend, createWrapBackend } from '../src/backend.js';
+import { Server } from '@modelcontextprotocol/server';
 import { UpstreamNotSentError } from '../src/transport/upstream-http.js';
 import type { ToolDefinition } from '../src/types.js';
 import { textOf } from './support/counting-upstream.js';
@@ -676,5 +678,54 @@ describe('XA: agent A reads, agent B sends', () => {
     const g = await newGate({ hook: false });
     await g.call('read_crm', {}, ALICE);
     expect((await g.call('send_email', { q: 'Ann, ann@example.com' }, agentB(BOB.userKey))).text).toBe('send_email data');
+  });
+});
+
+describe("a run's answer that JSON can't hold: the caller gets the invalid result, and the person the mark", () => {
+  const odd = () => ({ content: [], structuredContent: { n: 1n } });
+  const ctx = () => ({ toolName: 'pay', signal: new AbortController().signal }) as never;
+  /** What an own handler's backend, and a wrap backend, make of a result with a `BigInt`. */
+  const own = () => createBuildBackend([{ name: 'pay', inputSchema: { type: 'object' }, handler: odd }]).backend.call('pay', {}, ctx());
+  const wrap = async () => {
+    const server = new Server({ name: 'w', version: '1' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', () => ({ tools: [{ name: 'pay', inputSchema: { type: 'object' as const } }] }));
+    server.setRequestHandler('tools/call', (() => odd()) as never);
+    const { backend } = await createWrapBackend(server);
+    cleanups.push(() => backend.close?.());
+    return backend.call('pay', {}, ctx());
+  };
+  const BACKENDS = [['own handler', own], ['wrapped server', wrap]] as const;
+
+  /** The same run with `answer`: what the hook saw, the person's marks, the records' rules and the hold. */
+  async function run(tool: 'read_crm' | 'pay', answer: () => unknown, late: boolean) {
+    const g = await newGate();
+    const release = later<void>();
+    g.answers(async () => (late && (await release.promise), (await answer()) as CallToolResult));
+    const id = await g.ran(tool, late && tool === 'pay' ? 'uncertain' : 'failed');
+    release.resolve();
+    await g.gate.outcomesIdle();
+    await g.gate.runsIdle();
+    const records = [...(await g.records('completed', tool)), ...(await g.records('uncertain', tool))];
+    return {
+      checked: g.checked.map(({ response }) => response.parts.length),
+      unscreened: Object.keys((await g.session())!.unscreened),
+      rules: records.map(({ rulesFired }) => rulesFired),
+      status: await g.status(id),
+    };
+  }
+  const refused = () => ({ content: [{ type: 'text', text: 'Tool "pay" failed: the tool returned an invalid result' }], isError: true });
+
+  it.each(BACKENDS)('%s, on time: the hook is not run, and the person and the record have the mark', async (_name, uncopiable) => {
+    const found = await run('read_crm', uncopiable, false);
+    expect(found).toMatchObject({ checked: [], unscreened: ['response_error'], status: 'failed' });
+    expect(found.rules.flat()).toContain('response.error');
+    // A failure that was the tool's own text is checked, as before.
+    expect(await run('read_crm', refused, false)).toMatchObject({ checked: [1], unscreened: [] });
+  });
+
+  it.each(BACKENDS.flatMap(([name, backend]) => (['pay', 'read_crm'] as const).map((tool) => [name, tool, backend] as const)))('%s, after the timeout (%s): no check, as for any late failure', async (_name, tool, uncopiable) => {
+    const found = await run(tool, uncopiable, true);
+    expect(found).toEqual(await run(tool, refused, true));
+    expect(found.checked).toEqual([]);
   });
 });

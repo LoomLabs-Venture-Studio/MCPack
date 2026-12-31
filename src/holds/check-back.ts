@@ -19,7 +19,7 @@
  * | `executing` | `HeldResult` with the fixed "approved and running" text |
  * | `completed`, `failed` | the stored result, its `_meta` filtered (contracts draft 3.7), while kept; then `HoldStatusResult` from the tombstone (a `failed` hold that was never sent has its own text) |
  * | `uncertain`, `not_done`, `denied`, `expired`, `closed` | `HoldStatusResult` with its fixed text (an `expired` hold a changed tool server ended has its own) |
- * | `refused` | the plan hint for its reason; the generic refusal for `tool_not_available`, `request_unreadable`, `caller_inactive`, and for a run a secret limit refused (D-18-41); the fixed "rules changed" and "tool server changed" texts |
+ * | `refused` | the plan hint for its reason; the generic refusal for `tool_not_available`, `request_unreadable`, `caller_inactive`, and for a run a secret limit refused (D-18-41); the fixed "rules changed" and "tool server changed" texts; a `policy_changed` hold that had no plan has the `expired` hold's text |
  *
  * Past its tombstone's end the hold ID is unknown.
  *
@@ -219,7 +219,9 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
         // A secret limit refused the run: no hint that would reveal it (D-18-41).
         const hint = record.refusal === undefined || record.genericAnswer === true ? undefined : REFUSAL_HINTS[record.refusal as KnownHoldRefusal];
         if (hint === undefined) return genericRefusal(decisionId);
-        return holdStatusResult('refused', id, decisionId, PLAN_HINT_TEXTS[hint]);
+        // A call that needed no plan has none to declare again: it is asked for again, as after an expiry.
+        const noPlan = record.planId === null && record.refusal === 'policy_changed';
+        return holdStatusResult('refused', id, decisionId, noPlan ? HOLD_TEXTS.expired : PLAN_HINT_TEXTS[hint]);
       }
       case 'uncertain':
       case 'not_done':

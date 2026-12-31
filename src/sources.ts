@@ -7,8 +7,7 @@
  *
  * @since v2.0 (Phase 21)
  */
-import { ProtocolError } from '@modelcontextprotocol/server';
-import { ToolListPageError } from './backend.js';
+import { ToolListPageError, toolListPageText } from './backend.js';
 import type { ClientBackend, ToolBackend } from './backend.js';
 import type { UpstreamMetrics } from './http-monitor.js';
 import type { ServerInput } from './serve.js';
@@ -47,11 +46,7 @@ interface Failure {
 /** One failure's words, with the source's ID and without anything a server wrote. */
 function failureText({ id, error }: Failure): string {
   const upstream = `upstream ${JSON.stringify(id)}`;
-  if (error instanceof ToolListPageError) {
-    const { page, cause } = error;
-    const what = ProtocolError.isInstance(cause) ? `JSON-RPC error ${Number((cause as { code?: unknown }).code)}` : 'no usable answer';
-    return `MCPack: ${upstream}: tools/list page ${page} failed (${what}).`;
-  }
+  if (error instanceof ToolListPageError) return `MCPack: ${toolListPageText(id, error.page, error.cause)}`;
   const message = error instanceof Error ? error.message : '';
   // Every refusal of MCPack's names its server. Another error's words could hold anything.
   return message.startsWith('MCPack: ') && message.includes(upstream) ? message : `MCPack: ${upstream} could not be used.`;

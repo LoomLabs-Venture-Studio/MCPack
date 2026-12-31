@@ -10,7 +10,7 @@
  */
 import { isCallToolResult } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
-import { isNoAnswer, isWithheld } from '../backend.js';
+import { isNoAnswer, isWithheld, isUncopied } from '../backend.js';
 import type { SessionView } from '../contracts.js';
 import { jsonForDisplay } from '../display.js';
 import type { MCPackMetrics } from '../metrics.js';
@@ -121,7 +121,7 @@ export function createAnswerCheck({ engine, sessionNow, log, damaged, olderKeyId
             settling.add(settled);
             void settled.then(() => settling.delete(settled));
             // Taken at once, before the tool's code runs again. A copy that isn't a tool's answer any more is none.
-            const copy = copyAnswer(result);
+            const copy = isUncopied(result) ? undefined : copyAnswer(result);
             return checkAndCount(engine, call, result, isCallToolResult(copy) ? copy : undefined);
           },
     use: Object.freeze({

@@ -1,8 +1,10 @@
 name: CI
 
 # Typecheck, tests, a 99% statement coverage floor and a dependency audit on
-# every pull request and every push to main. Uses no secrets: the Stripe
-# harness is not run here (it needs STRIPE_SECRET_KEY).
+# every pull request and every push to main. The coverage floor is judged on
+# the latest Node 22.x only (see the core job). Uses no secrets: the Stripe
+# harness is not run here (it needs STRIPE_SECRET_KEY). Every job has a time
+# limit, so one that stops answering fails instead of running for hours.
 
 on:
   pull_request:
@@ -21,6 +23,7 @@ jobs:
   core:
     name: core (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -59,7 +62,16 @@ jobs:
       - name: Build
         run: npm run build
 
+      # No coverage on 22.13.0: Node 22.13.0 and 22.13.1 can lose a message
+      # between a process and its child (nodejs/node#55834, fixed in 22.14.0).
+      # Vitest then waits for ever, and coverage makes most of its large
+      # messages. MCPack uses no such channel.
+      - name: Tests (Node 22.13.0, no coverage)
+        if: matrix.node == '22.13.0'
+        run: npm test
+
       - name: Tests with coverage (fails below 99% statements, see vitest.config.ts)
+        if: matrix.node == '22'
         run: npm run test:coverage
 
       # SC6 (18-19): @llvs/mcpack ships with zero runtime dependencies; the SDK
@@ -102,6 +114,7 @@ jobs:
   ph2-timing:
     name: ph2-timing (PH-2 timing class, Node 22)
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -159,7 +172,7 @@ jobs:
   latency:
     name: latency (gated, board method, Node 22)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 170
     steps:
       - uses: actions/checkout@v4
 
@@ -268,6 +281,7 @@ jobs:
   sdk2-compat:
     name: core vs SDK 2.x ${{ matrix.label }} (Node 22)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -316,6 +330,7 @@ jobs:
   sdk1-client-compat:
     name: SDK 1.x clients ${{ matrix.label }} vs core (Node 22)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -350,6 +365,7 @@ jobs:
   oidc:
     name: mcpack-oidc (Node 22)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -377,6 +393,7 @@ jobs:
   embeddings:
     name: mcpack-embeddings (Node 22)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: packages/mcpack-embeddings
