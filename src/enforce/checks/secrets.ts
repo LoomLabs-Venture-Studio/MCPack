@@ -16,7 +16,7 @@ import { posix } from 'node:path';
 import { credentialMatch } from '../../http-upstream.js';
 import { isConfigKeyProvider } from '../../keys/config-provider.js';
 import type { EnforceCheckInput, EnforceCheckResult } from '../check.js';
-import { pathFactsOf } from '../paths.js';
+import { asOpened, pathFactsOf } from '../paths.js';
 import type { PathCheckIo } from '../paths.js';
 import { isProvider, snapshotFacts } from '../snapshot.js';
 import { ON_DISK, cannotTell, keyFileOnDisk, storageOf } from '../storage.js';
@@ -83,7 +83,7 @@ function judge(path: string, io: StorageIo): Storage {
 /** The key file's path as the reader will open it, or as given when the working directory can't be read. */
 function resolved(path: string, io: PathCheckIo): string {
   try {
-    return posix.isAbsolute(path) ? path : posix.resolve(pathFactsOf(io).cwd, path);
+    return posix.isAbsolute(path) ? path : asOpened(path, pathFactsOf(io).cwd);
   } catch {
     return path;
   }

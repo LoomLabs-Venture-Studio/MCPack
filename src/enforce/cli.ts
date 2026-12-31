@@ -213,7 +213,8 @@ export function runEnforceCheckCommand(args: EnforceCheckArgs, reads: EnforceIo 
   const subject: PathSubject | undefined = account === undefined ? undefined : { uid: account.uid };
   const extraTrusted: readonly TrustedPath[] = [
     ...(args.upstreamCode ?? []).map((path) => ({ path, kind: 'tree' as const })),
-    ...[...new Set((args.ca ?? []).map((path) => posix.normalize(path)))].map(caFilePath),
+    // A `..` stays, as in {@link samePath}.
+    ...[...new Set((args.ca ?? []).map((path) => (path.split('/').includes('..') ? samePath(path) : posix.normalize(path))))].map(caFilePath),
   ];
   const extraSecrets = [...new Set((args.secret ?? []).map(samePath))];
   const ran = runEnforceCheck(

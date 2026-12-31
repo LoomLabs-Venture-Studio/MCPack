@@ -204,7 +204,7 @@ const { serveStdio } = await createMCPackProxy({
 await serveStdio();
 ```
 
-Give every copy of a deployment the same spelling of `journal.dir`. The default evidence sink's directory and `destination` come from `journal.dir` resolved with `path.resolve`, not `realpath`, so a symlinked or `..`-spelled path is a different fingerprint, and the second copy is refused.
+Give every copy of a deployment the same spelling of `journal.dir`. The default evidence sink's directory and `destination` come from `journal.dir` resolved with `path.resolve`, not `realpath`, so a symlinked or `..`-spelled path is a different fingerprint, and the second copy is refused. If `journal.dir` has a `..` in it, `owner` and `mode` judge both places: the path as given, and the resolved one, where the journal is.
 
 Write the upstream's credential as a file the gate user owns, with no group or other access, in the directory in memory, and name it in `secretFiles` ([below](#a-proxy-upstreams-credentials)):
 

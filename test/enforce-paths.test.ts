@@ -5,7 +5,7 @@
  * covered at the end on a temporary directory, without judging who owns it.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
@@ -40,7 +40,8 @@ import {
 } from '../src/enforce/walk.js';
 import type { AclAnswer, AclQuery, PathError, PathIo, PathSets, PathStat, PathType } from '../src/enforce/walk.js';
 import { fileEvidenceSink } from '../src/evidence/file-sink.js';
-import { JOURNAL_SUBDIRS } from '../src/journal/dir.js';
+import { JOURNAL_SUBDIRS, prepareJournalDir } from '../src/journal/dir.js';
+import { createFileOps } from '../src/journal/fileops.js';
 import { FS_MAGIC } from '../src/journal/fs-check.js';
 import { fileKeyProvider, isLinkRefusal, ownFinding, readCheckedFile } from '../src/keys/file-provider.js';
 import { assemble } from '../src/serve.js';
@@ -1068,6 +1069,127 @@ describe('EN-12a-9: above a secret\'s file, and nothing else, a sticky directory
     const nested = shm(0, 0o1777, '/dev/shm/m').dir('/dev/shm', 0, 0o1777);
     expect(judged(on(nested, { '/dev/shm': tmpfs, '/dev/shm/m': EXT4, '/dev/shm/m/k': tmpfs }), stdio('/dev/shm/m/k/token')).mode).toBe('/dev/shm/m is writable by group or others');
     expect(judged(on(nested, { '/dev/shm': tmpfs }), stdio('/dev/shm/m/k/token'))).toEqual(PASS);
+  });
+});
+
+// ─── A path as it is opened ────────────────────────────────────────────────────
+
+describe('EN-12a-10: a path is judged as it is opened: a `..` behind a link leads to the parent of the link\'s target', () => {
+  const OPEN = (path: string): string => `${path} has mode 0750; it must have no group or other access`;
+  const enforce = { ...enforceFixture(), upstreamCode: ['/opt/up'] };
+  /** Each kind of key or credential file, at `path`. */
+  const kinds = (path: string): readonly (readonly [string, Record<string, unknown>, readonly string[]])[] => [
+    ['fileKeyProvider', deployment({ keys: fileKeyProvider({ path }) }), []],
+    ['secretFiles', deployment({ enforce, upstreams: [{ id: 'up', transport: 'stdio', command: '/usr/bin/node', secretFiles: { TOKEN: path } }] }), []],
+    ['secretHeaders', deployment({ enforce, upstreams: [{ id: 'web', transport: 'http', url: 'https://tools.example/mcp', secretHeaders: { Authorization: { file: path } } }] }), []],
+    ['--secret', deployment(), [path]],
+  ];
+  const judged = (io: EnforceIo, config: Record<string, unknown>, extraSecrets: readonly string[] = []): { owner: string; mode: string } => {
+    const all = runEnforceCheck({ ...inputOf(config), extraSecrets }, io, ['owner', 'mode']);
+    const [owner, mode] = all.map((result) => (result.status === 'pass' ? 'pass' : result.detail));
+    return { owner: owner!, mode: mode! };
+  };
+  /** `/srv/cur` leads to `/var/real/in`, so `/srv/cur/../k` is `/var/real/k`; `/srv/k` is beside the link. */
+  const linked = (opened: number, folded: number, link = 0): FakeFs =>
+    healthy()
+      .dir('/opt/up')
+      .dir('/var/real/in')
+      .link('/srv/cur', '/var/real/in', link)
+      .dir('/var/real/k', GATE, opened)
+      .file('/var/real/k/keys.json', GATE, 0o600)
+      .dir('/srv/k', GATE, folded)
+      .file('/srv/k/keys.json', GATE, 0o600);
+
+  it('a key or credential file: the directory the file is opened in is judged, not the one beside the link', () => {
+    for (const [what, config, secrets] of kinds('/srv/cur/../k/keys.json')) {
+      expect(judged(linked(0o750, 0o700).io(), config, secrets), what).toEqual({ owner: 'pass', mode: OPEN('/var/real/k') });
+      expect(judged(linked(0o700, 0o750).io(), config, secrets), what).toEqual({ owner: 'pass', mode: 'pass' });
+      expect(judged(linked(0o700, 0o700, OTHER).io(), config, secrets).owner, what).toBe('/srv/cur belongs to user 1002');
+    }
+  });
+
+  it('a relative key file: below the working directory, its `..` not folded', () => {
+    const at = (path: string, fs: FakeFs, cwd = '/srv') => judged(fs.io({ cwd }), deployment({ keys: fileKeyProvider({ path }) }));
+    expect(at('cur/../k/keys.json', linked(0o750, 0o700))).toEqual({ owner: 'pass', mode: OPEN('/var/real/k') });
+    expect(at('cur/../k/keys.json', linked(0o700, 0o750))).toEqual({ owner: 'pass', mode: 'pass' });
+    for (const [path, cwd] of [['k/keys.json', '/srv'], ['./k//keys.json', '/srv'], ['../srv/k/keys.json', '/var'], ['srv/k/keys.json', '/']] as const) {
+      expect(at(path, linked(0o700, 0o750), cwd).mode, path).toBe(OPEN('/srv/k'));
+      expect(at(path, linked(0o750, 0o700), cwd), path).toEqual({ owner: 'pass', mode: 'pass' });
+    }
+  });
+
+  it('`secrets` asks about the file system of the relative key file as it is opened', () => {
+    const asked: (string | number)[] = [];
+    const io: EnforceIo = { ...linked(0o700, 0o700).io({ cwd: '/srv' }), fileSystem: (at) => (asked.push(at), 0xef53) };
+    const [result] = runEnforceCheck(inputOf(deployment({ keys: fileKeyProvider({ path: 'cur/../k/keys.json' }) })), io, ['secrets']);
+    expect(asked).toEqual(['/srv/cur/../k/keys.json']);
+    expect(result!.detail).toContain('the key file /srv/cur/../k/keys.json is on a disk');
+  });
+
+  it('the journal: opened at the folded path, which is judged beside the one given; a sink inside it is judged with it', () => {
+    const journal = (dir: string, extra: Record<string, unknown> = {}) => deployment({ journal: { dir }, ...extra });
+    const fs = (folded: number, above = 0o755): FakeFs =>
+      healthy().dir('/var/real/in').link('/srv/j/cur', '/var/real/in').dir('/srv/j', 0, above).dir('/srv/j/journal', GATE, 0o700).file('/srv/j/journal/journal.jsonl', GATE, folded);
+    const JSONL = '/srv/j/journal/journal.jsonl has mode 0640; it must have no group or other access';
+    const given = '/srv/j/cur/../journal';
+    expect(judged(fs(0o600).io(), journal(given))).toEqual({ owner: 'pass', mode: 'pass' });
+    expect(judged(fs(0o640).io(), journal(given)).mode).toBe(JSONL);
+    expect(judged(fs(0o640).io(), journal(given, { evidence: { sink: fileEvidenceSink({ dir: '/srv/j/journal' }) } })).mode).toBe(JSONL);
+    // A folder that only the folded path goes through.
+    const deeper = fs(0o600).dir('/srv/j/open', 0, 0o777).dir('/srv/j/open/journal', GATE, 0o700).dir('/var/real/open');
+    expect(judged(deeper.io(), journal('/srv/j/cur/../open/journal')).mode).toBe('/srv/j/open is writable by group or others');
+    // The one given is still judged, and a path without a `..` is one path.
+    expect(judged(fs(0o600).dir('/var/real/journal', OTHER, 0o700).io(), journal(given)).owner).toBe('/var/real/journal belongs to user 1002, not user 1001');
+    const places = (dir: string) => gatePathSets({ config: journal(dir), enforce: undefined, gate: FACTS }).private.filter((entry) => entry.kind === 'tree').map((entry) => entry.path);
+    expect([places(JOURNAL), places(given)]).toEqual([[JOURNAL], [given, '/srv/j/journal']]);
+  });
+
+  describe('with real links', () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'mcpack-opened-')));
+    afterAll(() => rmSync(base, { recursive: true, force: true }));
+    const uid = process.geteuid!();
+    /** The real files below `base`; every directory above it root's and closed, whatever this machine's are. */
+    const io: EnforceIo = {
+      ...HEALTHY_IO,
+      pathFacts: { platform: 'linux', wsl: false, uid, cwd: join(base, 'shm') },
+      lstat: (path) => (path.startsWith(`${base}/`) ? systemLstat(path) : { type: 'directory', uid: 0, mode: 0o40755 }),
+      readlink: systemReadlink,
+      readdir: (path) => (path.startsWith(`${base}/`) ? systemReaddir(path) : []),
+    };
+    const make = (path: string, mode = 0o755): string => {
+      mkdirSync(join(base, path), { recursive: true });
+      chmodSync(join(base, path), mode);
+      return join(base, path);
+    };
+    const privateOnly = (config: object) => gatePathSets({ config: config as never, enforce: undefined, gate: pathFactsOf(io) }).private;
+    const verdict = (config: object) => judgePaths({ private: privateOnly(config), trusted: [] }, { uid }, { platform: 'linux', wsl: false }, io);
+    make('shm');
+    make('far/in');
+    symlinkSync('../far/in', join(base, 'shm', 'cur'));
+
+    it('the key file: the reader opens the one behind the link, and its directory is the one judged', () => {
+      for (const [at, mode] of [['far', 0o750], ['shm', 0o700]] as const) {
+        make(`${at}/k`, mode);
+        writeFileSync(join(base, at, 'k', 'keys.json'), at, { mode: 0o600 });
+      }
+      const path = `${base}/shm/cur/../k/keys.json`;
+      const read = readCheckedFile(path);
+      expect('bytes' in read && read.bytes.toString()).toBe('far');
+      for (const given of [path, 'cur/../k/keys.json']) {
+        expect(verdict(snapshotConfig({ allowAll: true, keys: fileKeyProvider({ path: given }) } as never)), given).toMatchObject({ mode: { kind: 'mode', path: `${base}/far/k`, mode: 0o40750 } });
+      }
+    });
+
+    it('the journal: made and opened beside the link, and judged there', async () => {
+      const dir = `${base}/shm/cur/../journal`;
+      const made = await prepareJournalDir(dir, { fileOps: createFileOps() });
+      expect([made, existsSync(join(base, 'far', 'journal'))]).toEqual([join(base, 'shm', 'journal'), false]);
+      const config = snapshotConfig({ allowAll: true, journal: { dir } } as never);
+      expect(verdict(config).mode).toBeUndefined();
+      writeFileSync(join(made, 'journal.jsonl'), '', { mode: 0o600 });
+      chmodSync(join(made, 'journal.jsonl'), 0o640);
+      expect(verdict(config).mode).toMatchObject({ kind: 'mode', path: join(made, 'journal.jsonl') });
+    });
   });
 });
 

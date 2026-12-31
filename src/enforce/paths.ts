@@ -164,16 +164,28 @@ function nonEmpty(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined;
 }
 
+/**
+ * A file's path as its reader opens it: as written, a relative one below the working directory. Never folded with
+ * `resolve`: behind a link, a `..` leads to the parent of the directory the link leads to.
+ */
+export function asOpened(path: string, cwd: string): string {
+  return path.startsWith('/') ? path : `${cwd}/${path}`;
+}
+
 /** The gate's own private paths (draft §1.4, "The private set"). */
 const gatePrivatePaths: PathContributor = ({ config, enforce, gate }, builder) => {
   const journalDir = nonEmpty(member(config.journal, 'dir'));
-  if (journalDir !== undefined) builder.addPrivatePaths([{ path: journalDir, kind: 'tree', mayBeMissing: true }]);
+  if (journalDir !== undefined) {
+    // As given, and folded: the journal is made and opened there (`prepareJournalDir`).
+    const places = new Set([journalDir, posix.normalize(journalDir)]);
+    builder.addPrivatePaths([...places].map((path) => ({ path, kind: 'tree' as const, mayBeMissing: true })));
+  }
   const keyFile = snapshotFacts(config).keyFilePath;
   if (keyFile !== undefined) {
-    const absolute = posix.resolve(gate.cwd, keyFile);
+    const opened = asOpened(keyFile, gate.cwd);
     builder.addPrivatePaths([
-      { path: posix.dirname(absolute), kind: 'leaf', secret: true },
-      { path: absolute, kind: 'acl', secret: true },
+      { path: posix.dirname(opened), kind: 'leaf', secret: true },
+      { path: opened, kind: 'acl', secret: true },
     ]);
   }
   const manifest = nonEmpty(member(config.manifest, 'file'));

@@ -323,6 +323,11 @@ describe('EC-4: the paths the flags give (§1.8): trusted ones root\'s, private 
     const twice = await run([...CHECK, '--ca', '/etc/mcpack/a.pem', '--ca', '/etc/mcpack/./a.pem'], with1500());
     expect(line(twice, 'owner')).toBe(line(once, 'owner'));
     expect(line(twice, 'owner')).toMatch(/^owner pass \(\d+ paths\)$/);
+    // Behind a link a `..` leads elsewhere: the file the gate would open is judged.
+    const far: Readonly<Record<string, object>> = { '/etc/mcpack/cur': { type: 'symlink', uid: 0, mode: 0o120777 }, '/far/a.pem': { type: 'file', uid: 1500, mode: 0o100644 } };
+    const io = with1500();
+    const linked = await run([...CHECK, '--ca', '/etc/mcpack/cur/../a.pem'], { ...io, lstat: (p) => (far[p] as never) ?? io.lstat!(p), readlink: () => '/far/in' });
+    expect(line(linked, 'owner')).toBe('owner fail (/far/a.pem belongs to user 1500, not root)');
     // `manifest pins` takes one.
     const pins = await run(['manifest', 'pins', '--upstream', 'x', '--url', 'https://example.test/mcp', '--ca', '/a.pem', '--ca', '/b.pem'], seam());
     expect(pins.code).toBe(MCPACK_EXIT.usage);
