@@ -565,23 +565,28 @@ describe('calls to several servers at once', () => {
     const surface = await start([files, mail, crm, web]);
     const { call } = await connect(surface);
     const ids = ['files', 'mail', 'crm'];
-    // The SDK drops a progress note that it reads together with the answer: which ones come isn't fixed, but whose they are.
+    // SDK 2.4 hands a progress note on later than an answer it reads with it, and drops the note (2.6 doesn't), and only
+    // 16 calls of one person relay progress at once: a stalled runner can lose every note of a short call. So each note
+    // that comes must be its own call's, and that notes come at all, from both servers, is shown by two calls that never
+    // answer. They go first, so they hold two of the 16.
     const progress: { readonly of: number; readonly said: number }[] = [];
+    const noted = (of: number) => ({ onprogress: (sent: { progress: number }): void => void progress.push({ of, said: sent.progress }) });
+    const stop = new AbortController();
+    const held = [['files', files, 1_000], ['mail', mail, 1_001]] as const;
+    const cancelled = held.map(([id, , n]) => expect(call(`${id}.work`, { n, ms: 60_000 }, { signal: stop.signal, ...noted(n) })).rejects.toThrow());
+    await vi.waitFor(() => {
+      for (const [, server, n] of held) {
+        expect(progress).toContainEqual({ of: n, said: n });
+        expect(server.events().some((event) => event.n === n)).toBe(true);
+      }
+    }, WAIT);
     const calls = Array.from({ length: 90 }, async (_, n) => {
       const id = ids[n % 3]!;
-      const onprogress = (sent: { progress: number }): void => void progress.push({ of: n, said: sent.progress });
-      expect(textOf(await call(`${id}.work`, { n, ms: (n * 7) % 50 }, { onprogress }))).toBe(`${id} did ${n}`);
+      expect(textOf(await call(`${id}.work`, { n, ms: (n * 7) % 50 }, noted(n)))).toBe(`${id} did ${n}`);
     });
-    const cancelled = ['files', 'mail'].map(async (id) => {
-      const stop = new AbortController();
-      const given = expect(call(`${id}.work`, { n: 1_000, ms: 60_000 }, { signal: stop.signal })).rejects.toThrow();
-      await vi.waitFor(() => expect((id === 'files' ? files : mail).events().some(({ n }) => n === 1_000)).toBe(true), WAIT);
-      stop.abort();
-      await given;
-    });
+    stop.abort();
     await Promise.all([...calls, ...cancelled]);
     expect(progress.filter(({ of, said }) => of !== said)).toEqual([]);
-    expect(new Set(progress.map(({ of }) => ids[of % 3]))).toEqual(new Set(['files', 'mail']));
     await Promise.all([files.reached('cancelled'), mail.reached('cancelled')]);
     for (const [server, rest] of [[files, 0], [mail, 1]] as const) {
       const got = server.events().flatMap(({ event, n }) => (event === 'call' && n! < 1_000 ? [n!] : [])).sort((a, b) => a - b);
