@@ -13,7 +13,11 @@
  * file, not a symlink, owned by this user, mode 600 or stricter, at most
  * 16 KiB) and hold one bearer token ({@link isBearer}: RFC 6750 characters,
  * at most 8,192). It is never read from the arguments or the environment
- * (both visible to other processes), and no output or error repeats it.
+ * (both visible to other processes), and no output or error repeats it. On
+ * Linux, over the socket or a loopback `--url`, the open file must also be in
+ * memory (`tmpfs` or `ramfs`), judged before a byte is read and before
+ * anything is connected: that is the gate's own machine, whose disk holds no
+ * key (`src/enforce/storage.ts`).
  *
  * **The socket** (`--socket`, default {@link defaultApproverSocketPath}, the
  * listener's own rule; with `--journal <dir>`, a deployment's per-deployment
@@ -48,9 +52,12 @@ import { HOLD_PAGE_MAX, HOLD_STATUSES } from '../approvals/queue.js';
 import type { ApprovalDecisionResponse } from '../approvals/queue.js';
 import type { ApprovalDecisionRequest, KnownApprovalRefusal } from '../approvals/rule-ar.js';
 import { escapeForDisplay } from '../display.js';
+import { cannotTell, ON_DISK, storageOf } from '../enforce/storage.js';
+import type { FileSystemRead } from '../enforce/storage.js';
+import { showPath } from '../enforce/walk.js';
 import type { KnownHoldRefusal } from '../holds/hold-store.js';
 import type { HoldStatus } from '../state/store.js';
-import { ApproverClientError, checkSocket, createApproverClient, isBearer, isHoldId, MAX_TOKEN_CHARS } from './client.js';
+import { ApproverClientError, checkSocket, createApproverClient, isBearer, isHoldId, isLoopbackUrl, MAX_TOKEN_CHARS } from './client.js';
 import type { ApproverClient } from './client.js';
 import { currentEnvironment, defaultApproverSocketPath, POSIX_ONLY_MESSAGE, readPrivateTokenFile } from './listener.js';
 import type { ListenerEnvironment } from './listener.js';
@@ -89,8 +96,10 @@ Commands:
 
 Options:
   --token-file <path>  Your approver token (required): one bearer token in a
-                       regular file you own, mode 600, not a symlink. Never
-                       read from arguments or the environment.
+                       regular file you own, mode 600, not a symlink. On
+                       Linux, over the socket or a loopback --url, in memory
+                       (/dev/shm, for example). Never read from arguments or
+                       the environment.
   --socket <path>      The approver socket (default:
                        <os tmpdir>/mcpack-<uid>/approver.sock)
   --journal <dir>      The approver socket of the deployment whose journal
@@ -120,6 +129,8 @@ export interface ApproveCliIo {
   readonly stderr: { write(text: string): unknown };
   /** The platform, user ID and OS temp directory (the default socket path). Default: this process's. */
   readonly env?: ListenerEnvironment;
+  /** The file system the token file is on, read on Linux. Default: this system's (`/proc/self/fd`). @internal */
+  readonly fileSystem?: FileSystemRead;
 }
 
 const OPTIONS = {
@@ -394,7 +405,9 @@ async function run(argv: readonly string[], io: ApproveCliIo, fail: Fail): Promi
   }
   if (socketPath !== undefined) await checkSocket(socketPath, env.uid);
   // 4. The token, from its file only: a private file holding one bearer token, verified or the developer approver's.
-  const token = await readPrivateTokenFile(tokenFile, env.uid);
+  // The gate's own machine (its socket, or a loopback address): on Linux the token is read only from memory.
+  const fromMemory = env.platform === 'linux' && (socketPath !== undefined || isLoopbackUrl(values.url!));
+  const token = await readPrivateTokenFile(tokenFile, env.uid, fromMemory ? (fd) => refuseDisk(fd, tokenFile, { platform: env.platform, ...(io.fileSystem === undefined ? {} : { fileSystem: io.fileSystem }) }) : undefined);
   if (!isBearer(token)) return fail(`the approver token file must hold one bearer token: RFC 6750 characters, at most ${MAX_TOKEN_CHARS}`);
   let client: ApproverClient;
   try {
@@ -426,6 +439,14 @@ async function run(argv: readonly string[], io: ApproveCliIo, fail: Fail): Promi
     return APPROVE_EXIT.ok;
   }
   return decide(client, holdId!, command === 'approve' ? 'approve' : 'deny', view, values.digest, out, fail);
+}
+
+/** Refuse an open token file that isn't in memory, in the words of the key file's refusal. */
+function refuseDisk(fd: number, path: string, io: Parameters<typeof storageOf>[1]): void {
+  const storage = storageOf(fd, io);
+  if (storage === 'memory') return;
+  const why = storage === 'disk' ? `the approver token file ${showPath(path)} ${ON_DISK}` : cannotTell(path);
+  throw new Error(`MCPack: ${why}. See docs/approvals.md.`);
 }
 
 /** Decide with the digest of the view fetched in this run, or refuse when it isn't the one pinned. */

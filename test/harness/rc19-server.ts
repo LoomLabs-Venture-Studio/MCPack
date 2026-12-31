@@ -33,7 +33,7 @@
  * - `keys.json` (0600): the five deployment keys, generated once (a
  *   provider of the harness's own reads it, `keyFileKeys`), so every copy and
  *   every restart uses the same keys;
- * - `approver.token` (0600): the developer approver's token, generated once;
+ * - `approver.token` (0600; on Linux `/dev/shm/<folder>.token`): the developer approver's token, generated once;
  * - `manifest.json`: the manifest (deployment `mcpack-rc19`, generation 1, the
  *   rulebook, the tool pins), written by each copy (the same bytes) and
  *   pinned by its hash, as `mcpack manifest hash` prints it;
@@ -98,7 +98,7 @@ import {
 } from 'node:fs';
 import { request } from 'node:http';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { StringDecoder } from 'node:string_decoder';
 import { Transform, Writable } from 'node:stream';
@@ -128,6 +128,7 @@ import type { Assembled } from '../../src/serve.js';
 import { CALLER_PHASES } from '../../src/state/store.js';
 import type { EvidenceRecord } from '../../src/state/store.js';
 import type { MCPackApproverListener, MCPackConfig } from '../../src/types.js';
+import { tokenPath } from './approver-token.js';
 
 // ─── Options ───────────────────────────────────────────────────────────────────
 
@@ -170,7 +171,7 @@ Options:
   --dir <path>     the deployment directory (default ~/mcpack-rc19)
 
 Approve with:
-  node dist/bin/mcpack-approve.js list --journal ~/mcpack-rc19/journal --token-file ~/mcpack-rc19/approver.token
+  node dist/bin/mcpack-approve.js list --journal ~/mcpack-rc19/journal --token-file <the path on the "token file:" line>
 `;
 
 type Command = 'serve' | 'status' | 'check' | 'kill-listener' | 'reset' | 'print-config' | 'help';
@@ -362,7 +363,7 @@ function pathsOf(root: string): DeploymentPaths {
     root,
     marker: join(root, 'RC19-DEPLOYMENT'),
     keys: join(root, 'keys.json'),
-    token: join(root, 'approver.token'),
+    token: tokenPath(basename(root), join(root, 'approver.token')),
     manifest: join(root, 'manifest.json'),
     journal,
     sink: join(journal, 'evidence'),
@@ -1187,6 +1188,7 @@ async function reset(paths: DeploymentPaths): Promise<number> {
   }
   if (running.length > 0) return refuse(running);
   rmSync(paths.root, { recursive: true, force: true });
+  rmSync(paths.token, { force: true });
   out(`removed ${paths.root}: keys, token, manifest, journal, evidence, run log and runs`);
   return 0;
 }

@@ -407,10 +407,12 @@ export const TOKEN_FILE_MAX_BYTES = 16 * 1024;
  * Resolves with its contents, surrounding whitespace (the trailing newline)
  * removed; the caller checks the token's format. No error repeats the
  * contents. `readDeveloperToken` and `mcpack-approve` read through it.
+ * `judge` sees the open file, by its descriptor, before a byte of it is read,
+ * and refuses it by throwing.
  *
  * @since v2.0 (Phase 18)
  */
-export async function readPrivateTokenFile(path: string, uid: number | undefined = process.getuid?.()): Promise<string> {
+export async function readPrivateTokenFile(path: string, uid: number | undefined = process.getuid?.(), judge?: (fd: number) => void): Promise<string> {
   // A file system failure names its code only, never the path's contents.
   const unreadable = (error: unknown): never => {
     throw new Error(`MCPack: the developer approver's token file could not be read (${codeOf(error)}).`);
@@ -419,6 +421,7 @@ export async function readPrivateTokenFile(path: string, uid: number | undefined
   const handle = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW).catch(unreadable);
   try {
     checkTokenFile(await handle.stat(), uid);
+    judge?.(handle.fd);
     // Read at most one byte past the cap, so a file that grew after the checks is still bounded.
     const buffer = Buffer.alloc(TOKEN_FILE_MAX_BYTES + 1);
     let size = 0;

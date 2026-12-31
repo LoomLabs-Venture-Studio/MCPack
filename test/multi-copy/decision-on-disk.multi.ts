@@ -18,6 +18,9 @@ import { runApproveCli } from '../../src/approver/cli.js';
 import { copyDeployment, startLockHelper } from '../support/copy-runner.js';
 import type { CallAnswer, CopyProcess } from '../support/copy-runner.js';
 
+/** The token file is in memory, whatever the temporary directory is on (`mcpack-approve` asks on Linux). */
+const inMemoryFile = (): number => 0x01021994;
+
 const procs: CopyProcess[] = [];
 const roots: string[] = [];
 afterEach(async () => {
@@ -97,7 +100,7 @@ it('a queued denial is not told as made: not to the approver who made it, nor by
   expect((await client.listHolds({ status: 'denied' })).holds).toEqual([]);
   let said = '';
   const out = { write: (text: string) => (said += text) };
-  const cli = (...argv: string[]) => runApproveCli([...argv, '--socket', socketPath, '--token-file', t.d.tokenFile!], { stdout: out, stderr: out });
+  const cli = (...argv: string[]) => runApproveCli([...argv, '--socket', socketPath, '--token-file', t.d.tokenFile!], { stdout: out, stderr: out, fileSystem: inMemoryFile });
   expect(await cli('deny', t.holdId, '--digest', statementDigest)).toBe(1);
   expect(said).not.toMatch(/denied|already/i);
   expect(await cli('show', t.holdId)).toBe(0);
@@ -210,7 +213,7 @@ describe('a copy whose flush fails says that it is the one to stop', () => {
     await expect(asked).rejects.toMatchObject({ status: 503 });
     let said = '';
     const out = { write: (text: string) => (said += text) };
-    expect(await runApproveCli([...(what === 'a view' ? ['show', holdId] : ['list']), '--socket', socketPath, '--token-file', t.d.tokenFile!], { stdout: out, stderr: out })).toBe(1);
+    expect(await runApproveCli([...(what === 'a view' ? ['show', holdId] : ['list']), '--socket', socketPath, '--token-file', t.d.tokenFile!], { stdout: out, stderr: out, fileSystem: inMemoryFile })).toBe(1);
     expect(said).toBe('mcpack-approve: the approver API answered HTTP 503 (unavailable). Try again later.\n');
     await t.expectNamed("the journal's flush");
   }, TIMEOUT);

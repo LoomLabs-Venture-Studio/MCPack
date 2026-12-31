@@ -739,15 +739,18 @@ async function main(): Promise<number> {
 
   // The private directory first, so every later failure can remove it.
   const privateDir = mkdtempSync(join(tmpdir(), 'mcpack-rc18-'));
+  // The token is read over the socket, so on Linux it is in memory (`mcpack-approve` takes it from nowhere else).
+  const tokenDir = process.platform === 'linux' ? mkdtempSync('/dev/shm/mcpack-rc18-') : privateDir;
   const removePrivateDir = (): void => {
     try {
+      if (tokenDir !== privateDir) rmSync(tokenDir, { recursive: true, force: true });
       rmSync(privateDir, { recursive: true, force: true });
     } catch {
       // Best effort; the teardown step in the runbook checks.
     }
   };
   process.on('exit', removePrivateDir);
-  const tokenFile = join(privateDir, 'approver.token');
+  const tokenFile = join(tokenDir, 'approver.token');
   writeFileSync(tokenFile, `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600, flag: 'wx' });
   const log = new RunLog(join(privateDir, 'rc18.log'));
   const counts = new Counts();
