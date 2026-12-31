@@ -367,7 +367,7 @@ describe('enforce-live-capture.sh: usage and refusals', () => {
 describe('enforce-live-capture.sh run: the glue, with a stand-in sudo, launcher and mcpack', () => {
   const me = userInfo().username;
   /** Builds a layout the script can read, whose commands are stand-ins. Returns what `run` needs. */
-  function layout(): { gateDir: string; bin: string; log: string; out: string; home: string; priv: string; launcher: string } {
+  function layout(): { gateDir: string; bin: string; log: string; out: string; home: string; priv: string; keys: string; launcher: string } {
     const base = fresh('live');
     const home = join(base, 'home');
     const priv = join(home, 'private');
@@ -379,10 +379,12 @@ describe('enforce-live-capture.sh run: the glue, with a stand-in sudo, launcher 
     for (const dir of [home, priv, bin, join(gateDir, 'node_modules/@llvs/mcpack/dist/bin')]) mkdirSync(dir, { recursive: true });
     chmodSync(home, 0o755);
     chmodSync(priv, 0o700);
-    writeFileSync(join(priv, 'keys.json'), '');
+    const keys = join(base, 'keys');
+    mkdirSync(keys, { mode: 0o700 });
+    writeFileSync(join(keys, 'keys.json'), '');
     writeFileSync(join(priv, 'manifest.json'), '');
     writeFileSync(join(gateDir, 'gate.mjs'), '');
-    writeFileSync(join(gateDir, 'deployment.json'), JSON.stringify({ private: priv, launcher: { wrapper: launcher, cwd: home, command: ['x'], env: {} } }));
+    writeFileSync(join(gateDir, 'deployment.json'), JSON.stringify({ private: priv, keys, launcher: { wrapper: launcher, cwd: home, command: ['x'], env: {} } }));
     writeFileSync(join(gateDir, 'node_modules/@llvs/mcpack/package.json'), '{\n  "name": "@llvs/mcpack",\n  "version": "9.8.7"\n}\n');
     // mcpack: answers `enforce check` and `journal verify` from canned text, and logs its arguments.
     const good = goodFiles('linux');
@@ -439,7 +441,7 @@ describe('enforce-live-capture.sh run: the glue, with a stand-in sudo, launcher 
       ].join('\n'),
     );
     chmodSync(launcher, 0o755);
-    return { gateDir, bin, log, out: join(base, 'capture'), home, priv, launcher };
+    return { gateDir, bin, log, out: join(base, 'capture'), home, priv, keys, launcher };
   }
 
   it('issues the documented commands and assembles what they print', { timeout: T }, () => {
@@ -461,7 +463,7 @@ describe('enforce-live-capture.sh run: the glue, with a stand-in sudo, launcher 
     expect(capture).toContain('platform: linux');
     const calls = readFileSync(l.log, 'utf8');
     // The check: as the gate's user, with the private paths and the launcher, script and code tree.
-    expect(calls).toContain(`mcpack enforce check --journal ${l.priv}/journal --keys ${l.priv}/keys.json --manifest ${l.priv}/manifest.json --wrapper ${l.launcher} --script ${l.gateDir}/gate.mjs --upstream-code ${l.gateDir}`);
+    expect(calls).toContain(`mcpack enforce check --journal ${l.priv}/journal --keys ${l.keys}/keys.json --manifest ${l.priv}/manifest.json --wrapper ${l.launcher} --script ${l.gateDir}/gate.mjs --upstream-code ${l.gateDir}`);
     expect(calls).toContain(`mcpack journal verify ${l.priv}/journal --checkpoints ${l.priv}/journal/evidence/checkpoints.jsonl`);
     // The start goes through the agent's sudo and then the gate's, the launcher with no argument.
     expect(calls).toContain(`sudo -n -u ${me} ${join(l.bin, 'sudo')} -n -u ${me} ${l.launcher}`);
@@ -623,10 +625,11 @@ describe('docs/enforce-live-run.md, the runbook', () => {
     const start = lines.findIndex((line) => line.includes('<<EOF')) + 1;
     const end = lines.indexOf('EOF');
     const body = lines.slice(start, end).join('\n');
-    const result = spawnSync('bash', ['-c', `set -u\nPRIV=/srv/mcpack-gate/private\nWSL_TRUSTED=true\nLAUNCHER=/usr/local/sbin/mcpack-gate-launcher\nGATE_HOME=/srv/mcpack-gate\nNODE=/opt/mcpack-node/bin/node\nGATE_DIR=/opt/mcpack-gate\nNODE_DIR=/opt/mcpack-node\ncat <<EOF\n${body}\nEOF\n`], { encoding: 'utf8' });
+    const result = spawnSync('bash', ['-c', `set -u\nPRIV=/srv/mcpack-gate/private\nKEYS_DIR=/run/mcpack-keys\nWSL_TRUSTED=true\nLAUNCHER=/usr/local/sbin/mcpack-gate-launcher\nGATE_HOME=/srv/mcpack-gate\nNODE=/opt/mcpack-node/bin/node\nGATE_DIR=/opt/mcpack-gate\nNODE_DIR=/opt/mcpack-node\ncat <<EOF\n${body}\nEOF\n`], { encoding: 'utf8' });
     expect(result.status, result.stderr).toBe(0);
-    const json = JSON.parse(result.stdout) as { private: string; windowsSideTrusted: boolean; launcher: { wrapper: string; cwd: string; command: string[]; env: Record<string, string> } };
+    const json = JSON.parse(result.stdout) as { private: string; keys: string; windowsSideTrusted: boolean; launcher: { wrapper: string; cwd: string; command: string[]; env: Record<string, string> } };
     expect(json.private).toBe('/srv/mcpack-gate/private');
+    expect(json.keys).toBe('/run/mcpack-keys');
     expect(json.windowsSideTrusted).toBe(true);
     expect(json.launcher).toEqual({
       wrapper: '/usr/local/sbin/mcpack-gate-launcher',
@@ -636,9 +639,9 @@ describe('docs/enforce-live-run.md, the runbook', () => {
     });
     // The keys the gate and the script read are there.
     const gate = readFileSync(GATE, 'utf8');
-    for (const key of ['deployment.private', 'deployment.launcher', 'deployment.windowsSideTrusted']) expect(gate).toContain(key);
+    for (const key of ['deployment.private', 'deployment.keys', 'deployment.launcher', 'deployment.windowsSideTrusted']) expect(gate).toContain(key);
     const script = readFileSync(SCRIPT, 'utf8');
-    for (const key of ['private', 'launcher.cwd', 'launcher.wrapper']) expect(script).toContain(`deployment.json" ${key}`);
+    for (const key of ['private', 'keys', 'launcher.cwd', 'launcher.wrapper']) expect(script).toContain(`deployment.json" ${key}`);
   });
 
   it("passes the capture script only flags it has", () => {
@@ -654,7 +657,7 @@ describe('docs/enforce-live-run.md, the runbook', () => {
     const cleanupWsl = RUNBOOK.split('### Cleanup (WSL)')[1]!.split('### Cleanup (macOS)')[0]!;
     const cleanupMac = RUNBOOK.split('### Cleanup (macOS)')[1]!;
     const value = (text: string, name: string): string => new RegExp(`^${name}=(.*)$`, 'm').exec(text)![1]!;
-    for (const name of ['NODE_DIR', 'GATE_DIR', 'GATE_HOME', 'LAUNCHER']) expect(cleanupWsl, name).toContain(value(wslLeg, name));
+    for (const name of ['NODE_DIR', 'GATE_DIR', 'GATE_HOME', 'LAUNCHER', 'KEYS_DIR']) expect(cleanupWsl, name).toContain(value(wslLeg, name));
     for (const needle of ['/etc/sudoers.d/mcpack-gate', 'userdel mcpack-agent', 'userdel mcpack-gate', 'rm -rf "$HOME/mcpack-live-run"']) expect(cleanupWsl, needle).toContain(needle);
     expect(cleanupMac).toContain('/private/var/mcpack-code');
     expect(cleanupMac).toContain(value(macLeg, 'GATE_HOME'));

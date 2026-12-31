@@ -479,8 +479,10 @@ run_mode() {
   [ -n "$platform" ] || platform="$(detect_platform)"
   case "$platform" in wsl | macos | linux) ;; *) die "can't tell the platform; give --platform wsl, macos or linux" ;; esac
 
-  local priv gate_home launcher mcpack_js node_dir
+  local priv keys gate_home launcher mcpack_js node_dir
   priv="$(json_get "$gate_dir/deployment.json" private)" || die "can't read deployment.json with $NODE" 4
+  keys="$(json_get "$gate_dir/deployment.json" keys)"
+  [ "$keys" != undefined ] || keys="$priv"
   gate_home="$(json_get "$gate_dir/deployment.json" launcher.cwd)"
   launcher="$(json_get "$gate_dir/deployment.json" launcher.wrapper)"
   node_dir="$(dirname "$(dirname "$NODE")")"
@@ -523,10 +525,10 @@ run_mode() {
   # The layout's owners and modes, as the gate user sees them (stat only: no file is opened). On macOS, -e adds ACLs.
   local ls_flags="-ld"
   [ "$platform" = macos ] && ls_flags="-lde"
-  as_gate /bin/ls "$ls_flags" "$gate_home" "$priv" "$priv/keys.json" "$priv/manifest.json" "$gate_dir" "$gate_dir/gate.mjs" "$node_dir" "$launcher" > "$RAW/layout.txt" 2>&1
+  as_gate /bin/ls "$ls_flags" "$gate_home" "$priv" "$keys" "$keys/keys.json" "$priv/manifest.json" "$gate_dir" "$gate_dir/gate.mjs" "$node_dir" "$launcher" > "$RAW/layout.txt" 2>&1
 
   # 1. mcpack enforce check, run as the gate's user, before and apart from the gate's own start.
-  as_gate "$NODE" "$mcpack_js" enforce check --journal "$priv/journal" --keys "$priv/keys.json" --manifest "$priv/manifest.json" \
+  as_gate "$NODE" "$mcpack_js" enforce check --journal "$priv/journal" --keys "$keys/keys.json" --manifest "$priv/manifest.json" \
     --wrapper "$launcher" --script "$gate_dir/gate.mjs" --upstream-code "$gate_dir" > "$RAW/check.txt" 2>&1
   echo $? > "$RAW/check.exit"
 

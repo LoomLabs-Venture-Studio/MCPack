@@ -37,6 +37,7 @@ NODE_DIR=/opt/mcpack-node
 GATE_DIR=/opt/mcpack-gate
 GATE_HOME=/srv/mcpack-gate
 LAUNCHER=/usr/local/sbin/mcpack-gate-launcher
+KEYS_DIR=/run/mcpack-keys
 WSL_TRUSTED=true
 ```
 
@@ -116,6 +117,7 @@ NODE_DIR=/private/var/mcpack-code/node
 GATE_DIR=/private/var/mcpack-code/gate
 GATE_HOME=/private/var/mcpack-gate
 LAUNCHER=/private/var/mcpack-code/bin/mcpack-gate-launcher
+KEYS_DIR=/private/var/mcpack-gate/private
 WSL_TRUSTED=false
 ```
 
@@ -250,12 +252,13 @@ sudo rm -rf "$NPM_CACHE"
 sudo cp "$MCPACK_REPO/test/harness/enforce-live/gate.mjs" "$MCPACK_REPO/examples/e2e/counting-upstream.mjs" "$MCPACK_REPO/examples/e2e/counting-tools.mjs" "$GATE_DIR/"
 ```
 
-Success: npm prints `added 16 packages` (or close to it). Then the deployment file, which the gate reads. It holds the launcher's facts as `config.enforce.launcher` states them, the private directory, and whether you vouch for WSL's Windows side:
+Success: npm prints `added 16 packages` (or close to it). Then the deployment file, which the gate reads. It holds the launcher's facts as `config.enforce.launcher` states them, the private directory, the key file's directory, and whether you vouch for WSL's Windows side:
 
 ```bash
 sudo tee "$GATE_DIR/deployment.json" > /dev/null <<EOF
 {
   "private": "$PRIV",
+  "keys": "$KEYS_DIR",
   "windowsSideTrusted": $WSL_TRUSTED,
   "launcher": {
     "wrapper": "$LAUNCHER",
@@ -292,16 +295,17 @@ Success prints `exit 64`: the launcher refuses any argument. Nothing was started
 
 ### Step 8. The private directory, the keys and the manifest
 
-The private directory is the gate user's alone (mode 0700); the deployment keys are made by the gate's user (the key file is mode 600, and `keys init` prints key IDs, never a key). The manifest is the end-to-end example's, which seals a rulebook and pins the counting upstream's two tools; its hash is pinned where only root can change it:
+The private directory is the gate user's alone (mode 0700); the deployment keys are made by the gate's user (the key file is mode 600, and `keys init` prints key IDs, never a key). On WSL the key file goes to `/run/mcpack-keys`, which is in memory (`tmpfs`), in a directory that is also the gate user's alone: a restart of the distribution empties it, and this test keeps no copy, so after one, [clean up](#cleanup) and start again. macOS has no such directory, so there the key file stays in the private directory. The manifest is the end-to-end example's, which seals a rulebook and pins the counting upstream's two tools; its hash is pinned where only root can change it:
 
 ```bash
-sudo install -d -o mcpack-gate -g mcpack-gate -m 0700 "$PRIV"
-mcpack keys init "$PRIV/keys.json"
+sudo install -d -o mcpack-gate -g mcpack-gate -m 0700 "$PRIV" "$KEYS_DIR"
+[ "$(uname -s)" = Darwin ] || stat -f -c %T "$KEYS_DIR"
+mcpack keys init "$KEYS_DIR/keys.json"
 sudo install -o mcpack-gate -g mcpack-gate -m 0600 "$MCPACK_REPO/examples/e2e/manifest.json" "$PRIV/manifest.json"
 mcpack manifest hash "$PRIV/manifest.json" | sudo tee "$GATE_DIR/manifest.sha384"
 ```
 
-Success prints a line starting `wrote ` and ending `request r1, requestState s1, content c1, webhook w1, principal p1`, then `sha384:` followed by 96 hex digits.
+Success prints, on WSL only, `tmpfs` (anything else: stop), then a line starting `wrote ` and ending `request r1, requestState s1, content c1, webhook w1, principal p1`, then `sha384:` followed by 96 hex digits.
 
 Then make every file of the code tree root's and readable, and none group- or other-writable (your `sudo`'s umask may have made some files too closed for the gate's user to read):
 
@@ -340,7 +344,7 @@ Success: `sudo` refuses (it prints `sudo: a password is required`, or a message 
 `mcpack enforce check` judges the gate user's files and accounts before the first start ([the command](enforce-mode.md#mcpack-enforce-check)). It runs as the gate's user:
 
 ```bash
-mcpack enforce check --journal "$PRIV/journal" --keys "$PRIV/keys.json" --manifest "$PRIV/manifest.json" --wrapper "$LAUNCHER" --script "$GATE_DIR/gate.mjs" --upstream-code "$GATE_DIR"
+mcpack enforce check --journal "$PRIV/journal" --keys "$KEYS_DIR/keys.json" --manifest "$PRIV/manifest.json" --wrapper "$LAUNCHER" --script "$GATE_DIR/gate.mjs" --upstream-code "$GATE_DIR"
 echo "exit $?"
 ```
 
@@ -422,11 +426,11 @@ This removes every account, file and grant the run made. Each block uses literal
 sudo rm -f /etc/sudoers.d/mcpack-gate
 sudo userdel mcpack-agent
 sudo userdel mcpack-gate
-sudo rm -rf /opt/mcpack-gate /opt/mcpack-node /srv/mcpack-gate /usr/local/sbin/mcpack-gate-launcher
+sudo rm -rf /opt/mcpack-gate /opt/mcpack-node /srv/mcpack-gate /run/mcpack-keys /usr/local/sbin/mcpack-gate-launcher
 rm -rf "$HOME/mcpack-live-run"
 getent passwd mcpack-gate mcpack-agent
 getent group mcpack-gate mcpack-agent
-ls -d /etc/sudoers.d/mcpack-gate /opt/mcpack-gate /opt/mcpack-node /srv/mcpack-gate /usr/local/sbin/mcpack-gate-launcher 2>&1 | grep -v "No such file"
+ls -d /etc/sudoers.d/mcpack-gate /opt/mcpack-gate /opt/mcpack-node /srv/mcpack-gate /run/mcpack-keys /usr/local/sbin/mcpack-gate-launcher 2>&1 | grep -v "No such file"
 ```
 
 Success: `userdel` may print that it didn't find a mail spool, which is harmless; the last three commands print nothing. If `userdel` says a user is in use, a gate process is still running: `sudo pkill -u mcpack-gate` (once; not in a loop) and run it again. `userdel` removes each account's own group.
