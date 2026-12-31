@@ -5,7 +5,7 @@
  * covered at the end on a temporary directory, without judging who owns it.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
@@ -23,6 +23,7 @@ import { judgeAcl, parseLsAcls, queryMacAcls, READ_CLASS_RIGHTS, systemLs, WRITE
 import { detectWsl, gatePathSets, PATH_CONTRIBUTORS, pathFactsOf, pathVerdicts, scriptOf } from '../src/enforce/paths.js';
 import type { PathContext, PathFacts, WslReads } from '../src/enforce/paths.js';
 import { enforcePassLine } from '../src/enforce/report.js';
+import { judgeSocketDirectory } from '../src/enforce/socket.js';
 import {
   CODE_TREE_ENTRY_LIMIT,
   judgePaths,
@@ -39,7 +40,9 @@ import {
 } from '../src/enforce/walk.js';
 import type { AclAnswer, AclQuery, PathError, PathIo, PathSets, PathStat, PathType } from '../src/enforce/walk.js';
 import { fileEvidenceSink } from '../src/evidence/file-sink.js';
-import { JOURNAL_SUBDIRS } from '../src/journal/dir.js';
+import { JOURNAL_SUBDIRS, prepareJournalDir } from '../src/journal/dir.js';
+import { createFileOps } from '../src/journal/fileops.js';
+import { FS_MAGIC } from '../src/journal/fs-check.js';
 import { fileKeyProvider, isLinkRefusal, ownFinding, readCheckedFile } from '../src/keys/file-provider.js';
 import { assemble } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
@@ -263,8 +266,8 @@ describe('EN-12a-1: the sets, built from the snapshot (draft §1.4, "The private
     const sets = gatePathSets(context(config));
     expect(sets.private).toEqual([
       { path: JOURNAL, kind: 'tree', mayBeMissing: true },
-      { path: KEY_DIR, kind: 'leaf' },
-      { path: KEY_FILE, kind: 'acl' },
+      { path: KEY_DIR, kind: 'leaf', secret: true },
+      { path: KEY_FILE, kind: 'acl', secret: true, regularFile: true },
       { path: MANIFEST, kind: 'leaf' },
       { path: '/etc/mcpack/extra.json', kind: 'leaf' },
     ]);
@@ -298,10 +301,10 @@ describe('EN-12a-1: the sets, built from the snapshot (draft §1.4, "The private
     const sets = gatePathSets(context(upstream({ UPSTREAM_TOKEN: '/srv/mcpack-gate/private/upstream-token', OTHER: '/run/secrets/other' })));
     expect(sets.private).toEqual([
       ...base,
-      { path: '/srv/mcpack-gate/private', kind: 'leaf' },
-      { path: '/srv/mcpack-gate/private/upstream-token', kind: 'leaf' },
-      { path: '/run/secrets', kind: 'leaf' },
-      { path: '/run/secrets/other', kind: 'leaf' },
+      { path: '/srv/mcpack-gate/private', kind: 'leaf', secret: true },
+      { path: '/srv/mcpack-gate/private/upstream-token', kind: 'leaf', secret: true, regularFile: true },
+      { path: '/run/secrets', kind: 'leaf', secret: true },
+      { path: '/run/secrets/other', kind: 'leaf', secret: true, regularFile: true },
     ]);
     for (const odd of [undefined, null, 'token', { TOKEN: '' }, { TOKEN: 7 }]) {
       expect(gatePathSets(context(upstream(odd))).private, JSON.stringify(odd)).toEqual(base);
@@ -310,8 +313,8 @@ describe('EN-12a-1: the sets, built from the snapshot (draft §1.4, "The private
 
   it('a relative key path is read against the working directory; a reference file sink outside the journal is a private tree, inside it is the journal\'s', () => {
     const relative = gatePathSets(context(deployment({ keys: fileKeyProvider({ path: 'keys/k.json' }) }), { cwd: '/srv/gate' }));
-    expect(relative.private).toContainEqual({ path: '/srv/gate/keys', kind: 'leaf' });
-    expect(relative.private).toContainEqual({ path: '/srv/gate/keys/k.json', kind: 'acl' });
+    expect(relative.private).toContainEqual({ path: '/srv/gate/keys', kind: 'leaf', secret: true });
+    expect(relative.private).toContainEqual({ path: '/srv/gate/keys/k.json', kind: 'acl', secret: true, regularFile: true });
     const outside = gatePathSets(context(deployment({ evidence: { sink: fileEvidenceSink({ dir: '/srv/evidence' }) } })));
     expect(outside.private).toContainEqual({ path: '/srv/evidence', kind: 'tree' });
     const within = gatePathSets(context(deployment({ evidence: { sink: fileEvidenceSink({ dir: `${JOURNAL}/evidence` }) } })));
@@ -948,6 +951,268 @@ describe('EN-12a-7: macOS ACLs on paths and on components (/bin/ls -lde)', () =>
     const answers = queryMacAcls([{ path: '/', dev: '1', ino: '2' }]);
     expect(answers.get('/') === 'unreadable' || Array.isArray(answers.get('/'))).toBe(true);
     if (process.platform === 'linux') expect(answers.get('/')).toBe('unreadable');
+  });
+});
+
+// ─── A sticky directory in memory ──────────────────────────────────────────────
+
+describe('EN-12a-9: above a secret\'s file, and nothing else, a sticky directory of root\'s in memory (`/dev/shm`)', () => {
+  const EXT4 = 0xef53;
+  const [KEYS, TOKEN] = ['/dev/shm/k/keys.json', '/dev/shm/k/token'];
+  const OPEN = '/dev/shm is writable by group or others';
+
+  const enforce = (extra: object = {}) => ({ ...enforceFixture(), upstreamCode: ['/opt/up'], ...extra });
+
+  /** The gate's directory under `/dev/shm`, whose own owner and permissions are given. */
+  const shm = (uid = 0, perm = 0o1777, dir = '/dev/shm'): FakeFs =>
+    healthy().dir('/opt/up').dir(dir, uid, perm).dir(`${dir}/k`, GATE, 0o700).file(`${dir}/k/keys.json`, GATE, 0o600).file(`${dir}/k/token`, GATE, 0o600);
+
+  /** `fs` with these mounts, each path on the nearest one above it; `/` is on a disk. As `statfs`: a type, or an error. */
+  const on = (fs: FakeFs, mounts: Readonly<Record<string, number | PathError>> = { '/dev/shm': FS_MAGIC.TMPFS_MAGIC }, asked: (string | number)[] = []): EnforceIo => ({
+    ...fs.io(),
+    fileSystem: (at) => {
+      asked.push(at);
+      const above = Object.keys(mounts).filter((point) => at === point || String(at).startsWith(`${point}/`));
+      return above.length === 0 ? EXT4 : mounts[above.sort((a, b) => b.length - a.length)[0]!]!;
+    },
+  });
+  const judged = (io: EnforceIo, config: Record<string, unknown>, extraSecrets?: readonly string[]): { owner: string; mode: string } => {
+    const all = runEnforceCheck({ ...inputOf(config), ...(extraSecrets === undefined ? {} : { extraSecrets }) }, io, ['owner', 'mode']);
+    const [owner, mode] = all.map((result) => (result.status === 'pass' ? 'pass' : result.detail));
+    return { owner: owner!, mode: mode! };
+  };
+  const PASS = { owner: 'pass', mode: 'pass' };
+  const memoryKeys = { load: () => Promise.reject(new Error('never asked')) };
+  const withKeys = (path = KEYS, extra: Record<string, unknown> = {}) => deployment({ keys: fileKeyProvider({ path }), ...extra });
+  const stdio = (path = TOKEN) => deployment({ enforce: enforce(), upstreams: [{ id: 'up', transport: 'stdio', command: '/usr/bin/node', secretFiles: { TOKEN: path } }] });
+  const http = (path = TOKEN) => deployment({ enforce: enforce(), upstreams: [{ id: 'web', transport: 'http', url: 'https://tools.example/mcp', secretHeaders: { Authorization: { file: path } } }] });
+
+  it('the key file, a secretFiles, a secretHeaders and a --secret file pass, on tmpfs and on ramfs', () => {
+    for (const type of [FS_MAGIC.TMPFS_MAGIC, FS_MAGIC.RAMFS_MAGIC]) {
+      for (const config of [withKeys(), stdio(), http()]) expect(judged(on(shm(), { '/dev/shm': type }), config)).toEqual(PASS);
+      expect(judged(on(shm(), { '/dev/shm': type }), deployment(), [TOKEN])).toEqual(PASS);
+    }
+    // Writable by a group alone is the same case.
+    expect(judged(on(shm(0, 0o1775)), withKeys())).toEqual(PASS);
+  });
+
+  it.each([
+    ['not root\'s: the gate user\'s own', () => on(shm(GATE)), 'pass'],
+    ['not root\'s: another user\'s', () => on(shm(OTHER)), '/dev/shm belongs to user 1002'],
+    ['not sticky', () => on(shm(0, 0o777)), 'pass'],
+    ['on a disk', () => on(shm(), {}), 'pass'],
+    ['on an overlay', () => on(shm(), { '/dev/shm': FS_MAGIC.OVERLAYFS_SUPER_MAGIC }), 'pass'],
+    ['a file system that can\'t be read', () => on(shm(), { '/dev/shm': { error: 'EACCES' } }), 'pass'],
+    ['a system that can\'t tell', () => ({ ...on(shm()), platform: 'darwin' }), 'pass'],
+  ])('refused when the directory is %s', (_, io, owner) => {
+    for (const config of [withKeys(), stdio(), http()]) expect(judged(io(), config)).toEqual({ owner, mode: OPEN });
+    expect(judged(io(), deployment(), [TOKEN])).toEqual({ owner, mode: OPEN });
+  });
+
+  it('the secret\'s own directory is judged as before: never open, never root\'s, whatever is above it', () => {
+    const direct = shm().file('/dev/shm/keys.json', GATE, 0o600).file('/dev/shm/token', GATE, 0o600);
+    const own = { owner: '/dev/shm belongs to user 0, not user 1001', mode: '/dev/shm has mode 01777; it must have no group or other access' };
+    for (const config of [withKeys('/dev/shm/keys.json'), withKeys('/dev/shm/k/../keys.json'), stdio('/dev/shm/token'), stdio('/dev/shm/k/../token'), http('/dev/shm//token')]) {
+      expect(judged(on(direct), config)).toEqual(own);
+    }
+    for (const perm of [0o1777, 0o1733, 0o770, 0o750, 0o701]) {
+      expect(judged(on(shm().dir('/dev/shm/k', GATE, perm)), withKeys()), perm.toString(8)).toEqual({ owner: 'pass', mode: `/dev/shm/k has mode ${octal(perm)}; it must have no group or other access` });
+    }
+    expect(judged(on(shm().file(TOKEN, GATE, 0o644)), stdio()).mode).toBe(`${TOKEN} has mode 0644; it must have no group or other access`);
+  });
+
+  it('nothing else passes below it, also with a secret beside it that was judged first', () => {
+    const fs = (): FakeFs =>
+      shm().dir('/dev/shm/j', GATE, 0o700).file('/dev/shm/k/other.json', GATE, 0o600).dir('/dev/shm/code').file('/dev/shm/code/launch', 0, 0o755).file('/dev/shm/code/ca.pem');
+    const others: Readonly<Record<string, Record<string, unknown>>> = {
+      journal: { journal: { dir: '/dev/shm/j' } },
+      'a journal not made yet': { journal: { dir: '/dev/shm/new' } },
+      manifest: { manifest: { file: '/dev/shm/k/other.json', hash: `sha384:${'0'.repeat(96)}` } },
+      'config.enforce.paths': { enforce: enforce({ paths: ['/dev/shm/k/other.json'] }) },
+      'config.enforce.paths, naming the key file itself': { enforce: enforce({ paths: [KEYS] }) },
+      'a file sink': { evidence: { sink: fileEvidenceSink({ dir: '/dev/shm/j' }) } },
+      launcher: { enforce: enforce({ launcher: { ...enforceFixture().launcher, wrapper: '/dev/shm/code/launch' } }) },
+      upstreamCode: { enforce: enforce({ upstreamCode: ['/dev/shm/code'] }), upstreams: [{ id: 'up', transport: 'stdio', command: '/usr/bin/node', secretFiles: { TOKEN } }] },
+      caFile: { upstreams: [{ id: 'web', transport: 'http', url: 'https://tools.example/mcp', secretHeaders: { Authorization: { file: TOKEN } }, caFile: '/dev/shm/code/ca.pem' }] },
+    };
+    for (const [what, extra] of Object.entries(others)) {
+      expect(judged(on(fs()), withKeys(KEYS, extra)).mode, what).toBe(OPEN);
+      expect(judged(on(fs()), deployment({ keys: memoryKeys, ...extra }), [TOKEN]).mode, `${what}, no key file`).toBe(OPEN);
+    }
+    expect(judged(on(fs()), withKeys())).toEqual(PASS);
+    expect(judgeSocketDirectory('/dev/shm/j', on(fs()))).toBe(`MCPack: the approver socket's directory /dev/shm/j fails the enforce check: ${OPEN}.`);
+  });
+
+  it('a name another user took first fails `owner`: the directory, one above it, or a link on the way', () => {
+    expect(judged(on(shm().dir('/dev/shm/k', OTHER, 0o700)), withKeys()).owner).toBe('/dev/shm/k belongs to user 1002, not user 1001');
+    const above = (uid: number) => shm().dir('/dev/shm/a', uid, 0o755).dir('/dev/shm/a/k', GATE, 0o700).file('/dev/shm/a/k/token', GATE, 0o600);
+    expect(judged(on(above(OTHER)), stdio('/dev/shm/a/k/token')).owner).toBe('/dev/shm/a belongs to user 1002');
+    for (const uid of [0, GATE]) expect(judged(on(above(uid)), stdio('/dev/shm/a/k/token')), String(uid)).toEqual(PASS);
+    const link = (uid: number) => above(GATE).link('/dev/shm/l', '/dev/shm/a', uid);
+    expect(judged(on(link(OTHER)), stdio('/dev/shm/l/k/token')).owner).toBe('/dev/shm/l belongs to user 1002');
+    expect(judged(on(link(GATE)), stdio('/dev/shm/l/k/token'))).toEqual(PASS);
+  });
+
+  it('a link in the chain: the directory it leads to is judged, where it is', () => {
+    const asked: (string | number)[] = [];
+    expect(judged(on(shm().link('/srv/keys', '/dev/shm'), undefined, asked), stdio('/srv/keys/k/token'))).toEqual(PASS);
+    expect([...new Set(asked)]).toEqual(['/dev/shm']);
+    const disk = shm(0, 0o1777, '/var/open').link('/srv/keys', '/var/open');
+    expect(judged(on(disk), stdio('/srv/keys/k/token')).mode).toBe('/var/open is writable by group or others');
+    // The secret's own directory or file is never a link.
+    expect(judged(on(shm().link('/srv/keys', '/dev/shm/k')), stdio('/srv/keys/token')).owner).toBe('/srv/keys is a symbolic link');
+  });
+
+  it('a mount in the middle: each open directory is judged where it is itself', () => {
+    const [tmpfs, open] = [FS_MAGIC.TMPFS_MAGIC, shm(0, 0o1777, '/var/open')];
+    expect(judged(on(open, { '/var/open/k': tmpfs }), stdio('/var/open/k/token')).mode).toBe('/var/open is writable by group or others');
+    const nested = shm(0, 0o1777, '/dev/shm/m').dir('/dev/shm', 0, 0o1777);
+    expect(judged(on(nested, { '/dev/shm': tmpfs, '/dev/shm/m': EXT4, '/dev/shm/m/k': tmpfs }), stdio('/dev/shm/m/k/token')).mode).toBe('/dev/shm/m is writable by group or others');
+    expect(judged(on(nested, { '/dev/shm': tmpfs }), stdio('/dev/shm/m/k/token'))).toEqual(PASS);
+  });
+});
+
+// ─── A path as it is opened ────────────────────────────────────────────────────
+
+describe('EN-12a-10: a path is judged as it is opened: a `..` behind a link leads to the parent of the link\'s target', () => {
+  const OPEN = (path: string): string => `${path} has mode 0750; it must have no group or other access`;
+  const enforce = { ...enforceFixture(), upstreamCode: ['/opt/up'] };
+  /** Each kind of key or credential file, at `path`. */
+  const kinds = (path: string): readonly (readonly [string, Record<string, unknown>, readonly string[]])[] => [
+    ['fileKeyProvider', deployment({ keys: fileKeyProvider({ path }) }), []],
+    ['secretFiles', deployment({ enforce, upstreams: [{ id: 'up', transport: 'stdio', command: '/usr/bin/node', secretFiles: { TOKEN: path } }] }), []],
+    ['secretHeaders', deployment({ enforce, upstreams: [{ id: 'web', transport: 'http', url: 'https://tools.example/mcp', secretHeaders: { Authorization: { file: path } } }] }), []],
+    ['--secret', deployment(), [path]],
+  ];
+  const judged = (io: EnforceIo, config: Record<string, unknown>, extraSecrets: readonly string[] = []): { owner: string; mode: string } => {
+    const all = runEnforceCheck({ ...inputOf(config), extraSecrets }, io, ['owner', 'mode']);
+    const [owner, mode] = all.map((result) => (result.status === 'pass' ? 'pass' : result.detail));
+    return { owner: owner!, mode: mode! };
+  };
+  /** `/srv/cur` leads to `/var/real/in`, so `/srv/cur/../k` is `/var/real/k`; `/srv/k` is beside the link. */
+  const linked = (opened: number, folded: number, link = 0): FakeFs =>
+    healthy()
+      .dir('/opt/up')
+      .dir('/var/real/in')
+      .link('/srv/cur', '/var/real/in', link)
+      .dir('/var/real/k', GATE, opened)
+      .file('/var/real/k/keys.json', GATE, 0o600)
+      .dir('/srv/k', GATE, folded)
+      .file('/srv/k/keys.json', GATE, 0o600);
+
+  it('a key or credential file: the directory the file is opened in is judged, not the one beside the link', () => {
+    for (const [what, config, secrets] of kinds('/srv/cur/../k/keys.json')) {
+      expect(judged(linked(0o750, 0o700).io(), config, secrets), what).toEqual({ owner: 'pass', mode: OPEN('/var/real/k') });
+      expect(judged(linked(0o700, 0o750).io(), config, secrets), what).toEqual({ owner: 'pass', mode: 'pass' });
+      expect(judged(linked(0o700, 0o700, OTHER).io(), config, secrets).owner, what).toBe('/srv/cur belongs to user 1002');
+    }
+  });
+
+  it('a relative key file: below the working directory, its `..` not folded', () => {
+    const at = (path: string, fs: FakeFs, cwd = '/srv') => judged(fs.io({ cwd }), deployment({ keys: fileKeyProvider({ path }) }));
+    expect(at('cur/../k/keys.json', linked(0o750, 0o700))).toEqual({ owner: 'pass', mode: OPEN('/var/real/k') });
+    expect(at('cur/../k/keys.json', linked(0o700, 0o750))).toEqual({ owner: 'pass', mode: 'pass' });
+    for (const [path, cwd] of [['k/keys.json', '/srv'], ['./k//keys.json', '/srv'], ['../srv/k/keys.json', '/var'], ['srv/k/keys.json', '/']] as const) {
+      expect(at(path, linked(0o700, 0o750), cwd).mode, path).toBe(OPEN('/srv/k'));
+      expect(at(path, linked(0o750, 0o700), cwd), path).toEqual({ owner: 'pass', mode: 'pass' });
+    }
+  });
+
+  it('`secrets` asks about the file system of the relative key file as it is opened', () => {
+    const asked: (string | number)[] = [];
+    const io: EnforceIo = { ...linked(0o700, 0o700).io({ cwd: '/srv' }), fileSystem: (at) => (asked.push(at), 0xef53) };
+    const [result] = runEnforceCheck(inputOf(deployment({ keys: fileKeyProvider({ path: 'cur/../k/keys.json' }) })), io, ['secrets']);
+    expect(asked).toEqual(['/srv/cur/../k/keys.json']);
+    expect(result!.detail).toContain('the key file /srv/cur/../k/keys.json is on a disk');
+  });
+
+  it('the journal: opened at the folded path, which is judged beside the one given; a sink inside it is judged with it', () => {
+    const journal = (dir: string, extra: Record<string, unknown> = {}) => deployment({ journal: { dir }, ...extra });
+    const fs = (folded: number, above = 0o755): FakeFs =>
+      healthy().dir('/var/real/in').link('/srv/j/cur', '/var/real/in').dir('/srv/j', 0, above).dir('/srv/j/journal', GATE, 0o700).file('/srv/j/journal/journal.jsonl', GATE, folded);
+    const JSONL = '/srv/j/journal/journal.jsonl has mode 0640; it must have no group or other access';
+    const given = '/srv/j/cur/../journal';
+    expect(judged(fs(0o600).io(), journal(given))).toEqual({ owner: 'pass', mode: 'pass' });
+    expect(judged(fs(0o640).io(), journal(given)).mode).toBe(JSONL);
+    expect(judged(fs(0o640).io(), journal(given, { evidence: { sink: fileEvidenceSink({ dir: '/srv/j/journal' }) } })).mode).toBe(JSONL);
+    // A folder that only the folded path goes through.
+    const deeper = fs(0o600).dir('/srv/j/open', 0, 0o777).dir('/srv/j/open/journal', GATE, 0o700).dir('/var/real/open');
+    expect(judged(deeper.io(), journal('/srv/j/cur/../open/journal')).mode).toBe('/srv/j/open is writable by group or others');
+    // The one given is still judged, and a path without a `..` is one path.
+    expect(judged(fs(0o600).dir('/var/real/journal', OTHER, 0o700).io(), journal(given)).owner).toBe('/var/real/journal belongs to user 1002, not user 1001');
+    const places = (dir: string) => gatePathSets({ config: journal(dir), enforce: undefined, gate: FACTS }).private.filter((entry) => entry.kind === 'tree').map((entry) => entry.path);
+    expect([places(JOURNAL), places(given)]).toEqual([[JOURNAL], [given, '/srv/j/journal']]);
+  });
+
+  describe('with real links', () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'mcpack-opened-')));
+    afterAll(() => rmSync(base, { recursive: true, force: true }));
+    const uid = process.geteuid!();
+    /** The real files below `base`; every directory above it root's and closed, whatever this machine's are. */
+    const io: EnforceIo = {
+      ...HEALTHY_IO,
+      pathFacts: { platform: 'linux', wsl: false, uid, cwd: join(base, 'shm') },
+      lstat: (path) => (path.startsWith(`${base}/`) ? systemLstat(path) : { type: 'directory', uid: 0, mode: 0o40755 }),
+      readlink: systemReadlink,
+      readdir: (path) => (path.startsWith(`${base}/`) ? systemReaddir(path) : []),
+    };
+    const make = (path: string, mode = 0o755): string => {
+      mkdirSync(join(base, path), { recursive: true });
+      chmodSync(join(base, path), mode);
+      return join(base, path);
+    };
+    const privateOnly = (config: object) => gatePathSets({ config: config as never, enforce: undefined, gate: pathFactsOf(io) }).private;
+    const verdict = (config: object) => judgePaths({ private: privateOnly(config), trusted: [] }, { uid }, { platform: 'linux', wsl: false }, io);
+    make('shm');
+    make('far/in');
+    symlinkSync('../far/in', join(base, 'shm', 'cur'));
+
+    it('the key file: the reader opens the one behind the link, and its directory is the one judged', () => {
+      for (const [at, mode] of [['far', 0o750], ['shm', 0o700]] as const) {
+        make(`${at}/k`, mode);
+        writeFileSync(join(base, at, 'k', 'keys.json'), at, { mode: 0o600 });
+      }
+      const path = `${base}/shm/cur/../k/keys.json`;
+      const read = readCheckedFile(path);
+      expect('bytes' in read && read.bytes.toString()).toBe('far');
+      for (const given of [path, 'cur/../k/keys.json']) {
+        expect(verdict(snapshotConfig({ allowAll: true, keys: fileKeyProvider({ path: given }) } as never)), given).toMatchObject({ mode: { kind: 'mode', path: `${base}/far/k`, mode: 0o40750 } });
+      }
+    });
+
+    it('the journal: made and opened beside the link, and judged there', async () => {
+      const dir = `${base}/shm/cur/../journal`;
+      const made = await prepareJournalDir(dir, { fileOps: createFileOps() });
+      expect([made, existsSync(join(base, 'far', 'journal'))]).toEqual([join(base, 'shm', 'journal'), false]);
+      const config = snapshotConfig({ allowAll: true, journal: { dir } } as never);
+      expect(verdict(config).mode).toBeUndefined();
+      writeFileSync(join(made, 'journal.jsonl'), '', { mode: 0o600 });
+      chmodSync(join(made, 'journal.jsonl'), 0o640);
+      expect(verdict(config).mode).toMatchObject({ kind: 'mode', path: join(made, 'journal.jsonl') });
+    });
+  });
+
+  it('a key or credential path that isn\'t a regular file fails `owner`, in the CA file\'s words; a link, and `mode`, are judged as before', () => {
+    const path = '/srv/k/keys.json';
+    const not = (at: string): string => `${at} can't be examined (not a regular file)`;
+    const withFile = (change: (fs: FakeFs) => FakeFs): EnforceIo => change(linked(0o700, 0o700)).io();
+    for (const [what, config, secrets] of kinds(path)) {
+      const key = what === 'fileKeyProvider';
+      expect(judged(withFile((fs) => fs.dir(path, GATE, 0o700)), config, secrets), what).toEqual({ owner: not(path), mode: 'pass' });
+      expect(judged(withFile((fs) => fs.dir(path, GATE, 0o750)), config, secrets), what).toEqual({ owner: not(path), mode: key ? 'pass' : OPEN(path) });
+      expect(judged(withFile((fs) => fs.other(path, 'fifo', GATE)), config, secrets), what).toEqual({ owner: not(path), mode: key ? 'pass' : `${path} can't be examined (fifo)` });
+      expect(judged(withFile((fs) => fs.other(path, 'socket', GATE)), config, secrets).owner, what).toBe(not(path));
+      expect(judged(withFile((fs) => fs.link(path, '/srv/k', GATE)), config, secrets), what).toEqual({ owner: key ? 'pass' : `${path} is a symbolic link`, mode: 'pass' });
+    }
+    for (const [what, config, secrets] of kinds(`${path}/`)) expect(judged(linked(0o700, 0o700).io(), config, secrets).owner, what).toBe(not(`${path}/`));
+    // The type is that of what is opened: behind a link, a `..` isn't folded here either.
+    const behind = '/srv/cur/../k/keys.json';
+    for (const [what, config, secrets] of kinds(behind)) {
+      expect(judged(withFile((fs) => fs.dir('/var/real/k/keys.json', GATE, 0o700)), config, secrets).owner, what).toBe(not(behind));
+      expect(judged(withFile((fs) => fs.dir(path, GATE, 0o700)), config, secrets).owner, what).toBe('pass');
+    }
+    // Any other private path may be a directory.
+    expect(judged(withFile((fs) => fs.dir(path, GATE, 0o700)), deployment({ enforce: { ...enforceFixture(), paths: [path] } }))).toEqual({ owner: 'pass', mode: 'pass' });
   });
 });
 

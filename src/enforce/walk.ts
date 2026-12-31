@@ -5,7 +5,8 @@
  * Every path is walked as the kernel resolves it: each component as given is `lstat`ed from `/` down, a `..` goes to
  * the parent of where the walk physically is, and a symbolic link is followed one hop at a time (`readlink`, at most
  * 40 hops), each hop's target walked the same way. A directory passed through is a component: root's (or, among a
- * private path's parents, the gate user's) and not writable by group or others, the sticky `/tmp` included. A link
+ * private path's parents, the gate user's) and not writable by group or others, the sticky `/tmp` included; only above a
+ * secret's file may it be a sticky directory of root's in memory, such as `/dev/shm` ({@link PrivatePath.secret}). A link
  * met on the way is judged by its owner and by its parent, a component already judged; its own mode bits never are
  * (Linux shows every link as 0777). So `/bin`, a root-owned 0777 link in the root-owned `/`, passes, as do macOS's
  * `/var` and `/tmp`.
@@ -98,11 +99,19 @@ export interface PrivatePath {
   /**
    * `leaf`: the path itself. `tree`: a directory, mode 0700, and every existing entry below it (no links, files
    * without group or other bits, directories 0700): the journal directory, a reference file sink's directory. `acl`:
-   * only its macOS ACLs (the key file: the rest is its provider's to check).
+   * only its macOS ACLs, and `regularFile` (the key file: the rest is its provider's to check).
    */
   readonly kind: 'leaf' | 'tree' | 'acl';
   /** It may not exist yet: then its parent, a component, is what is judged (the journal directory before creation). */
   readonly mayBeMissing?: boolean;
+  /**
+   * A key's or credential's file, or its directory. A directory **above** it may be writable by others when it is
+   * root's, in memory and sticky: there only an entry's owner or root can rename or remove the entry, and each entry on
+   * the way is root's or the gate user's (`owner`). The path itself is judged like any other private path.
+   */
+  readonly secret?: boolean;
+  /** The path must be a regular file, as its reader wants. A link is judged as for any other private path. */
+  readonly regularFile?: boolean;
   /** The missing upstream argument this entry is judged for; it changes a failure's text, never a verdict. */
   readonly missingArgument?: MissingArgument;
 }
@@ -146,6 +155,8 @@ export interface JudgeOptions {
   readonly platform: string;
   /** Linux only: WSL's marks found (or unreadable, judged as WSL), so each path's file system is judged. */
   readonly wsl: boolean | 'unreadable';
+  /** Whether the system says that this directory is in memory (asked for {@link PrivatePath.secret}). Left out: none is. */
+  readonly inMemory?: (dir: string) => boolean;
 }
 
 /** A failure both checks share. */
@@ -525,6 +536,8 @@ class PathJudge {
   private entries = 0;
   /** What a finding made now adds: the missing argument the entry being judged is for, else nothing. */
   private found: ForArgument = NO_ARGUMENT;
+  /** Whether the entry being judged is a secret's file or its directory. */
+  private secret = false;
 
   constructor(
     private readonly subject: PathSubject,
@@ -541,8 +554,10 @@ class PathJudge {
       }
       for (const entry of sets.private) {
         this.found = foundFor(entry);
+        this.secret = entry.secret === true;
         this.privatePath(entry);
       }
+      this.secret = false;
       const trees: string[] = [];
       for (const entry of sets.trusted) {
         this.found = foundFor(entry);
@@ -651,15 +666,23 @@ class PathJudge {
 
   /**
    * A directory passed through (the resolver has seen it is one): root's, or among a private path's parents the gate
-   * user's; no group or other write.
+   * user's; no group or other write, but for {@link stickyAboveSecret}.
    */
   private component(path: string, role: Role, stat: PathStat): void {
     const key = `${role}:${path}`;
     if (this.judged.has(key)) return;
-    this.judged.add(key);
+    const writable = (stat.mode & 0o022) !== 0;
+    const excepted = writable && this.stickyAboveSecret(path, stat);
+    // An exception holds for this entry only: a path that is no secret has the directory judged again.
+    if (!excepted) this.judged.add(key);
     if (!this.allowedOwner(stat.uid, role)) this.failOwner({ kind: 'component', path, uid: stat.uid, ...this.found });
-    if ((stat.mode & 0o022) !== 0) this.failMode({ kind: 'writable', path, ...this.found });
+    if (writable && !excepted) this.failMode({ kind: 'writable', path, ...this.found });
     this.acl(path, stat, 'write');
+  }
+
+  /** The one directory others may write: above a secret's file, root's, sticky and in memory ({@link PrivatePath.secret}). */
+  private stickyAboveSecret(path: string, stat: PathStat): boolean {
+    return this.secret && stat.uid === 0 && (stat.mode & 0o1000) !== 0 && this.options.inMemory?.(path) === true;
   }
 
   /** A link on the way: judged by its owner (its parent was judged as a component); its own mode bits never are. */
@@ -692,14 +715,22 @@ class PathJudge {
     });
   }
 
+  /** Whether `given` leads to a regular file and can be opened (not with a slash or `/.` behind it); else `owner` fails. */
+  private regularFile(given: string, stat: PathStat): boolean {
+    if (stat.type === 'file' && !/\/\.?$/.test(given)) return true;
+    this.failOwner({ kind: 'unexaminable', path: given, code: 'not a regular file' });
+    return false;
+  }
+
   // -- the private set
 
   private privatePath(entry: PrivatePath): void {
     const resolved = this.resolve(entry.path, 'private', 'stop');
     // Created since the `upstream` check looked: what is found from here is about the path itself, not its directory.
     if (resolved.kind !== 'missing') this.found = NO_ARGUMENT;
+    if (entry.regularFile === true && resolved.kind === 'found') this.regularFile(entry.path, resolved.stat);
     if (entry.kind === 'acl') {
-      // The key file: its type, owner and mode are its provider's, which refuses a link or a missing file itself.
+      // The key file: its owner and mode are its provider's, which refuses a link or a missing file itself.
       if (resolved.kind === 'found' && resolved.stat.type === 'file') this.acl(resolved.physical, resolved.stat, 'private');
       return;
     }
@@ -766,11 +797,7 @@ class PathJudge {
       this.failBoth({ kind: 'unexaminable', path: resolved.physical, code: 'ENOENT' });
     }
     this.counted.add(resolved.physical);
-    // With a slash or `/.` behind it, a file's path can't be opened.
-    if (entry.regularFile === true && (resolved.stat.type !== 'file' || /\/\.?$/.test(entry.path))) {
-      this.failOwner({ kind: 'unexaminable', path: entry.path, code: 'not a regular file' });
-      return;
-    }
+    if (entry.regularFile === true && !this.regularFile(entry.path, resolved.stat)) return;
     this.trustedObject(resolved.physical, resolved.stat);
     if (entry.kind === 'tree' && resolved.stat.type === 'directory') trees.push(resolved.physical);
     else this.trustedLeaves.push(resolved.physical);

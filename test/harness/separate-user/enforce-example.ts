@@ -52,6 +52,7 @@ import { canonicalise, checkDelivery, checkHoldArgHashes, parseLedger } from '..
 import type { ExpectedDelivery } from '../../../examples/e2e/ledger.js';
 import { LARGE_REFUND, LOOKUP, SMALL_REFUND, UNPLANNED_REFUND, agentOwnKeys } from '../../../examples/e2e/requests.js';
 import { HEALTHY_IO_SOURCE } from '../../support/enforce.js';
+import { checkDevShm } from './dev-shm.js';
 import { TOOL_URL, stageTool, toolLayoutOf, KEYS_DIR } from './tool-layout.js';
 
 // ─── Settings ──────────────────────────────────────────────────────────────────
@@ -846,7 +847,7 @@ export function setProfile(ctx: Ctx, profile: 'flow' | 'perl' | 'tool'): void {
   writeFileSync(file, `${JSON.stringify(deployment, null, 2)}\n`);
 }
 
-/** `installed`: the layout through `mcpack enforce check`, the launcher's refusal of arguments, and the grant's limits. */
+/** `installed`: the layout through `mcpack enforce check`, credential files below `/dev/shm`, the launcher's refusal of arguments, and the grant's limits. */
 async function legInstalled(ctx: Ctx): Promise<void> {
   const { layout } = ctx;
   const args = [
@@ -884,6 +885,7 @@ async function legInstalled(ctx: Ctx): Promise<void> {
       `exit ${String(run.status)}: ${JSON.stringify(checks)} ${run.stderr}`,
     );
     note('installed', `the same command's other checks on this runner: ${checks.map((entry) => `${entry.id} ${entry.status}`).join('; ')} (sudo: ${of('sudo').detail || 'no detail'})`);
+    checkDevShm(ctx, installed, { asAccount, check });
   }
 
   // The launcher refuses any argument (exit 64), whoever runs it.

@@ -193,15 +193,15 @@ Commands:
       exist. POSIX only.
   enforce check [--gate-user <name|uid>] [--policy-root <dir>] [--journal <dir>] [--keys <file>]
                 [--manifest <file>] [--wrapper <file>] [--service-file <file>] [--script <file>]
-                [--upstream-code <p>]... [--path <p>]... [--ca <file>]... [--json]
+                [--upstream-code <p>]... [--path <p>]... [--secret <file>]... [--ca <file>]... [--json]
       A dry run, before the first start, of the checks on accounts and files
       that enforce mode makes at startup: root, privileges, owner, mode,
-      secrets (for the file --keys names, which must be in memory), sudo and
-      wsl, for the user running it (which must not be root) or, with
-      --gate-user, that account. It prints every check, and a check it can't
-      run (ancestor_user, launcher, upstream, developer_approver, declaration)
-      as "not run here". A clean exit is not a verification of the
-      deployment: the gate runs all twelve at its own startup.
+      secrets (for the files --keys and --secret name, which must be in
+      memory), sudo and wsl, for the user running it (which must not be root)
+      or, with --gate-user, that account. It prints every check, and a check
+      it can't run (ancestor_user, launcher, upstream, developer_approver,
+      declaration) as "not run here". A clean exit is not a verification of
+      the deployment: the gate runs all twelve at its own startup.
 
 Options:
   --json        verify, manifest check, manifest pins, keys init, enforce check: print JSON
@@ -240,6 +240,10 @@ Options:
                 enforce check: paths that must be root's (the script's code
                 tree and each --upstream-code root included); repeat --path
                 and --upstream-code for each
+  --secret <file>
+                enforce check: a credential file (secretFiles, secretHeaders),
+                which must be this user's, private and in memory; repeat it
+                for each (a file named twice is judged once)
   --ca <file>   enforce check: a remote upstream's CA file (caFile), which
                 must be root's, a regular file and not a link; repeat it
                 for each (a file named twice is judged once).
@@ -361,6 +365,7 @@ const OPTIONS = {
   script: { type: 'string' },
   'upstream-code': { type: 'string', multiple: true },
   path: { type: 'string', multiple: true },
+  secret: { type: 'string', multiple: true },
   ca: { type: 'string', multiple: true },
   help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean' },
@@ -374,8 +379,8 @@ type Values = {
       : boolean;
 };
 
-/** The options that may be given more than once (`--env`, `--secret-header` and `--header` of `manifest pins`; `--upstream-code`, `--path` and `--ca` of `enforce check`; `manifest pins` takes one `--ca`). */
-const REPEATABLE: ReadonlySet<keyof typeof OPTIONS> = new Set(['env', 'secret-header', 'header', 'upstream-code', 'path', 'ca']);
+/** The options that may be given more than once (`--env`, `--secret-header` and `--header` of `manifest pins`; `--upstream-code`, `--path`, `--secret` and `--ca` of `enforce check`; `manifest pins` takes one `--ca`). */
+const REPEATABLE: ReadonlySet<keyof typeof OPTIONS> = new Set(['env', 'secret-header', 'header', 'upstream-code', 'path', 'secret', 'ca']);
 
 /** What every command gets: where to print, the file operations, the clock. */
 interface Ctx {
@@ -453,6 +458,7 @@ const COMMANDS: ReadonlyMap<string, CommandSpec> = new Map<string, CommandSpec>(
         'script',
         'upstream-code',
         'path',
+        'secret',
         'ca',
         'json',
       ],
@@ -701,6 +707,7 @@ async function enforceCheck(values: Values, ctx: Ctx): Promise<number> {
     ...(values.script === undefined ? {} : { script: values.script }),
     ...(values['upstream-code'] === undefined ? {} : { upstreamCode: values['upstream-code'] }),
     ...(values.path === undefined ? {} : { path: values.path }),
+    ...(values.secret === undefined ? {} : { secret: values.secret }),
     ...(values.ca === undefined ? {} : { ca: values.ca }),
   };
   const outcome = runEnforceCheckCommand(args, ctx.io.checkReads);
