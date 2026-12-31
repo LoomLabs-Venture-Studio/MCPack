@@ -30,6 +30,7 @@ import { degraded, enforceFixture, HEALTHY_IO, PROXY_FIXTURES } from './support/
 import { startHttpsUpstream } from './support/https-upstream.js';
 import type { Fault, Message } from './support/https-upstream.js';
 import { createStdioPair } from './support/line-transport.js';
+import { memoryKeys } from './support/memory-keys.js';
 
 // The bytes of every credential file that was read, to see that they were zeroed.
 const reads = vi.hoisted(() => [] as { readonly path: string; readonly bytes: Uint8Array }[]);
@@ -518,7 +519,7 @@ describe('GW-C1: each server gets its own values only', () => {
 // ─── GW-N6, GW-M1, the calls ───────────────────────────────────────────────────
 
 const ring = () => ({ active: { id: `k-${randomBytes(4).toString('hex')}`, key: randomBytes(32) } });
-const KEYS = { request: ring(), requestState: ring(), content: ring(), webhook: ring(), principal: ring() };
+const KEYS = memoryKeys({ request: ring(), requestState: ring(), content: ring(), webhook: ring(), principal: ring() });
 /** Every call is held. */
 const RULE = { needsPlan: false, effect: 'write', measure: { arg: '/n', unit: 'cents' }, hold: { approvalThreshold: 0, when: [{ id: 'always', arg: '/n', op: 'gt', value: 0 }], approverRole: 'finance' }, sideEffects: 'retryable', handlerTimeoutMs: 60_000 };
 const RULEBOOK = { version: 1, planApproverRole: 'finance', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 86_400 } } };

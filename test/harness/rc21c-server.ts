@@ -92,11 +92,11 @@ async function runGate({ mode, dir, agent, person, fault }: GateOptions): Promis
   const paths = rootPaths(dir, mode);
   makeRoot(dir, paths, MARKER);
   const journal = fault === 'separate-journals' && agent === 'b' ? `${paths.journal}-b` : paths.journal;
-  const [{ createProxyBackend, readUpstreams }, { PROXY_CONFIG_KEYS, assemble, servingSurface, startAssembled }, { fileKeyProvider }, { KEY_PURPOSES }, { loadManifest, manifestToolEntry }, { createStaticPrincipal }, { tokenApprover }, { HEALTHY_IO, enforceFixture }] =
+  const [{ createProxyBackend, readUpstreams }, { PROXY_CONFIG_KEYS, assemble, servingSurface, startAssembled }, { keyFileKeys }, { KEY_PURPOSES }, { loadManifest, manifestToolEntry }, { createStaticPrincipal }, { tokenApprover }, { HEALTHY_IO, enforceFixture }] =
     await Promise.all([
       import('../../src/proxy.js'),
       import('../../src/serve.js'),
-      import('../../src/keys/file-provider.js'),
+      import('../support/memory-keys.js'),
       import('../../src/keys/provider.js'),
       import('../../src/manifest/manifest.js'),
       import('../../src/identity/static.js'),
@@ -135,7 +135,7 @@ async function runGate({ mode, dir, agent, person, fault }: GateOptions): Promis
   const upstreamArgs = ['--no-warnings', UPSTREAM, '--upstream', `--log=${paths.upstreamLog}`, ...(fault === 'no-label' ? ['--spare'] : [])];
   const base = {
     roles: { [AGENT_ROLE]: { tools: tools.map((tool) => `${UPSTREAM_ID}.${tool.name}`) }, [APPROVER_ROLE]: { tools: [] } },
-    keys: fileKeyProvider({ path: paths.keys }),
+    keys: keyFileKeys(paths.keys),
     manifest: { file: paths.manifest, hash: loadManifest(paths.manifest).hash },
     journal: { dir: journal },
     holdPrompt: 'none' as const,

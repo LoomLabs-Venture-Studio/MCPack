@@ -29,6 +29,7 @@ import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { startProxy } from '../src/proxy.js';
 import type { EnforceConfig, MCPackProxyConfig, ToolDefinition } from '../src/types.js';
 import { HEALTHY_IO, PROXY_FIXTURES, enforceFixture } from './support/enforce.js';
+import { memoryKeys } from './support/memory-keys.js';
 
 /** At least 30 s for a test that starts a process (project rule). */
 const SPAWN_TIMEOUT = 30_000;
@@ -1959,7 +1960,7 @@ describe('EN-13c-7: a proxy start with a declared program (board decision of 202
     const config = (declaredPrograms: Declared[] | undefined): MCPackProxyConfig => ({
       roles: { agent: { tools: ['billing.echo', 'billing.env_report', 'billing.die', 'billing.issue_refund'] }, lead: { tools: ['billing.note'] } },
       defaultRole: 'agent',
-      keys: { request: key('req-1'), requestState: key('rs-1'), content: key('ct-1'), webhook: key('wh-1'), principal: key('pr-1') },
+      keys: memoryKeys({ request: key('req-1'), requestState: key('rs-1'), content: key('ct-1'), webhook: key('wh-1'), principal: key('pr-1') }),
       manifest: { file: manifest, hash: loadManifest(manifest).hash },
       journal: { dir: journal, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
       enforce: { ...enforceFixture(), ...(declaredPrograms === undefined ? {} : { declaredPrograms }) },

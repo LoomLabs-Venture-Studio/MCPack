@@ -30,6 +30,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { HEALTHY_IO_SOURCE } from './enforce.js';
+import { MEMORY_KEYS_SOURCE } from './memory-keys.js';
 import { completeLines } from './complete-lines.js';
 
 /** The repository's built package. */
@@ -131,7 +132,7 @@ const assembled = assemble(
   {
     roles: { agent: { tools: '*' }, approver: { tools: '*' } },
     defaultRole: 'agent',
-    keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') },
+    keys: ${MEMORY_KEYS_SOURCE}({ request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') }),
     manifest: { file: cfg.manifestFile, hash: loadManifest(cfg.manifestFile).hash },
     journal: { dir: cfg.journalDir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
     roleMapping: [{ when: { issuer: approverIssuer, subject: 'separate-approver' }, role: 'approver' }],

@@ -15,6 +15,7 @@ import type { EnforceCheckId } from '../../src/enforce/check.js';
 import type { EnforceIo, EnforceUser, EnforceUserRead } from '../../src/enforce/io.js';
 import { assemble } from '../../src/serve.js';
 import type { EnforceConfig, MCPackConfig } from '../../src/types.js';
+import { inMemory } from './memory-keys.js';
 
 /**
  * The fixture accounts (contracts draft §1.11's names): the gate's user, the agent and an administrator in
@@ -176,7 +177,8 @@ export function enforceFixture(): EnforceConfig {
 
 /**
  * The configuration with a valid `config.enforce` (kept when the test gave its own), and `assemble`'s input with
- * the seam: `assemble(...enforcing(config, input))`.
+ * the seam: `assemble(...enforcing(config, input))`. Key fields in `config.keys` are given through the tests' own
+ * provider ({@link inMemory}); a test about the fields themselves gives them to `assemble` without this helper.
  */
 export function enforcing<C extends object, I extends object = object>(
   config: C,
@@ -194,7 +196,11 @@ export function enforcing<C extends object, I extends object = object>(
     }
   }
   return [
-    { ...config, enforce: given ?? enforceFixture() },
+    {
+      ...config,
+      ...('keys' in config ? { keys: inMemory(config.keys) } : {}),
+      enforce: given ?? enforceFixture(),
+    },
     // A test of a check's own refusals gives its seam (21A-12b); the rest enforce through the healthy one.
     { ...(input ?? ({} as I)), enforceIo: (input as { enforceIo?: EnforceIo } | undefined)?.enforceIo ?? HEALTHY_IO },
   ];

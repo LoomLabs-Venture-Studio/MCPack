@@ -25,6 +25,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { JournalProcess } from '../support/journal-process.js';
 import { HEALTHY_IO_SOURCE } from '../support/enforce.js';
+import { MEMORY_KEYS_SOURCE } from '../support/memory-keys.js';
 import { completeLines } from '../support/complete-lines.js';
 
 const DIST = fileURLToPath(new URL('../../dist/', import.meta.url));
@@ -83,7 +84,7 @@ const assembled = assemble(
   {
     roles: { agent: { tools: '*' } },
     defaultRole: 'agent',
-    keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') },
+    keys: ${MEMORY_KEYS_SOURCE}({ request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') }),
     manifest: { file: cfg.manifestFile, hash: loadManifest(cfg.manifestFile).hash },
     journal: { dir: cfg.journalDir, fsyncProbe: 'off' },
     // 21A-17a: this child enforces, through the internal seam (watch no longer reserves usage); no public option does this.

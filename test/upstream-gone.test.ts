@@ -30,6 +30,7 @@ import { textOf } from './support/counting-upstream.js';
 import { enforceFixture, HEALTHY_IO } from './support/enforce.js';
 import { testPrincipal } from './support/gate-harness.js';
 import { createStdioPair } from './support/line-transport.js';
+import { memoryKeys } from './support/memory-keys.js';
 
 const FIXTURE = fileURLToPath(new URL('./support/leaving-upstream.mjs', import.meta.url));
 const TIMEOUT = 60_000;
@@ -93,7 +94,7 @@ const key = () => ({ active: { id: `k-${randomBytes(4).toString('hex')}`, key: r
 const ENFORCED = {
   enforce: enforceFixture(),
   roleMapping: (principal: { subject: string }) => ({ 'person-b': 'finance', 'person-o': 'ops' })[principal.subject],
-  keys: { request: key(), requestState: key(), content: key(), webhook: key(), principal: key() },
+  keys: memoryKeys({ request: key(), requestState: key(), content: key(), webhook: key(), principal: key() }),
   rulebook: {
     version: 1,
     planApproverRole: 'finance',

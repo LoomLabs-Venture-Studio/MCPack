@@ -30,6 +30,7 @@ import { startHttpsUpstream } from './support/https-upstream.js';
 import { createStdioPair } from './support/line-transport.js';
 import { separateApprover, separateApproverMapping } from './support/separate-approver.js';
 import { certificates } from './support/upstream-http-kit.js';
+import { memoryKeys } from './support/memory-keys.js';
 
 const FIXTURE = fileURLToPath(new URL('./support/proxy-upstream.mjs', import.meta.url));
 /** Spawned-process tests: generous, for slow CI runners. */
@@ -97,7 +98,7 @@ async function connect(surface: MCPackServer) {
 }
 
 const ring = (id: string) => ({ active: { id, key: new Uint8Array(32).fill(id.charCodeAt(0)) }, retired: [] });
-const KEYS = { request: ring('r1'), requestState: ring('s1'), content: ring('c1'), webhook: ring('w1'), principal: ring('p1') };
+const KEYS = memoryKeys({ request: ring('r1'), requestState: ring('s1'), content: ring('c1'), webhook: ring('w1'), principal: ring('p1') });
 
 const start = (server: ToolServer, config: object = { allowAll: true }, internal: Parameters<typeof startProxy>[1] = {}) =>
   startProxy({ ...config, upstreams: [server.entry] } as unknown as MCPackProxyConfig, internal);
