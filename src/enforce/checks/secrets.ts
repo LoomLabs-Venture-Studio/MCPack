@@ -3,8 +3,8 @@
  * plain text on a disk. It reads no secret: it asks which file system each named file is on, and compares names.
  *
  * What it judges: `config.keys` (a key file's path; keys written as fields, or given through `configKeyProvider`, are in
- * the configuration, so on the disk), each `secretFiles` and `secretHeaders` file, and the names in
- * `config.enforce.launcher.env`, whose values are in the launcher in plain text.
+ * the configuration, so on the disk), each `secretFiles` and `secretHeaders` file, each file `mcpack enforce check
+ * --secret` names, and the names in `config.enforce.launcher.env`, whose values are in the launcher in plain text.
  *
  * It is never `pass` for a deployment that has a key or credential: MCPack sees that the system reports a memory file
  * system, not where the file came from, and it doesn't see what a `KeyProvider` reads. The operator's statement
@@ -30,6 +30,7 @@ export const SECRETS_DETAIL = Object.freeze({
     `config.enforce.launcher.env names ${name}, which looks like a credential, in plain text in the launcher: ` +
     "give a tool server's in secretFiles, and your own through a KeyProvider",
   secretFile: (id: string, what: string, path: string) => `upstream ${JSON.stringify(id)}: the secret file ${what} (${showPath(path)}) ${ON_DISK}`,
+  namedFile: (path: string) => `the secret file ${showPath(path)} ${ON_DISK}`,
   missing: (path: string) => `${showPath(path)} isn't there: a file in memory is gone after a restart, so put it back first`,
   declared:
     'MCPack sees only that the system reports a memory file system, or that config.keys is a KeyProvider of your own, not where a key or credential comes from; ' +
@@ -106,7 +107,7 @@ export function secretsCheck(input: EnforceCheckInput, io: StorageIo & PathCheck
   } else if (keys !== undefined && (!isProvider(keys) || isConfigKeyProvider(keys))) {
     found.push(SECRETS_DETAIL.keysInConfig);
   }
-  files.push(...credentialFiles(config));
+  files.push(...credentialFiles(config), ...(input.extraSecrets ?? []).map((path) => ({ path, onDisk: SECRETS_DETAIL.namedFile(path) })));
   for (const { path, onDisk } of files) {
     const storage = judge(path, io);
     if (storage === 'disk') found.push(onDisk);

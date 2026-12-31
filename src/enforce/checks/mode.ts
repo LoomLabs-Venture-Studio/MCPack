@@ -1,9 +1,10 @@
 /**
  * The `mode` check (21A-12a; contracts draft §1.4 row `mode`, §1.6). Private paths `mode & 0o077 === 0` (directories
  * in a private tree exactly 0700); trusted paths and every component that isn't a link `mode & 0o022 === 0`, the
- * sticky `/tmp` included; on macOS no ACL allow entry on a private path, and none giving a write-class right on a
- * trusted path or a component. A link's own mode bits are never judged. An ACL that can't be listed, and anything
- * that can't be examined, fail.
+ * sticky `/tmp` included, but for a sticky directory of root's in memory above a secret's file (`src/enforce/walk.ts`);
+ * on macOS no ACL allow entry on a private path, and none giving a write-class right on a trusted path or a
+ * component. A link's own mode bits are never judged. An ACL that can't be listed, and anything that can't be examined,
+ * fail.
  *
  * @since v2.0 (Phase 21)
  */

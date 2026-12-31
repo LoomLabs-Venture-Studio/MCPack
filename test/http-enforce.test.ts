@@ -188,7 +188,7 @@ describe('HU-E1: the upstream check and the files', () => {
     const upstream = entry(URL_, { secretHeaders: { Authorization: { file: '/srv/a/one' }, 'X-Two': { file: '/srv/b/two', scheme: 'Token' } }, caFile: '/opt/ca.pem' });
     const sets = (config: object) => gatePathSets({ config: config as never, enforce: undefined, gate: { platform: 'linux', wsl: false, uid: 0, execPath: '/n', cwd: '/', packageDir: '/p' } });
     const [without, withIt] = [sets({}), sets({ upstreams: [upstream] })];
-    expect(withIt.private.slice(without.private.length)).toEqual(['/srv/a', '/srv/a/one', '/srv/b', '/srv/b/two'].map((path) => ({ path, kind: 'leaf' })));
+    expect(withIt.private.slice(without.private.length)).toEqual(['/srv/a', '/srv/a/one', '/srv/b', '/srv/b/two'].map((path) => ({ path, kind: 'leaf', secret: true })));
     expect(withIt.trusted.slice(without.trusted.length)).toEqual([{ path: '/opt/ca.pem', kind: 'leaf', regularFile: true }]);
   });
 
@@ -237,7 +237,7 @@ describe('HU-E1: the upstream check and the files', () => {
     const run = async (io: EnforceIo) => {
       let out = '';
       const sink = { write: (text: string) => ((out += text), true) };
-      const args = ['enforce', 'check', '--path', '/srv/private/token', '--path', '/srv/private', '--ca', '/opt/ca/ca.pem'];
+      const args = ['enforce', 'check', '--secret', '/srv/private/token', '--ca', '/opt/ca/ca.pem'];
       const code = await runMcpackCli(args, { stdout: sink, stderr: sink, checkReads: io } as never);
       return { code, out };
     };

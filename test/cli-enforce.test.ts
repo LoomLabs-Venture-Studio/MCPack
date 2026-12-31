@@ -86,7 +86,7 @@ describe('EC-1: what it prints, and the exit code of a clean run', () => {
     expect(line(r, 'mode')).toBe('mode pass');
     expect(line(r, 'sudo')).toBe('sudo pass');
     expect(line(r, 'wsl')).toBe('wsl pass');
-    expect(line(r, 'secrets')).toBe('secrets not run here: it judges the key file, and --keys names none');
+    expect(line(r, 'secrets')).toBe('secrets not run here: it judges key and credential files, and neither --keys nor --secret names one');
     for (const id of ['ancestor_user', 'launcher', 'upstream', 'developer_approver', 'declaration']) {
       expect(line(r, id)).toMatch(new RegExp(`^${id} not run here: `));
     }
@@ -329,6 +329,56 @@ describe('EC-4: the paths the flags give (§1.8): trusted ones root\'s, private 
     expect(pins.err).toContain('--ca is given more than once');
   });
 
+  describe('--secret, once for each credential file: private, and in memory', () => {
+    const [A, B] = ['/dev/shm/k/a', '/dev/shm/k/b'];
+    /** `/dev/shm` as root's sticky directory in memory with this user's directory in it, and `/srv/private` on a disk. */
+    const shm = (over: Partial<EnforceIo> = {}): EnforceIo => {
+      const base = seam();
+      return {
+        ...base,
+        lstat: (p) =>
+          p === '/dev/shm' ? { type: 'directory', uid: 0, mode: 0o41777 }
+          : p === '/dev/shm/k' || p === '/srv/private' ? { type: 'directory', uid: 1001, mode: 0o40700 }
+          : p.startsWith('/dev/shm/k/') ? { type: 'file', uid: 1001, mode: 0o100600 }
+          : base.lstat!(p),
+        fileSystem: (at) => (String(at).startsWith('/dev/shm') ? 0x01021994 : 0xef53),
+        ...over,
+      };
+    };
+    const onDisk = (path: string): string => `the secret file ${path} is on a disk in plain text: keep it only in memory`;
+
+    it('in memory under /dev/shm: owner and mode pass and secrets is declared, for another account too; the same file as --path fails', async () => {
+      const r = await run([...CHECK, '--secret', A, '--secret', B], shm());
+      expect(r.code).toBe(MCPACK_EXIT.ok);
+      expect([line(r, 'mode'), line(r, 'secrets').slice(0, 17)]).toEqual(['mode pass', 'secrets declared:']);
+      expect(line(r, 'owner')).toMatch(/^owner pass \(\d+ paths\)$/);
+      expect(lines(r).at(-1)).toContain('none of the 7 checks it ran failed');
+      const path = await run([...CHECK, '--secret', A, '--path', A], shm());
+      expect([path.code, line(path, 'mode')]).toEqual([MCPACK_EXIT.refused, 'mode fail (/dev/shm is writable by group or others)']);
+      const other = await run([...CHECK, '--gate-user', 'mcpack-gate', '--secret', A], shm({ groupNames: () => 'mcpack-gate\n' }));
+      expect(line(other, 'owner')).toBe('owner fail (/dev/shm/k belongs to user 1001, not user 1990)');
+    });
+
+    it('each file is judged: on a disk, or missing, it fails `secrets`; several findings are counted, and a file named twice is one', async () => {
+      const disk = ['/srv/private/a', '/srv/private/b'] as const;
+      const one = await run([...CHECK, '--secret', A, '--secret', disk[0]], shm());
+      expect([one.code, line(one, 'secrets'), line(one, 'mode')]).toEqual([MCPACK_EXIT.refused, `secrets fail (${onDisk(disk[0])})`, 'mode pass']);
+      const two = await run([...CHECK, '--secret', disk[0], '--secret', disk[1]], shm());
+      expect(line(two, 'secrets')).toBe(`secrets fail (${onDisk(disk[0])} (and 1 more))`);
+      const twice = await run([...CHECK, '--secret', disk[0], '--secret', '/srv//private/././a'], shm());
+      expect([line(twice, 'secrets'), line(twice, 'owner')]).toEqual([line(one, 'secrets'), line(await run([...CHECK, '--secret', disk[0]], shm()), 'owner')]);
+      const gone = await run([...CHECK, '--secret', A], shm({ fileSystem: () => ({ error: 'ENOENT' }) }));
+      expect(line(gone, 'secrets')).toBe(`secrets fail (${A} isn't there: a file in memory is gone after a restart, so put it back first)`);
+    });
+
+    it('a path is judged as given: a `..` behind a link, and a slash behind a file, aren\'t folded away', async () => {
+      const asked: (string | number)[] = [];
+      const reads = shm({ fileSystem: (at) => (asked.push(at), 0x01021994) });
+      await run([...CHECK, '--secret', '/dev/shm/l/../k/a', '--secret', '/dev/shm/k/a/'], reads);
+      expect(asked).toEqual(expect.arrayContaining(['/dev/shm/l/../k/a', '/dev/shm/k/a/']));
+    });
+  });
+
   it('a journal directory that doesn\'t exist yet is judged by its parent, as at the first start', async () => {
     const reads = seam();
     const missing: EnforceIo = { ...reads, lstat: (p) => (p === '/srv/private/journal' ? { error: 'ENOENT' } : reads.lstat!(p)) };
@@ -405,6 +455,8 @@ describe('EC-6: usage errors (2) refuse before anything is read', () => {
     [[...Array.from({ length: 65 }, (_, i) => ['--upstream-code', `/p${i}`]).flat()], '--upstream-code is given at most 64 times'],
     [[...Array.from({ length: 65 }, (_, i) => ['--ca', `/p${i}`]).flat()], '--ca is given at most 64 times'],
     [['--ca', '/a', '--ca', 'rel'], '--ca must be an absolute path'],
+    [[...Array.from({ length: 65 }, (_, i) => ['--secret', `/p${i}`]).flat()], '--secret is given at most 64 times'],
+    [['--secret', '/a', '--secret', 'rel'], '--secret must be an absolute path'],
   ];
   it.each(cases)('enforce check %j: %s', async (flags, message) => {
     const r = await run([...CHECK, ...flags], never);
@@ -421,7 +473,7 @@ describe('EC-6: usage errors (2) refuse before anything is read', () => {
   it('--help names the command and every flag, and the other commands still parse', async () => {
     const help = await run(['--help']);
     expect(help.out).toMatch(/enforce check \[--gate-user <name\|uid>\] \[--policy-root <dir>\]/);
-    for (const flag of ['--gate-user', '--policy-root', '--journal', '--keys', '--manifest', '--wrapper', '--service-file', '--script', '--upstream-code', '--path']) {
+    for (const flag of ['--gate-user', '--policy-root', '--journal', '--keys', '--manifest', '--wrapper', '--service-file', '--script', '--upstream-code', '--path', '--secret']) {
       expect(help.out).toContain(flag);
     }
     expect((await run(['enforce'])).err).toBe('mcpack: enforce needs a command: check (see mcpack --help)\n');
