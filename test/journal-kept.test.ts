@@ -123,6 +123,8 @@ async function drained(
   } finally {
     await drain.stop();
   }
+  // The position is committed `durable: false`: a compaction before its flush doesn't see it. A sink that died has none.
+  if (options.dies !== true) await store.flush();
   return { seqs: got.map((r) => r.evidenceSeq), ids: got.map((r) => r.decisionId), lines };
 }
 

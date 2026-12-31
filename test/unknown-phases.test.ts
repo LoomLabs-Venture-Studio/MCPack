@@ -319,7 +319,7 @@ function evidenceTexts(path: string): string[] {
 const linesIn = (dir: string): string[] =>
   readdirSync(dir).filter((name) => name.startsWith('evidence-')).sort().flatMap((name) => readFileSync(join(dir, name), 'utf8').split('\n').filter((line) => line !== ''));
 
-/** The gate's drain over `store`, into the file sink at `dir`, until the sink has everything. */
+/** The gate's drain over `store`, into the file sink at `dir`, until the sink has everything and the position saying so is on disk. */
 async function drainTo(store: FileStateStore, dir: string): Promise<void> {
   const sink = fileEvidenceSink({ dir });
   const buffer = new EvidenceBuffer({ limitBytes: 1e9, log: () => undefined });
@@ -329,6 +329,8 @@ async function drainTo(store: FileStateStore, dir: string): Promise<void> {
   await drain.start(position);
   await vi.waitFor(() => expect(drain.status().position.evidenceSeq).toBe(buffer.headEvidenceSeq), { timeout: 60_000 });
   await drain.stop();
+  // The position is committed `durable: false`: a compaction before its flush doesn't see it.
+  await store.flush();
   await sink.close();
 }
 
@@ -432,7 +434,7 @@ describe('UP-1: through every reader, byte for byte', () => {
     const store = await copyOf(h);
     const first = anchoredAt(JSON.parse(evidenceTexts(pathOf(h))[0]!) as Fields);
     expect(await store.commit({ put: { k: 1 } })).toEqual({ ok: true });
-    await drainTo(store, join(h.root, 'evidence')); // nothing unsent, so the kept file goes at once
+    await drainTo(store, join(h.root, 'evidence')); // all of it sent, so compaction keeps no file
     expect(await store.compact(COMPACT)).toMatchObject({ done: true });
     expect(existsSync(join(h.dir, KEPT_FILE))).toBe(false);
     const { restatementSeq } = readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!;
