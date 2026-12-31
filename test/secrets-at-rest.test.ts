@@ -51,7 +51,9 @@ const inMemory = new Set<number>();
 const put = (dir: string, name: string, text: string): string => {
   const path = join(dir, name);
   writeFileSync(path, text, { mode: 0o600 });
+  // Linux gives a freed inode to the next file, so a file made elsewhere takes its number out.
   if (dir.startsWith(memory)) inMemory.add(statSync(path).ino);
+  else inMemory.delete(statSync(path).ino);
   return path;
 };
 const cleanups: (() => unknown)[] = [];
