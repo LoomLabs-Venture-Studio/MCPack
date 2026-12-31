@@ -149,6 +149,12 @@ export function withNodeFlags(fixture: string, knows: boolean = KNOWS_DISABLE_SI
   return fixture.replace('/usr/bin/node ', `/usr/bin/node ${DISABLE_SIGUSR1} `);
 }
 
+/** The fixture launcher with the line the reference launcher of the enforce page adds: no core dumps, the servers it starts included. */
+export function withNoCoreDumps(fixture: string): string {
+  if (fixture.split('\numask 077\n').length !== 2) throw new Error("enforce-example: the fixture launcher doesn't set umask 077 exactly once");
+  return fixture.replace('\numask 077\n', '\numask 077\nulimit -c 0\n');
+}
+
 /** The fixture launcher, its paths under `root` (unchanged when `root` is ''). Each path must be replaced exactly once. */
 export function launcherText(fixture: string, root: string): string {
   if (root === '') return fixture;
@@ -305,7 +311,7 @@ function stage(root: string, dry: boolean): void {
 
   // The reference launcher (§1.3).
   dir(dirname(layout.launcher), 0o755);
-  writeFileSync(layout.launcher, launcherText(withNodeFlags(readFileSync(FIXTURE_LAUNCHER, 'utf8')), at), { mode: 0o755 });
+  writeFileSync(layout.launcher, launcherText(withNodeFlags(withNoCoreDumps(readFileSync(FIXTURE_LAUNCHER, 'utf8'))), at), { mode: 0o755 });
   chmodSync(layout.launcher, 0o755);
   say(`the reference launcher: ${layout.launcher}`);
 

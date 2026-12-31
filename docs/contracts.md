@@ -2083,6 +2083,7 @@ MCPack writes operator lines to stderr, each starting `MCPack: `. Software shoul
 | An engine's output was cut (§3.3 rule 6) | `MCPack: risk engine "<name>@<version>" returned more than 16 rules or 16 scores; the extra ones were dropped (critical rules are kept). This is logged once per engine version.` |
 | A token's principal over the identity limits (§2.3) | `MCPack: a token from issuer "<issuer>" was refused: its principal is over MCPack's identity limits (…). …` (in full in §2.3) |
 | A principal from outside over the identity limits (§2.3) | `MCPack: <source> gave a principal over MCPack's identity limits; it was refused.`, where the source is `the identity resolver`, `a caller of handle.approvals` or `a caller of createGate` |
+| Swap or core dumps, at each start in enforce mode | `MCPack: warning: keys in memory could reach this machine's disk: <it has swap / the gate may leave a core dump>. See docs/enforce-mode.md.` |
 | A role that names a tool no tool server and no tool of your own has (proxy mode), once for each such role at each start | `MCPack: role "agent" lists names that no tool has: "work" (write "files.work"), "nope".` (with the full name to write when a server lists that bare name; after ten names, ` and 3 more`) |
 | `destroy()` given an invalid `timeoutMs` (§15.1) | `MCPack: destroy() was given an invalid timeoutMs; it used 5000 ms.` |
 | A step of the shutdown failed (§15.1) | `MCPack: at shutdown, <step> failed (<message>); the shutdown went on.` |

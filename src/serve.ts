@@ -36,6 +36,7 @@ import type { CommitResult, StateStore } from './state/store.js';
 import { assertStoreAllowed } from './state/test-only.js';
 import { CONFIG_MODE_REFUSAL, checkDeclaredUpstreams, givenStatements, modeOf, readEnforceConfig, stdioServers } from './enforce/config.js';
 import { runEnforceCheck } from './enforce/check.js';
+import { memoryLeakWarning } from './enforce/leaks.js';
 import { enforceSeamOf, judgeSocketDirectoryOf, rememberEnforceSeam } from './enforce/socket.js';
 import { loadInEnforceStart, readInEnforceStart } from './enforce/storage.js';
 import { enforceFailText, enforcePassLine, enforcementOf, watchLine } from './enforce/report.js';
@@ -537,6 +538,9 @@ function reportStartup(assembled: Assembled, sink: EvidenceSink | undefined): vo
   const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line));
   const alarm = tamperAlarmOf(sink);
   log(assembled.mode === 'enforce' ? enforcePassLine(results, alarm) : watchLine(results, alarm));
+  // Keys in memory can still reach a disk: a warning, never a refusal (draft §13.2).
+  const leaks = assembled.mode === 'enforce' ? memoryLeakWarning(enforceSeamOf(assembled.gate) ?? {}) : undefined;
+  if (leaks !== undefined) log(leaks);
 }
 
 /**

@@ -284,6 +284,7 @@ cat > "$WORK/mcpack-gate-launcher" <<EOF
 [ "\$#" -eq 0 ] || exit 64
 exec /usr/bin/env -i PATH=$NODE_DIR/bin:/usr/bin:/bin HOME=$GATE_HOME /bin/sh -c '
 umask 077
+ulimit -c 0
 cd $GATE_HOME || exit 1
 exec /usr/bin/env -u OLDPWD -u PWD -u SHLVL $NODE --disable-sigusr1 $GATE_DIR/gate.mjs'
 EOF

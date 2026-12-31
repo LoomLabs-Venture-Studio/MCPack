@@ -15,11 +15,12 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { CHECK_IDS, runEnforceCheck } from '../src/enforce/check.js';
 import type { EnforceCheckResult, EnforceCheckStatus } from '../src/enforce/check.js';
-import { FAILING_READS, HEALTHY_IO, degraded, enforceFixture } from './support/enforce.js';
+import { FAILING_READS, HEALTHY_IO, degrade, degraded, enforceFixture } from './support/enforce.js';
 import { inMemory } from './support/memory-keys.js';
 import type { EnforceIo } from '../src/enforce/io.js';
 import { enforceFailText, enforcePassLine, enforcementOf, neutralise, watchLine } from '../src/enforce/report.js';
 import { readEnforceConfig } from '../src/enforce/config.js';
+import { memoryLeakWarning } from '../src/enforce/leaks.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
@@ -208,7 +209,7 @@ async function start(
   };
   const assembled =
     how === 'enforce'
-      ? assembleEnforcing(config, input)
+      ? assembleEnforcing(config, over.io === undefined ? input : { ...input, enforceIo: over.io })
       : how === 'watch-seam'
         ? assemble(config, { ...input, enforceIo: over.io ?? HEALTHY_IO })
         : how === 'watch'
@@ -230,6 +231,60 @@ async function start(
 }
 
 const ALL_PASS = /^MCPack: enforce mode: the separate-OS-user check passed: root pass; privileges pass; ancestor_user pass; owner pass \(\d+ paths?\); mode pass; secrets declared; launcher pass; upstream pass; sudo pass; wsl pass; developer_approver pass; declaration pass\. Tamper alarm: /;
+
+const SWAPS_HEADER = 'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n';
+const coreLimit = (soft: string): string =>
+  `Limit                     Soft Limit           Hard Limit           Units     \nMax stack size            8388608              unlimited            bytes     \nMax core file size        ${soft.padEnd(21)}unlimited            bytes     \n`;
+const NO_SWAP = SWAPS_HEADER;
+const SWAP = `${SWAPS_HEADER}/swapfile                               file\t\t4194300\t\t0\t\t-2\n`;
+
+/** The healthy seam whose `/proc/swaps` and `/proc/self/limits` answer as given (undefined: not there). */
+const machine = (swaps: string | undefined, limits: string | undefined): EnforceIo =>
+  degrade({
+    readTextFile: (path: string) => {
+      const text = path === '/proc/swaps' ? swaps : path === '/proc/self/limits' ? limits : undefined;
+      return text === undefined ? 'missing' : { text };
+    },
+  });
+
+const warning = (reason: string): string => `MCPack: warning: keys in memory could reach this machine's disk: ${reason}. See docs/enforce-mode.md.`;
+
+describe('keys in memory could reach the disk: one warning at an enforce start (draft §13.2)', () => {
+  it.each([
+    ['swap', SWAP, coreLimit('0'), 'it has swap'],
+    ['core dumps', NO_SWAP, coreLimit('unlimited'), 'the gate may leave a core dump'],
+    ['a core limit in bytes', NO_SWAP, coreLimit('1024'), 'the gate may leave a core dump'],
+    ['both, in one line', SWAP, coreLimit('unlimited'), 'it has swap and the gate may leave a core dump'],
+    ['swap, the limits unreadable', SWAP, undefined, 'it has swap'],
+    ['core dumps, the swaps unreadable', undefined, coreLimit('unlimited'), 'the gate may leave a core dump'],
+  ])('%s: the start is not refused and says it once, after its own line', async (_name, swaps, limits, reason) => {
+    const s = await start('enforce', { io: machine(swaps, limits) });
+    expect(s.lines).toHaveLength(2);
+    expect(s.lines[0]).toMatch(/^MCPack: enforce mode: /);
+    expect(s.lines[1]).toBe(warning(reason));
+  });
+
+  it.each([
+    ['no swap and a core limit of 0', NO_SWAP, coreLimit('0')],
+    ['neither file readable', undefined, undefined],
+    ['text that is neither table', 'nonsense\nmore\n', 'Max core file size\n'],
+  ])('%s: no line', async (_name, swaps, limits) => {
+    const s = await start('enforce', { io: machine(swaps, limits) });
+    expect(s.lines).toHaveLength(1);
+  });
+
+  it('a watch start says nothing of it', async () => {
+    const s = await start('watch-seam', { io: machine(SWAP, coreLimit('unlimited')) });
+    expect(s.lines).toHaveLength(1);
+    expect(s.lines[0]).toMatch(/^MCPack: watch mode /);
+  });
+
+  it('not Linux: nothing is read', () => {
+    const read = vi.fn(() => ({ text: SWAP }));
+    expect(memoryLeakWarning({ platform: 'darwin', readTextFile: read })).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+  });
+});
 
 describe('21A-10 §1.6: a start reports once, to the operator log, and the metric and the record agree with it', () => {
   it('enforce, the reference file sink: one line, the alarm is local, metric and writer record say checked and nothing failed (T-J4 (vi))', async () => {

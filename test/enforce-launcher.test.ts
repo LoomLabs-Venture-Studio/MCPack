@@ -588,6 +588,46 @@ describe('LA: the reference launcher (§1.3)', () => {
     if (POSIX) expect(statSync(FIXTURE).mode & 0o111).toBe(0o111);
   });
 
+  it.skipIf(!POSIX || SHELLS.length === 0).each(SHELLS)(
+    'LA (%s): the launcher of the enforce page leaves no core dumps, to the gate and to the servers the gate starts',
+    (shell) => {
+      const page = /### The launcher[\s\S]*?```sh\n(#!\/bin\/sh[\s\S]*?)```/.exec(readFileSync(join(ROOT, 'docs/enforce-mode.md'), 'utf8'))![1]!;
+      const dir = realpathSync(tempDir('mcpack-la-core-'));
+      const probe = join(dir, 'gate.mjs');
+      // The gate's own limit, then that of a server it starts, and of that server's child.
+      writeFileSync(
+        probe,
+        "import { execFileSync } from 'node:child_process';\n" +
+          "const own = execFileSync('/bin/sh', ['-c', 'ulimit -c'], { encoding: 'utf8' }).trim();\n" +
+          "const server = execFileSync(process.execPath, ['-e', \"process.stdout.write(require('node:child_process').execFileSync('/bin/sh', ['-c', 'ulimit -c']))\"], { encoding: 'utf8' }).trim();\n" +
+          'process.stdout.write(JSON.stringify([own, server]));\n',
+      );
+      const run = (text: string): string[] => {
+        const script = join(dir, 'launcher');
+        writeFileSync(
+          script,
+          text
+            .replace('#!/bin/sh\n', `#!${shell}\n`)
+            .replace(' /bin/sh -c ', ` ${shell} -c `)
+            .replaceAll('/srv/mcpack-gate', dir)
+            .replace('/opt/mcpack-node/bin/node --disable-sigusr1', process.execPath)
+            .replace('/opt/mcpack-gate/gate.mjs', probe),
+        );
+        chmodSync(script, 0o755);
+        // A caller that allows core dumps: the soft limit raised as far as it goes.
+        const result = spawnSync(shell, ['-c', 'ulimit -S -c "$(ulimit -H -c)"; exec "$0"', script], { encoding: 'utf8', timeout: 60_000 });
+        expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' });
+        return JSON.parse(result.stdout) as string[];
+      };
+      expect(run(page)).toEqual(['0', '0']);
+      // The control: without the line the caller's limit reaches both, unless this machine allows no dump at all.
+      const hard = spawnSync(shell, ['-c', 'ulimit -H -c'], { encoding: 'utf8' }).stdout.trim();
+      expect(page).toContain('\nulimit -c 0\n');
+      if (hard !== '0') expect(run(page.replace('\nulimit -c 0\n', '\n'))).not.toContain('0');
+    },
+    120_000,
+  );
+
   /**
    * The fixture with only its paths moved to this machine: the fixed home, Node, the script, and the shell running it
    * (its `#!/bin/sh` and its inner `/bin/sh -c`). `env -i`, the `env -u` list and every other byte are the fixture's.
