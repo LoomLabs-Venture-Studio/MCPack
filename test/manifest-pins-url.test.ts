@@ -119,6 +119,20 @@ describe('HU-P1: the pins of a remote server', () => {
     expect(refused.stderr).not.toContain('MARKER');
   });
 
+  it('says the line once for two withheld messages of one run', async () => {
+    const note = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info', data: TOKEN } });
+    const upstream = await server({
+      'tools/list': ({ response, message }) =>
+        void response
+          .writeHead(200, { 'Content-Type': 'text/event-stream' })
+          .end(`data: ${note}\n\ndata: ${note}\n\ndata: ${answer(message, { tools: DEFINITIONS })}\n\n`),
+    });
+    const run = await pins(upstream.url, '--bearer', token);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    expect(run.stderr.split(WITHHELD_CREDENTIAL)).toHaveLength(2);
+    expect(run.stdout + run.stderr).not.toContain(TOKEN);
+  });
+
   it('prints what the stdio form prints for the same tools, sends each header, and ends its session', async () => {
     const upstream = await server({
       initialize: ({ response, answer: text }) => void response.writeHead(200, { 'Mcp-Session-Id': 'session-0123456789' }).end(text),
