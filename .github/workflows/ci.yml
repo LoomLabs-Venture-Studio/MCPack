@@ -503,6 +503,20 @@ jobs:
       - name: The end-to-end example
         run: npm run example:e2e
 
+      - name: The gateway example (several tool sources behind one gate; examples/gateway)
+        run: npm run example:gateway
+
+      - name: 'Self-test: MCPACK_E2E_FAULT=gateway-read-late fails the gateway example (exit 1)'
+        run: |
+          log="$(mktemp)"
+          code=0
+          MCPACK_E2E_FAULT=gateway-read-late npm run example:gateway > "$log" 2>&1 || code=$?
+          cat "$log"
+          echo "MCPACK_E2E_FAULT=gateway-read-late: exit $code"
+          test "$code" -eq 1
+          grep -qF 'FAIL  auditor   the same email after the read in crm' "$log"
+          grep -qF '"rulesFired":[]' "$log"
+
       - name: 'Self-test: MCPACK_E2E_FAULT=deliver-twice fails the run (exit 1)'
         run: |
           log="$(mktemp)"

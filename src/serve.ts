@@ -31,7 +31,7 @@ import {
   staticConfigFromDefaultRole,
   validateStaticConfig,
 } from './identity/static.js';
-import { describeValue, snapshotRoleConfig } from './roles.js';
+import { describeValue, expandServerEntries, snapshotRoleConfig } from './roles.js';
 import type { CommitResult, StateStore } from './state/store.js';
 import { assertStoreAllowed } from './state/test-only.js';
 import { CONFIG_MODE_REFUSAL, checkDeclaredUpstreams, givenStatements, modeOf, readEnforceConfig, stdioServers } from './enforce/config.js';
@@ -53,7 +53,7 @@ import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider, LoadedKeyRing }
 import type { Digest } from './crypto/digest.js';
 import { normaliseRulebook, policyHash, rulebookUsesSessions } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
-import { assertOwnToolNames, fullNameHint, fullToolName, isServerId, serverIdOf } from './upstream-names.js';
+import { assertOwnToolNames, fullNameHint, fullNamesOf, fullToolName, isServerId, serverIdOf } from './upstream-names.js';
 import { configFingerprint, upstreamBinding } from './manifest/fingerprint.js';
 import type { EvidenceFingerprint, FingerprintOptions, SecretFileInput, ServerValues, UpstreamBinding } from './manifest/fingerprint.js';
 import {
@@ -143,6 +143,7 @@ import type {
   MCPackHttpListener,
   MCPackServer,
   RoleConfig,
+  RoleEntryV2,
   StdioServeOptions,
   ToolDefinition,
 } from './types.js';
@@ -212,7 +213,10 @@ export interface Assembled {
   readonly holdEventDelivery?: HoldEventDelivery | undefined;
   /** The sealed manifest (19-06): loaded, its hash checked, its tools matched with the served ones; undefined without `config.manifest`. */
   readonly manifest: LoadedManifest | undefined;
-  /** The role snapshot the engine and the gate share (19-06: the configuration fingerprint reads it). */
+  /**
+   * The role snapshot as the operator wrote it (19-06: the configuration fingerprint reads it). The engine and the
+   * gate share a copy of it with each `'<id>.*'` replaced by that server's tool names (`expandServerEntries`).
+   */
   readonly roles: RoleConfig | undefined;
   /** Where the served tools come from (19-06): `'local'`, `'wrap'`, or each proxy upstream with its route. */
   readonly toolSources: readonly ToolSource[];
@@ -827,8 +831,11 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
 
   // The engine's members are read once, here; everything after uses the copy.
   const riskEngine = readRiskEngine(config.riskEngine);
-  // One role snapshot, given to both the engine and the gate.
-  const roles = snapshotRoleConfig(config.roles, names, { mode: ADMISSION_MODE, allowAll: config.allowAll === true });
+  // One role snapshot, given to both the engine and the gate, with each '<id>.*' replaced by the names that server
+  // listed. The fingerprint reads it as written.
+  const serverIds = servers.map(({ id }) => id).filter(isServerId);
+  const writtenRoles = snapshotRoleConfig(config.roles, names, { mode: ADMISSION_MODE, allowAll: config.allowAll === true, servers: serverIds });
+  const roles = expandServerEntries(writtenRoles, names);
   const rulebook =
     rulebookSource === undefined
       ? undefined
@@ -887,7 +894,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   const fingerprint =
     keyProvider === undefined
       ? configFingerprint(
-          { config, roles, identity, manifest: sealed, policyHash: rulebookHash, developer, rulebook, riskEngine, toolSources },
+          { config, roles: writtenRoles, identity, manifest: sealed, policyHash: rulebookHash, developer, rulebook, riskEngine, toolSources },
           undefined,
         )
       : undefined;
@@ -1083,6 +1090,9 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
     metrics: () => metrics.snapshot(),
   });
 
+  // Once per start, and after every refusal above.
+  if (servers.length > 0) for (const line of unknownRoleNameLines(writtenRoles, serverIds, toolNames)) log(line);
+
   return Object.freeze({
     gate,
     engine,
@@ -1103,7 +1113,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
     developer,
     holdEvents,
     manifest: sealed,
-    roles,
+    roles: writtenRoles,
     toolSources,
     toolNames,
     fingerprint,
@@ -1508,6 +1518,32 @@ const serverValues = ({ forwardedEnv, secrets, ca }: ServerInput): ServerValues 
   ...(secrets === undefined ? {} : { secretFiles: secrets }),
   ...(ca === undefined ? {} : { upstreamCa: ca }),
 });
+
+/** The most names that one line about a role lists. */
+const UNKNOWN_NAMES_SHOWN = 10;
+
+/**
+ * Proxy mode: one operator line for each role that names a tool nobody has, once per start. It refuses nothing. For a
+ * name that a tool server lists without its ID, the line says the full name to write.
+ */
+function unknownRoleNameLines(roles: RoleConfig | undefined, serverIds: readonly string[], tools: ReadonlySet<string>): string[] {
+  const lines: string[] = [];
+  for (const [role, entry] of Object.entries((roles ?? {}) as Readonly<Record<string, RoleEntryV2>>)) {
+    if (entry.tools === '*') continue;
+    // A '<id>.*' entry is checked by the role snapshot: it names a configured server.
+    const unknown = [...new Set(entry.tools)].filter((name) => !tools.has(name) && !name.endsWith('.*'));
+    if (unknown.length === 0) continue;
+    const shown = unknown.slice(0, UNKNOWN_NAMES_SHOWN).map((name) => {
+      const full = fullNamesOf(name, serverIds, tools);
+      return `${jsonForDisplay(name)}${full.length === 0 ? '' : ` (write ${full.map((each) => jsonForDisplay(each)).join(' or ')})`}`;
+    });
+    const more = unknown.length - shown.length;
+    lines.push(
+      `MCPack: role ${jsonForDisplay(role)} lists names that no tool has: ${shown.join(', ')}${more === 0 ? '' : ` and ${more} more`}.`,
+    );
+  }
+  return lines;
+}
 
 /** Proxy mode's servers, each with its tools under its own names. */
 function serversOf(input: AssembleInput): readonly (ServerInput & { readonly listed: readonly ToolDefinition[] })[] {

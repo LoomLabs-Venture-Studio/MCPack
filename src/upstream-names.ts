@@ -65,11 +65,16 @@ export function toolNameProblem(upstream: string, name: string, most: number = P
   return undefined;
 }
 
+/** The full names, among `tools`, that a server's tool `name` has behind the IDs of `upstreams`. */
+export function fullNamesOf(name: string, upstreams: Iterable<string>, tools: { has(name: string): boolean }): string[] {
+  return [...new Set(upstreams)].filter(isServerId).map((upstream) => fullToolName(upstream, name)).filter((each) => tools.has(each));
+}
+
 /**
  * For the refusal of a `name` that no served tool has: which name to write, when a server's tool has it after the ID.
  * Empty otherwise.
  */
 export function fullNameHint(name: string, upstreams: Iterable<string>, tools: { has(name: string): boolean }): string {
-  const full = [...new Set(upstreams)].filter(isServerId).map((upstream) => fullToolName(upstream, name)).filter((each) => tools.has(each));
+  const full = fullNamesOf(name, upstreams, tools);
   return full.length === 0 ? '' : `; write ${full.map(q).join(' or ')}: a tool server's tools carry its ID in front`;
 }

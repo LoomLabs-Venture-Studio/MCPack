@@ -632,6 +632,9 @@ export type MCPackToolDefinition = ToolDefinition & {
  * those of every tool server and your own, so it grows with each you add), or a v1
  * list that mixes tool names and the names of roles it inherits. A v1 list is
  * converted to `{ inherits, tools }` at startup, with a deprecation warning.
+ *
+ * In proxy mode a tool name in an entry may be `'<id>.*'`: every tool that the
+ * tool server `<id>` listed at startup.
  */
 export type RoleConfig = Record<string, RoleEntry>;
 
@@ -647,7 +650,8 @@ export type RoleEntry = readonly string[] | '*' | RoleEntryV2;
  * like a role never grants that role.
  *
  * - `inherits`: names of roles whose tools this role also gets.
- * - `tools`: tool names, or `'*'` for every tool.
+ * - `tools`: tool names, or `'*'` for every tool. In proxy mode a name may be
+ *   `'<id>.*'`, every tool of the tool server `<id>`.
  *
  * @since v2.0 (Phase 17)
  */

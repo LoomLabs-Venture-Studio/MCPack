@@ -62,7 +62,7 @@ await serveStdio();
 | The server itself; a manifest's pin, beside its `upstream` | `create_issue` |
 
 - **A call by the name without the ID** gets `Unknown tool: create_issue`, as any unknown name does.
-- **A rulebook that has the name without the ID** refuses the start, and the refusal says which name to write. **A role isn't checked that way:** a role that lists `create_issue` starts and simply doesn't get the tool.
+- **A rulebook that has the name without the ID** refuses the start, and the refusal says which name to write. **A role isn't refused for it:** a role that lists `create_issue` starts and doesn't get the tool. The start says so in one line, with the name to write.
 - **Which names a server's tools may have.** At most 128 bytes in UTF-8 with the ID and the dot in front; no `*`; no invisible, control or BiDi character, and no space but the ordinary one; no lone surrogate; not the name of an `Object.prototype` member, such as `constructor`. One tool that breaks this refuses the start, and `mcpack manifest pins` refuses the same names. `search_tools`, `declare_intent` and `call_tool` are fine: with the ID in front they collide with nothing.
 - **Search** splits a name at its dots, so an agent finds a tool by its server's ID too. If several tools do similar things, tell the agent to name the server.
 
@@ -92,7 +92,7 @@ const { serveStdio } = await createMCPackProxy({
     handler: async ({ text }, { principal }) => `Noted for ${principal.subject}: ${text}`,
   }],
   roles: {
-    agent: { tools: ['files.read', 'billing.lookup_invoice', 'note'] },
+    agent: { tools: ['files.*', 'billing.lookup_invoice', 'note'] }, // files.*: every tool of the server "files"
     admin: '*',         // every tool of every server, and every tool of your own
   },
   defaultRole: 'agent',
@@ -103,10 +103,14 @@ await serveStdio();
 
 - **`upstreams`** holds 1 to 64 servers, local and remote ones in any order, each with an `id` of its own. For your own tools alone, use `createMCPackServer`.
 - **`tools`** are your own, written as for `createMCPackServer`. Their names have **no dot**: a dot refuses the start. So a name alone says where a tool comes from.
+- **`'<id>.*'` in a role** means every tool that the server `<id>` listed at startup. It is replaced by those names at startup, so it grants what listing them would: a tool the server adds appears at the next start, and a rulebook still needs an entry for each tool. Only that exact form works: `local.*`, `fi*` or an ID you didn't configure refuse the start.
 - **`'*'` in a role** means every tool of every server and every tool of your own. It grows with each one you add. To give a role less, list the names.
+- **A name that nobody has** in a role refuses nothing. The start says so once for each role: `MCPack: role "agent" lists names that no tool has: "read" (write "files.read"), "nope".`
 - **Two accounts on one server** are two entries with the same address, for example `github-work` and `github-home`. Each has its own credential and its own approvals.
 - **The start.** MCPack checks the configuration and your own tools, reads every credential file, and then starts all servers at the same time. If one can't be used, the gate doesn't start: it stops the others, and names every server that failed and why.
 - **Search.** If several servers do similar things, tell your agents to name the server when they search: `billing refund` puts that server's tool first.
+
+**A runnable example** with a server the gate starts, a server over HTTPS on this machine and a tool of your own is in [`examples/gateway`](https://github.com/LoomLabs-Venture-Studio/MCPack/tree/main/examples/gateway): `npm ci && npm run build && npm run example:gateway`. No credential and no network. **This run is in watch mode: it forwards the email sent after customer data was read and records that enforce mode would have held it, naming the rule; the manifest gives that rule's approval to `finance`.** Nothing is held or approved. A real hold and approval need a gate that runs as another OS user ([enforce mode](enforce-mode.md)); the `separate-user` CI job runs them.
 
 **Your own tools follow the rules of build mode, the servers' tools those of proxy mode,** side by side in one gate:
 

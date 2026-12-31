@@ -199,7 +199,7 @@ roles: {
 
 In TypeScript, the type of one role changed: code that treats a role's entry as `string[] | '*'` no longer compiles.
 
-No role name, tool name or role entry may contain `*`, except the value `'*'` (a whole role, or its `tools`), which means all tools. 1.1 accepted a name such as `mail.*`, which granted nothing; 2.0 refuses to start.
+No role name, tool name or role entry may contain `*`, except the value `'*'` (a whole role, or its `tools`), which means all tools, and in proxy mode `'<id>.*'` in a role's `tools`, which means every tool of the tool server `<id>` ([several tool servers](proxy.md#several-tool-servers-and-your-own-tools)). 1.1 accepted a name such as `mail.*`, which granted nothing; 2.0 refuses to start.
 
 ### Role and tool setups that 2.0 refuses
 

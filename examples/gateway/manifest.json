@@ -1,0 +1,109 @@
+{
+  "mcpackManifest": 1,
+  "deployment": {
+    "id": "mcpack-gateway-example",
+    "generation": 1
+  },
+  "evidence": {
+    "profile": "facts"
+  },
+  "rulebook": {
+    "version": 1,
+    "tools": {
+      "crm.get_customer": {
+        "needsPlan": true,
+        "sideEffects": "none",
+        "dataClasses": [
+          "customer"
+        ]
+      },
+      "crm.list_tickets": {
+        "needsPlan": false,
+        "sideEffects": "none"
+      },
+      "mail.send_email": {
+        "needsPlan": true,
+        "effect": "write",
+        "sideEffects": "once",
+        "hold": {
+          "when": [
+            {
+              "id": "after_customer_data",
+              "session": "reached",
+              "dataClass": "customer"
+            }
+          ],
+          "approverRole": "finance"
+        }
+      },
+      "mail.list_sent": {
+        "needsPlan": false,
+        "sideEffects": "none"
+      },
+      "note": {
+        "needsPlan": true,
+        "effect": "write",
+        "sideEffects": "once"
+      },
+      "admin_reset": {
+        "needsPlan": false,
+        "sideEffects": "none"
+      }
+    },
+    "planApproverRole": "finance",
+    "planCaps": {
+      "*": {
+        "tools": {
+          "crm.get_customer": {
+            "calls": 5
+          },
+          "mail.send_email": {
+            "calls": 5
+          },
+          "note": {
+            "calls": 5
+          }
+        },
+        "maxExpiresInSeconds": 3600
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "admin_reset",
+      "upstream": "local",
+      "inputSchema": "sha384:cbe53beee89cbc05b7157c90f648dfb472fc976f3191851891551d793c96292fa45b47c66884e491db8f1817a7e19b19",
+      "description": "sha384:da4a7f93d71f378bf7cc9aba960e2f790fcfdb36bc7bf55d9289ae2442fac1fbe4894fb7edd254a7c7810559e983b659"
+    },
+    {
+      "name": "note",
+      "upstream": "local",
+      "inputSchema": "sha384:47a1b359fbf086c905edb9a904d8d3c3645f504a73e21d9755a93149c9c44e959e97ab5a18ebd4e29c9f3e2692ad80fc",
+      "description": "sha384:77780202d99bba018dea00afc7bfc0312e6e23af46e6e575b218d65f293c0b6c8a927e1e236e65048260030c57e0b986"
+    },
+    {
+      "name": "get_customer",
+      "upstream": "crm",
+      "inputSchema": "sha384:29a2e200e94fcb83b4b6772591703fd199c9cc81a0bf1d68ecdbb77b61b51ba809401fe0ac023746944e46b167c921c8",
+      "description": "sha384:d2ea9883d43a801923c8afe5ed1351da8e8b009cbf6660f526d48a6f3dca71744963528d88d1630849f912f692edeaec"
+    },
+    {
+      "name": "list_tickets",
+      "upstream": "crm",
+      "inputSchema": "sha384:b5e42647f9abf75e6a65f1acfcd576993cc81923b57de81b5d59461fea86aef932a1f2129a832ac4d29d1ac1b945475f",
+      "description": "sha384:8f75385215313b7eb13d949190babe025ab80b117b056898cf04a86efb2de57774c5337c11d9c1cb0fb41f0e144dec16"
+    },
+    {
+      "name": "list_sent",
+      "upstream": "mail",
+      "inputSchema": "sha384:b5e42647f9abf75e6a65f1acfcd576993cc81923b57de81b5d59461fea86aef932a1f2129a832ac4d29d1ac1b945475f",
+      "description": "sha384:15d1e5bc549b201ba8acf836bba99ccc5b6f228c0b39c75b37eab078467726f4042dc5286c5de970a8c013883c96fc9a"
+    },
+    {
+      "name": "send_email",
+      "upstream": "mail",
+      "inputSchema": "sha384:4d01018116194bcb965dd64bc51fdb7c4f3ff3c771eb36256baa0af33be3da048e32334daf43f86e58b0d167d999e372",
+      "description": "sha384:e341b04cfa8458a522298cedc40f689bde5151d926e2c4376136aeb310e1f7c302921a64559bd8db77ddf8517e97d028"
+    }
+  ]
+}
