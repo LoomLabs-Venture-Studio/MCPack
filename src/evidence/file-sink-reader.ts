@@ -30,7 +30,7 @@
  * @since v2.0 (Phase 20)
  */
 import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { describeValue } from '../roles.js';
 import { EVIDENCE_FILE } from './file-sink.js';
 
@@ -62,10 +62,12 @@ function parseLine(bytes: Uint8Array): Readonly<Record<string, unknown>> | undef
  *
  * @since v2.0 (Phase 20)
  */
-export async function readFileSinkRecords(dir: string, options?: { readonly afterEvidenceSeq?: number }): Promise<readonly unknown[]> {
-  if (typeof dir !== 'string' || dir === '') {
-    throw new TypeError(`MCPack: readFileSinkRecords needs dir, the file sink's directory, but it is ${describeValue(dir)}.`);
+export async function readFileSinkRecords(directory: string, options?: { readonly afterEvidenceSeq?: number }): Promise<readonly unknown[]> {
+  if (typeof directory !== 'string' || directory === '') {
+    throw new TypeError(`MCPack: readFileSinkRecords needs dir, the file sink's directory, but it is ${describeValue(directory)}.`);
   }
+  // Listed and opened at one spelling, the one `join` gives: behind a link, a `..` as written leads elsewhere.
+  const dir = resolve(directory);
   const given: unknown = options;
   if (given !== undefined && (typeof given !== 'object' || given === null || Array.isArray(given))) {
     throw new TypeError(`MCPack: readFileSinkRecords' options must be an object { afterEvidenceSeq? }, but they are ${describeValue(given)}.`);
