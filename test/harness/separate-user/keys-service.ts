@@ -8,7 +8,8 @@
  *   `/run/mcpack-keys`, removes that directory, encrypts them and new deployment keys with the page's commands, and
  *   starts the page's service. From then on the files reach `/run/mcpack-keys` through the service alone.
  * - `run`: the leg. The service stopped and started, a gate that needs it, an enforce start after it, and a search of
- *   every mounted disk file system for the keys and credentials the gate reads.
+ *   every mounted disk file system (every file changed since before they were made) for the keys and credentials
+ *   the gate reads.
  * - `run --fault key-on-disk`: the search only, after one key is planted on the disk. It must fail.
  *
  * Only on a CI runner as root (CI=true, user 0): it starts and stops services and reads the whole disk.
@@ -42,6 +43,8 @@ const THIS_FILE = fileURLToPath(import.meta.url);
 export const KEYS_SERVICE = 'mcpack-keys.service';
 const UNIT_FILE = `/etc/systemd/system/${KEYS_SERVICE}`;
 const CREDSTORE = '/etc/credstore.encrypted';
+/** Made by install-fixture.sh before any key or credential exists. */
+const MARK = '/run/mcpack-before-secrets';
 const NEEDS_UNIT = 'mcpack-needs-keys.service';
 const NEEDS_FILE = `/etc/systemd/system/${NEEDS_UNIT}`;
 /** The credentials the gate reads here besides `keys.json`. The page names `tool-token`; the flow's gate adds one. */
@@ -128,7 +131,11 @@ function gateSecrets(): readonly (readonly [string, string])[] {
 
 const quote = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`;
 
-/** Every file on every mounted disk file system, for the text of each key and credential. Nothing found, or a FAIL. */
+/**
+ * Every mounted disk file system, for the text of each key and credential: each file changed since before the first of
+ * them was made (ctime, which a copy can't set back). An older file can't hold what didn't exist yet, and reading the
+ * runner's whole disk takes over ten minutes. Nothing found, or a FAIL.
+ */
 function searchDisks(): void {
   const secrets = gateSecrets();
   check(secrets.length === 7 && secrets.every(([, value]) => value.length >= 32), 'disk', `there are ${secrets.length} texts to look for: five keys and two credentials`);
@@ -141,7 +148,8 @@ function searchDisks(): void {
   // whatever memory was swapped out, which the page says.
   const left = [toolLayoutOf('').token, ...swaps];
   const mounts = diskMounts(readFileSync('/proc/self/mounts', 'utf8'));
-  note('disk', `searching every file under ${mounts.join(' ')}; left out: ${left.join(', ')} (the tool server's own copy; active swap), file systems in memory or made by the kernel, read-only squashfs images; deleted files aren't searched`);
+  check(existsSync(MARK), 'disk', `${MARK}, made before any key or credential, is there`);
+  note('disk', `searching, under ${mounts.join(' ')}, every file changed since before the keys and credentials were made; left out: ${left.join(', ')} (the tool server's own copy; active swap), file systems in memory or made by the kernel, read-only squashfs images; deleted files aren't searched`);
   // In memory, so that the search doesn't find its own list of what to look for.
   const scratch = mkdtempSync('/dev/shm/mcpack-search-');
   try {
@@ -155,7 +163,7 @@ function searchDisks(): void {
       '/bin/bash',
       [
         '-c',
-        `find ${mounts.map(quote).join(' ')} -xdev -type f ${skip} -print0 > ${list} 2>/dev/null; xargs -0 -r -P 4 -a ${list} grep -lsaF -f ${patterns} --; status=$?; [ "$status" -eq 0 ] || [ "$status" -eq 123 ]`,
+        `find ${mounts.map(quote).join(' ')} -xdev -type f -cnewer ${MARK} ${skip} -print0 > ${list} 2>/dev/null; xargs -0 -r -P 4 -a ${list} grep -lsaF -f ${patterns} --; status=$?; [ "$status" -eq 0 ] || [ "$status" -eq 123 ]`,
       ],
       { encoding: 'utf8', maxBuffer: 1 << 24, env: { PATH: '/usr/bin:/bin' } },
     );
@@ -163,7 +171,7 @@ function searchDisks(): void {
     // So that "nothing found" can't come from a search of nothing.
     const listed = (path: string): boolean => spawnSync('/usr/bin/grep', ['-zqxF', path, list]).status === 0;
     const missing = [join(CREDSTORE, 'mcpack.keys.json'), join(layoutOf('').priv, 'tokens.json')].filter((path) => !listed(path));
-    check(run.status === 0 && files > 10_000 && missing.length === 0, 'disk', `the search read ${files} files in ${((performance.now() - start) / 1000).toFixed(0)} s, the gate's private directory and the encrypted files among them`, `exit ${String(run.status)} ${run.stderr} not listed: ${missing.join(' ')}`);
+    check(run.status === 0 && missing.length === 0, 'disk', `the search read ${files} files in ${((performance.now() - start) / 1000).toFixed(0)} s, the gate's private directory and the encrypted files among them`, `exit ${String(run.status)} ${run.stderr} not listed: ${missing.join(' ')}`);
     const found = run.stdout.split('\n').filter((line) => line !== '');
     check(found.length === 0, 'disk', 'no file on any mounted disk file system holds the text of a key or credential the gate reads', `found in:\n${found.join('\n')}`);
   } finally {

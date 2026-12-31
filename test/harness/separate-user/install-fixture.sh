@@ -87,7 +87,11 @@ else
   done
 fi
 
-# 1. The files.
+# 1. The files. Before any key or credential exists, a mark: the keys leg searches the disks for them in every file
+# changed after it (keys-service.ts).
+if [ "$dry" -eq 0 ]; then
+  touch /run/mcpack-before-secrets
+fi
 if [ "$dry" -eq 1 ]; then
   "$node" --import "$loader" "$here/enforce-example.ts" stage --root "$root" --dry-run
 else
