@@ -371,16 +371,16 @@ Without a copy a lost `keys.json` can't be made again: what the journal holds se
 
 **What it doesn't do.** It doesn't keep a key from root, from the gate's own user (and so from a tool server MCPack starts), or from whoever can read the running machine's memory.
 
-**Swap and core dumps.** Memory can also reach a disk through swap or a core dump. At each start in enforce mode on Linux, MCPack warns on the operator's log when the machine has swap, when the gate's soft core limit isn't 0, or when `/proc/sys/kernel/core_pattern` starts with `|`:
+**Swap and core dumps.** Memory can also reach a disk through swap or a core dump. At each start in enforce mode on Linux, MCPack warns on the operator's log when the machine has swap, when the gate's soft core limit isn't 0, or when `/proc/sys/kernel/core_pattern` starts with `|` (the kernel pipes dumps to a program) or `@` (newer kernels: it sends them to a socket):
 
 `MCPack: warning: keys in memory could reach this machine's disk: it has swap and the gate may leave a core dump. See docs/enforce-mode.md.`
 
-It names only the reason it found, and never refuses: it can't tell encrypted swap from plain. Swap kept in memory (zram) counts as swap too. A container reads its host's swap, so the line can come from the host. Where `/proc` can't be read, nothing is said. The reference [launcher](#the-launcher) sets `ulimit -c 0`, which the servers the gate starts inherit. That stops the kernel from writing a core file. It doesn't stop a collector the kernel pipes dumps to, which gets the memory whatever the limit:
+It names only the reason it found, and never refuses: it can't tell encrypted swap from plain. Swap kept in memory (zram) counts as swap too. A container reads its host's swap, so the line can come from the host. Where `/proc` can't be read, nothing is said. The reference [launcher](#the-launcher) sets `ulimit -c 0`, which the servers the gate starts inherit. That stops the kernel from writing a core file. It doesn't stop a collector the kernel pipes or sends dumps to, which gets the memory whatever the limit:
 
 - **apport** (stock Ubuntu) stores it, limit or not. Turn it off with `sudo systemctl disable --now apport`.
 - **systemd-coredump** stores no memory at limit 0, but still writes the crashed process's environment to the journal, and that is where a server MCPack starts has its credential.
 
-So MCPack warns for any pipe, whatever the program. Not tried on a real host: turning apport off, and systemd-coredump (this rests on its source).
+So MCPack warns for any pipe or socket, whatever reads it. Not tried on a real host: turning apport off, and systemd-coredump (this rests on its source).
 
 **Moving a deployment that has its keys on a disk:** put the files in memory, change the paths, add the statement, raise `deployment.generation` once, and start. With the same keys and credentials nothing that waits for approval ends. Then delete the old files. Old backups still hold them, so change the keys and credentials too, at a time when nothing waits.
 
