@@ -99,7 +99,7 @@ export interface PrivatePath {
   /**
    * `leaf`: the path itself. `tree`: a directory, mode 0700, and every existing entry below it (no links, files
    * without group or other bits, directories 0700): the journal directory, a reference file sink's directory. `acl`:
-   * only its macOS ACLs (the key file: the rest is its provider's to check).
+   * only its macOS ACLs, and `regularFile` (the key file: the rest is its provider's to check).
    */
   readonly kind: 'leaf' | 'tree' | 'acl';
   /** It may not exist yet: then its parent, a component, is what is judged (the journal directory before creation). */
@@ -110,6 +110,8 @@ export interface PrivatePath {
    * the way is root's or the gate user's (`owner`). The path itself is judged like any other private path.
    */
   readonly secret?: boolean;
+  /** The path must be a regular file, as its reader wants. A link is judged as for any other private path. */
+  readonly regularFile?: boolean;
   /** The missing upstream argument this entry is judged for; it changes a failure's text, never a verdict. */
   readonly missingArgument?: MissingArgument;
 }
@@ -713,14 +715,22 @@ class PathJudge {
     });
   }
 
+  /** Whether `given` leads to a regular file and can be opened (not with a slash or `/.` behind it); else `owner` fails. */
+  private regularFile(given: string, stat: PathStat): boolean {
+    if (stat.type === 'file' && !/\/\.?$/.test(given)) return true;
+    this.failOwner({ kind: 'unexaminable', path: given, code: 'not a regular file' });
+    return false;
+  }
+
   // -- the private set
 
   private privatePath(entry: PrivatePath): void {
     const resolved = this.resolve(entry.path, 'private', 'stop');
     // Created since the `upstream` check looked: what is found from here is about the path itself, not its directory.
     if (resolved.kind !== 'missing') this.found = NO_ARGUMENT;
+    if (entry.regularFile === true && resolved.kind === 'found') this.regularFile(entry.path, resolved.stat);
     if (entry.kind === 'acl') {
-      // The key file: its type, owner and mode are its provider's, which refuses a link or a missing file itself.
+      // The key file: its owner and mode are its provider's, which refuses a link or a missing file itself.
       if (resolved.kind === 'found' && resolved.stat.type === 'file') this.acl(resolved.physical, resolved.stat, 'private');
       return;
     }
@@ -787,11 +797,7 @@ class PathJudge {
       this.failBoth({ kind: 'unexaminable', path: resolved.physical, code: 'ENOENT' });
     }
     this.counted.add(resolved.physical);
-    // With a slash or `/.` behind it, a file's path can't be opened.
-    if (entry.regularFile === true && (resolved.stat.type !== 'file' || /\/\.?$/.test(entry.path))) {
-      this.failOwner({ kind: 'unexaminable', path: entry.path, code: 'not a regular file' });
-      return;
-    }
+    if (entry.regularFile === true && !this.regularFile(entry.path, resolved.stat)) return;
     this.trustedObject(resolved.physical, resolved.stat);
     if (entry.kind === 'tree' && resolved.stat.type === 'directory') trees.push(resolved.physical);
     else this.trustedLeaves.push(resolved.physical);

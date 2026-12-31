@@ -17,6 +17,7 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 - **`mcpack enforce check --secret <file>`,** once for each `secretFiles` or `secretHeaders` file, judges it as a private path that must be in memory. `--path` stays for other private paths and doesn't ask where they are.
 - **Keys in `/dev/shm`, for a test.** `mode` accepts a directory that others can write above a key or credential file when it is root's, in memory and sticky. The files need a directory of their own there. Above any other path such a directory still fails ([keys at rest](./docs/enforce-mode.md#keys-at-rest)).
 - **A path is judged as MCPack opens it.** `owner` and `mode` resolved a `..` in the key file's path, and `mcpack enforce check` one in `--ca`'s, before they judged it. MCPack opens both as written, so behind a link they judged another directory. Both are now judged as written. The journal is opened at its resolved path, so with a `..` in `journal.dir` that path is judged beside the one given.
+- **A key or credential path that isn't a regular file fails `owner`,** as a CA file does (`<path> can't be examined (not a regular file)`), at a start and in `mcpack enforce check` with `--keys` or `--secret`. Before, only the gate's own read refused it.
 - **To upgrade an enforce deployment:** put the files in memory, change the paths, add the statement and raise `deployment.generation` once. With the same keys and credentials no hold or plan ends ([keys at rest](./docs/enforce-mode.md#keys-at-rest)).
 
 ### Results JSON can't hold

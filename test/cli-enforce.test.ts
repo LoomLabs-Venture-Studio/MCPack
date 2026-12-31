@@ -65,9 +65,9 @@ function seam(over: Partial<EnforceIo> & { runner?: number; owner?: number; extr
     processStatus: (pid) => (pid === 'self' ? `Uid:\t${runner}\t${runner}\t${runner}\t${runner}\nGid:\t1001\t1001\t1001\t1001\nCapEff:\t0000000000000000\nCapPrm:\t0000000000000000\nCapAmb:\t0000000000000000\n` : 'vanished'),
     pathFacts: { platform: 'linux', wsl: false, uid: runner },
     lstat: (path) => ({
-      type: /\.(js|mjs|cjs)$/.test(path) ? 'file' : 'directory',
+      type: /\.(js|mjs|cjs|json)$/.test(path) ? 'file' : 'directory',
       uid: path.startsWith('/srv/private/') ? owner : 0,
-      mode: (/\.(js|mjs|cjs)$/.test(path) ? 0o100000 : 0o040000) | (mode?.(path) ?? 0o700),
+      mode: (/\.(js|mjs|cjs|json)$/.test(path) ? 0o100000 : 0o040000) | (mode?.(path) ?? 0o700),
     }),
     lookupUser: lookup,
     ...rest,

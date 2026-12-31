@@ -267,7 +267,7 @@ describe('EN-12a-1: the sets, built from the snapshot (draft §1.4, "The private
     expect(sets.private).toEqual([
       { path: JOURNAL, kind: 'tree', mayBeMissing: true },
       { path: KEY_DIR, kind: 'leaf', secret: true },
-      { path: KEY_FILE, kind: 'acl', secret: true },
+      { path: KEY_FILE, kind: 'acl', secret: true, regularFile: true },
       { path: MANIFEST, kind: 'leaf' },
       { path: '/etc/mcpack/extra.json', kind: 'leaf' },
     ]);
@@ -302,9 +302,9 @@ describe('EN-12a-1: the sets, built from the snapshot (draft §1.4, "The private
     expect(sets.private).toEqual([
       ...base,
       { path: '/srv/mcpack-gate/private', kind: 'leaf', secret: true },
-      { path: '/srv/mcpack-gate/private/upstream-token', kind: 'leaf', secret: true },
+      { path: '/srv/mcpack-gate/private/upstream-token', kind: 'leaf', secret: true, regularFile: true },
       { path: '/run/secrets', kind: 'leaf', secret: true },
-      { path: '/run/secrets/other', kind: 'leaf', secret: true },
+      { path: '/run/secrets/other', kind: 'leaf', secret: true, regularFile: true },
     ]);
     for (const odd of [undefined, null, 'token', { TOKEN: '' }, { TOKEN: 7 }]) {
       expect(gatePathSets(context(upstream(odd))).private, JSON.stringify(odd)).toEqual(base);
@@ -314,7 +314,7 @@ describe('EN-12a-1: the sets, built from the snapshot (draft §1.4, "The private
   it('a relative key path is read against the working directory; a reference file sink outside the journal is a private tree, inside it is the journal\'s', () => {
     const relative = gatePathSets(context(deployment({ keys: fileKeyProvider({ path: 'keys/k.json' }) }), { cwd: '/srv/gate' }));
     expect(relative.private).toContainEqual({ path: '/srv/gate/keys', kind: 'leaf', secret: true });
-    expect(relative.private).toContainEqual({ path: '/srv/gate/keys/k.json', kind: 'acl', secret: true });
+    expect(relative.private).toContainEqual({ path: '/srv/gate/keys/k.json', kind: 'acl', secret: true, regularFile: true });
     const outside = gatePathSets(context(deployment({ evidence: { sink: fileEvidenceSink({ dir: '/srv/evidence' }) } })));
     expect(outside.private).toContainEqual({ path: '/srv/evidence', kind: 'tree' });
     const within = gatePathSets(context(deployment({ evidence: { sink: fileEvidenceSink({ dir: `${JOURNAL}/evidence` }) } })));
@@ -1190,6 +1190,29 @@ describe('EN-12a-10: a path is judged as it is opened: a `..` behind a link lead
       chmodSync(join(made, 'journal.jsonl'), 0o640);
       expect(verdict(config).mode).toMatchObject({ kind: 'mode', path: join(made, 'journal.jsonl') });
     });
+  });
+
+  it('a key or credential path that isn\'t a regular file fails `owner`, in the CA file\'s words; a link, and `mode`, are judged as before', () => {
+    const path = '/srv/k/keys.json';
+    const not = (at: string): string => `${at} can't be examined (not a regular file)`;
+    const withFile = (change: (fs: FakeFs) => FakeFs): EnforceIo => change(linked(0o700, 0o700)).io();
+    for (const [what, config, secrets] of kinds(path)) {
+      const key = what === 'fileKeyProvider';
+      expect(judged(withFile((fs) => fs.dir(path, GATE, 0o700)), config, secrets), what).toEqual({ owner: not(path), mode: 'pass' });
+      expect(judged(withFile((fs) => fs.dir(path, GATE, 0o750)), config, secrets), what).toEqual({ owner: not(path), mode: key ? 'pass' : OPEN(path) });
+      expect(judged(withFile((fs) => fs.other(path, 'fifo', GATE)), config, secrets), what).toEqual({ owner: not(path), mode: key ? 'pass' : `${path} can't be examined (fifo)` });
+      expect(judged(withFile((fs) => fs.other(path, 'socket', GATE)), config, secrets).owner, what).toBe(not(path));
+      expect(judged(withFile((fs) => fs.link(path, '/srv/k', GATE)), config, secrets), what).toEqual({ owner: key ? 'pass' : `${path} is a symbolic link`, mode: 'pass' });
+    }
+    for (const [what, config, secrets] of kinds(`${path}/`)) expect(judged(linked(0o700, 0o700).io(), config, secrets).owner, what).toBe(not(`${path}/`));
+    // The type is that of what is opened: behind a link, a `..` isn't folded here either.
+    const behind = '/srv/cur/../k/keys.json';
+    for (const [what, config, secrets] of kinds(behind)) {
+      expect(judged(withFile((fs) => fs.dir('/var/real/k/keys.json', GATE, 0o700)), config, secrets).owner, what).toBe(not(behind));
+      expect(judged(withFile((fs) => fs.dir(path, GATE, 0o700)), config, secrets).owner, what).toBe('pass');
+    }
+    // Any other private path may be a directory.
+    expect(judged(withFile((fs) => fs.dir(path, GATE, 0o700)), deployment({ enforce: { ...enforceFixture(), paths: [path] } }))).toEqual({ owner: 'pass', mode: 'pass' });
   });
 });
 

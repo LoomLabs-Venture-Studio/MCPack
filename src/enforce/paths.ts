@@ -3,7 +3,7 @@
  * trusted set"), built from the configuration snapshot, and the one walk both checks share.
  *
  * The private set (the gate user's, no group or other access): the journal directory and every entry below it (its
- * `JOURNAL_SUBDIRS` included); `fileKeyProvider`'s key-file directory, and the key file's macOS ACLs; the manifest;
+ * `JOURNAL_SUBDIRS` included); `fileKeyProvider`'s key-file directory, and the key file's type and macOS ACLs; the manifest;
  * `config.enforce.paths`; a reference file sink's directory and its entries when it lies outside the journal; and
  * each proxy upstream's `secretFiles` or `secretHeaders` files and their directories (21A-13a and 21B, through
  * {@link PATH_CONTRIBUTORS}). The key file, those credential files and their directories are marked `secret`, and nothing
@@ -185,7 +185,7 @@ const gatePrivatePaths: PathContributor = ({ config, enforce, gate }, builder) =
     const opened = asOpened(keyFile, gate.cwd);
     builder.addPrivatePaths([
       { path: posix.dirname(opened), kind: 'leaf', secret: true },
-      { path: opened, kind: 'acl', secret: true },
+      { path: opened, kind: 'acl', secret: true, regularFile: true },
     ]);
   }
   const manifest = nonEmpty(member(config.manifest, 'file'));
@@ -230,7 +230,7 @@ const gateTrustedPaths: PathContributor = ({ config, enforce, gate }, builder) =
 function secretFile(path: string): readonly PrivatePath[] {
   return [
     { path: posix.dirname(path), kind: 'leaf', secret: true },
-    { path, kind: 'leaf', secret: true },
+    { path, kind: 'leaf', secret: true, regularFile: true },
   ];
 }
 
