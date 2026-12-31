@@ -3,7 +3,7 @@
  * trusted set"), built from the configuration snapshot, and the one walk both checks share.
  *
  * The private set (the gate user's, no group or other access): the journal directory and every entry below it (its
- * `JOURNAL_SUBDIRS` included); `fileKeyProvider`'s key-file directory, and the key file's type and macOS ACLs; the manifest;
+ * `JOURNAL_SUBDIRS` included); `fileKeyProvider`'s key-file directory, and the key file's type, that it isn't a link, and its macOS ACLs; the manifest;
  * `config.enforce.paths`; a reference file sink's directory and its entries when it lies outside the journal; and
  * each proxy upstream's `secretFiles` or `secretHeaders` files and their directories (21A-13a and 21B, through
  * {@link PATH_CONTRIBUTORS}). The key file, those credential files and their directories are marked `secret`, and nothing

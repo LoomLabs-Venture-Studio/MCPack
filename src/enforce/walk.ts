@@ -99,7 +99,7 @@ export interface PrivatePath {
   /**
    * `leaf`: the path itself. `tree`: a directory, mode 0700, and every existing entry below it (no links, files
    * without group or other bits, directories 0700): the journal directory, a reference file sink's directory. `acl`:
-   * only its macOS ACLs, and `regularFile` (the key file: the rest is its provider's to check).
+   * only its macOS ACLs, that it isn't a link, and `regularFile` (the key file: the rest is its provider's to check).
    */
   readonly kind: 'leaf' | 'tree' | 'acl';
   /** It may not exist yet: then its parent, a component, is what is judged (the journal directory before creation). */
@@ -730,7 +730,12 @@ class PathJudge {
     if (resolved.kind !== 'missing') this.found = NO_ARGUMENT;
     if (entry.regularFile === true && resolved.kind === 'found') this.regularFile(entry.path, resolved.stat);
     if (entry.kind === 'acl') {
-      // The key file: its owner and mode are its provider's, which refuses a link or a missing file itself.
+      // The key file: its owner and mode are its provider's, which refuses a missing file itself. A link fails here too,
+      // as it does for every private path, so `enforce check` doesn't pass what the gate refuses.
+      if (resolved.kind === 'link') {
+        this.counted.add(resolved.physical);
+        this.failOwner({ kind: 'link', path: resolved.physical });
+      }
       if (resolved.kind === 'found' && resolved.stat.type === 'file') this.acl(resolved.physical, resolved.stat, 'private');
       return;
     }
