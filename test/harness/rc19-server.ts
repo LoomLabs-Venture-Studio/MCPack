@@ -128,7 +128,7 @@ import type { Assembled } from '../../src/serve.js';
 import { CALLER_PHASES } from '../../src/state/store.js';
 import type { EvidenceRecord } from '../../src/state/store.js';
 import type { MCPackApproverListener, MCPackConfig } from '../../src/types.js';
-import { tokenPath } from './approver-token.js';
+import { ownToken, tokenPath } from './approver-token.js';
 
 // ─── Options ───────────────────────────────────────────────────────────────────
 
@@ -425,6 +425,7 @@ function prepareDeployment(paths: DeploymentPaths): string {
   createOnce(paths.marker, () => MARKER_TEXT);
   createOnce(paths.keys, newKeyFile);
   createOnce(paths.token, () => `${randomBytes(32).toString('base64url')}\n`);
+  ownToken(paths.token);
   mkdirSync(paths.copies, { recursive: true, mode: 0o700 });
   if (!existsSync(paths.manifest) || readFileSync(paths.manifest, 'utf8') !== MANIFEST_TEXT) writeAtomic(paths.manifest, MANIFEST_TEXT);
   return loadManifest(paths.manifest).hash;

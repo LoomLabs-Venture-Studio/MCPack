@@ -74,7 +74,7 @@ import {
   wireEvent,
 } from './rc21a-upstream.mjs';
 import type { Json, WireEvent } from './rc21a-upstream.mjs';
-import { removeRootTokens, rootTokenName, tokenPath } from './approver-token.js';
+import { ownToken, removeRootTokens, rootTokenName, tokenPath } from './approver-token.js';
 
 // What the upstream role and the log formats are lives in `rc21a-upstream.mjs` (plain JavaScript, see its header).
 export { ACTION_KEYS_REMOVED, ACTION_KEY_KEPT, ACTION_RESULT_META, TOOLS, actionResult, parseLog, resultMetaKeys, upstreamLine, wireEvent };
@@ -223,6 +223,7 @@ async function runGate(mode: GateMode, dir: string): Promise<void> {
   ]);
   createOnce(paths.keys, () => newKeyFile(KEY_PURPOSES));
   createOnce(paths.token, () => `${randomBytes(32).toString('base64url')}\n`);
+  ownToken(paths.token);
   const manifestText = `${JSON.stringify(
     {
       mcpackManifest: 1,

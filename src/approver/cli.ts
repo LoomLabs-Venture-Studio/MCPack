@@ -98,8 +98,8 @@ Options:
   --token-file <path>  Your approver token (required): one bearer token in a
                        regular file you own, mode 600, not a symlink. On
                        Linux, over the socket or a loopback --url, in memory
-                       (/dev/shm, for example). Never read from arguments or
-                       the environment.
+                       (a mode 700 directory under /dev/shm, for example).
+                       Never read from arguments or the environment.
   --socket <path>      The approver socket (default:
                        <os tmpdir>/mcpack-<uid>/approver.sock)
   --journal <dir>      The approver socket of the deployment whose journal

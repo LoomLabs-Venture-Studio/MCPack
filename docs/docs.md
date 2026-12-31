@@ -98,12 +98,12 @@ A plan that names a tool needing one, with no cap for the caller's role, is neve
 
 `mcpack manifest hash /etc/mcpack/ops/manifest.json` prints the hash to pin. With `"tools": []`, the first start refuses and prints each served tool's pin (digests of its input schema and description) for you to review and paste in; then hash and pin again. Raise `deployment.generation` with every change.
 
-Approve from a terminal with the bundled CLI, which talks to the approver API like any other approval tool. On Linux it reads the token only from memory, such as `/dev/shm` (on macOS use any private file):
+Approve from a terminal with the bundled CLI, which talks to the approver API like any other approval tool. On Linux it reads the token only from memory: make a private directory with `mkdir -m 700 /dev/shm/mcpack-approver` and keep the token there ([the token file](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/approvals.md#the-token-file-and-the-socket); on macOS use any private file):
 
 ```sh
-mcpack-approve list --status pending --journal /var/lib/mcpack/ops --token-file /dev/shm/approver.token
-mcpack-approve show hold_… --journal /var/lib/mcpack/ops --token-file /dev/shm/approver.token
-mcpack-approve approve hold_… --digest sha384:… --journal /var/lib/mcpack/ops --token-file /dev/shm/approver.token
+mcpack-approve list --status pending --journal /var/lib/mcpack/ops --token-file /dev/shm/mcpack-approver/approver.token
+mcpack-approve show hold_… --journal /var/lib/mcpack/ops --token-file /dev/shm/mcpack-approver/approver.token
+mcpack-approve approve hold_… --digest sha384:… --journal /var/lib/mcpack/ops --token-file /dev/shm/mcpack-approver/approver.token
 ```
 
 The `mcpack` command checks and repairs a journal offline (`mcpack journal verify`, `restore`, `accept-truncation`, `clock-reset`) and hashes manifests (`mcpack manifest hash`, `check`).
