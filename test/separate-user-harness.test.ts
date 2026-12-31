@@ -25,7 +25,7 @@ import { describe, expect, it } from 'vitest';
 import { IDENTITY, UPSTREAM_FILES, launcherText, withNodeFlags, layoutOf, packageClosure } from './harness/separate-user/enforce-example.js';
 import { PARSER_ONLY, PROBE_PATH, comparedCases } from './harness/separate-user/policy-vectors.js';
 import { selfCheck } from './harness/separate-user/self-check.js';
-import { PAGE_COMMAND, TOOL_FILES, TOOL_URL, inKeysDirCheck, pageChecks, pageProblems, toolLayoutOf, toolUnit } from './harness/separate-user/tool-layout.js';
+import { PAGE_COMMAND, TOOL_FILES, TOOL_URL, pageChecks, pageProblems, toolLayoutOf, toolUnit } from './harness/separate-user/tool-layout.js';
 import { FAULTS } from './harness/separate-user/tool-user.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -440,9 +440,9 @@ describe('the tool server as its own user (21B contracts §6.3)', () => {
 
   it("the page's commands write the server's files as the server's user, never as root", () => {
     const step = page.slice(page.indexOf('**2. The certificate.**'), page.indexOf('**4. The service.**'));
-    const writes = step.split('\n').filter((line) => /^(?!rm ).*\/srv\/mcpack-/.test(line) && !line.startsWith('`'));
+    const writes = step.split('\n').filter((line) => /^(?!rm ).*(?:\/srv\/mcpack-|\/run\/mcpack-keys)/.test(line) && !line.startsWith('`'));
     expect(writes).toHaveLength(4);
-    for (const line of writes) expect(line).toMatch(/sudo -u (mcpack-(?:tool|gate)) sh -c 'cd \/srv\/\1(?:\/private)? && rm -f (\S+) && umask 077 && cat > \2'/);
+    for (const line of writes) expect(line).toMatch(/sudo -u (mcpack-(?:tool|gate)) sh -c 'cd \/(?:srv\/\1|run\/mcpack-keys) && rm -f (\S+) && umask 077 && cat > \2'/);
   });
 
   it("the page's checks of the rest of the layout are five, and the service they expect is the documented one", () => {
@@ -451,16 +451,6 @@ describe('the tool server as its own user (21B contracts §6.3)', () => {
     for (const { commands, prints } of checks) expect([commands.includes('#>'), prints.length > 0]).toEqual([false, true]);
     expect(page).toContain(`\nExecStart=${PAGE_COMMAND}\n`);
     expect(checks[0]!.prints[0]).toContain(`argv[]=${PAGE_COMMAND} ;`);
-  });
-
-  it("on the job's layout only the gate's copy of the credential moves, and `ls` lines stay in name order", () => {
-    const page = pageChecks();
-    const moved = page.map(inKeysDirCheck);
-    expect(moved[1]!.commands).not.toContain('/private/tool-token');
-    expect(moved[1]!.prints.filter((line) => line.startsWith('-') || line.startsWith('d')).map((line) => line.split(' ').at(-1))).toEqual([
-      '/root', '/run/mcpack-keys/tool-token', '/srv', '/srv/mcpack-gate', '/srv/mcpack-gate/private', '/srv/mcpack-tool', '/srv/mcpack-tool/key.pem', '/srv/mcpack-tool/token',
-    ]);
-    expect([moved[0], moved[2], moved[3], moved[4]]).toEqual([page[0], page[2], page[3], page[4]]);
   });
 
   it('a part of the page that prints something else says which lines, and one that runs too long says so', () => {
@@ -484,6 +474,10 @@ describe('the tool server as its own user (21B contracts §6.3)', () => {
 
   it("TU-1 and TU-2: the job tries the gate's keys, journal and process as the tool server, and three faults must fail it", () => {
     expect(provenBy('TU-1')).toEqual(['tool-as-gate-user', 'tool-with-capabilities', 'gate-directory-open']);
+  });
+
+  it('the job starts the gate with its key file on the disk, and that must fail it', () => {
+    expect(provenBy('gate')).toEqual(['key-file-on-a-disk']);
   });
 
   it('TU-3: the job approves a held refund on that server, and a second delivery must fail it', () => {

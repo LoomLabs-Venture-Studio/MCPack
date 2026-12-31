@@ -54,27 +54,8 @@ export const TOOL_PORT = 17443;
 /** The exact address the server listens on, never `localhost` (§6.3, 5). */
 export const TOOL_URL = `https://127.0.0.1:${TOOL_PORT}/mcp`;
 export const TOOL_SERVICE = 'mcpack-tool.service';
-/** The gate's memory directory in the job's layout: the keys and the credentials it reads, never on a disk. */
+/** The gate's memory directory, the page's: the keys and the credentials it reads, never on a disk. */
 export const KEYS_DIR = '/run/mcpack-keys';
-const PAGE_TOKEN = '/srv/mcpack-gate/private/tool-token';
-
-/**
- * The page's commands with the gate's copy of the credential in {@link KEYS_DIR}, where the job keeps it: the page's
- * layout has it in the private directory, on the disk. Nothing else of the commands changes.
- */
-export function inKeysDir(commands: string): string {
-  return commands.replaceAll('cd /srv/mcpack-gate/private && rm -f tool-token', `cd ${KEYS_DIR} && rm -f tool-token`).replaceAll(PAGE_TOKEN, `${KEYS_DIR}/tool-token`);
-}
-
-/** A part of the page's checks, run on the job's layout. `ls` sorts its names, so its lines are sorted by name too. */
-export function inKeysDirCheck(check: PageCheck): PageCheck {
-  const prints = check.prints.map(inKeysDir);
-  const listed = prints.flatMap((line, i) => (/^[d-][rwx-]{9} /.test(line) ? [i] : []));
-  const name = (line: string): string => line.slice(line.lastIndexOf(' ') + 1);
-  const sorted = listed.map((i) => prints[i]!).sort((a, b) => (name(a) < name(b) ? -1 : 1));
-  listed.forEach((at, i) => (prints[at] = sorted[i]!));
-  return { ...check, commands: inKeysDir(check.commands), prints };
-}
 
 /** The server and the file it imports, from examples/e2e. */
 export const TOOL_FILES = ['https-upstream.mjs', 'counting-tools.mjs'] as const;
@@ -191,6 +172,6 @@ export function stageTool(root: string, options: { repo: string; node: string; p
   // Each user writes its own files, so its directory must be its own first. install-fixture.sh gives the rest its owners.
   if (root === '') for (const [user, dir] of [['mcpack-tool', tool.data], ['mcpack-gate', dirname(tool.gateToken)]] as const) execFileSync('/usr/bin/chown', [`${user}:${user}`, dir]);
   installCertificates(root);
-  runPage(inKeysDir(pageBlock('**3. The credential.**')), root, '/');
+  runPage(pageBlock('**3. The credential.**'), root, '/');
   return readFileSync(tool.gateToken, 'utf8').trim();
 }

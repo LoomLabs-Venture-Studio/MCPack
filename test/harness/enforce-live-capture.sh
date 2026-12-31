@@ -55,7 +55,7 @@ clean() {
   tr -d '\000\r' | cut -c1-4000
 }
 
-CHECK_ID_RE='(root|privileges|ancestor_user|owner|mode|launcher|upstream|sudo|wsl|developer_approver|declaration)'
+CHECK_ID_RE='(root|privileges|ancestor_user|owner|mode|secrets|launcher|upstream|sudo|wsl|developer_approver|declaration)'
 KEEP_START_RE='^(MCPack: |su-gate: )'
 KEEP_CHECK_RE="^(${CHECK_ID_RE} (pass|fail|declared|unreadable|not run here)|enforce check: )"
 KEEP_VERIFY_RE='^(journal|writer|damage|checkpoints): '
@@ -157,7 +157,7 @@ exit_of() {
 # The check IDs a refusal line names, in the order the check runs them.
 ids_in_refusal() {
   local line="$1" id found=""
-  for id in root privileges ancestor_user owner mode launcher upstream sudo wsl developer_approver declaration; do
+  for id in root privileges ancestor_user owner mode secrets launcher upstream sudo wsl developer_approver declaration; do
     if echo "$line" | grep -q -E "(failed: |\); )${id} \("; then
       found="${found:+$found }$id"
     fi
@@ -180,6 +180,11 @@ judge_check() {
       *) verdict FAIL "check.$id" "${status:-missing}" ;;
     esac
   done
+  status="$(echo "$report" | grep -E '^secrets ' | head -n 1 | cut -d' ' -f2-)"
+  case "$status" in
+    declared*) verdict PASS check.secrets "declared: the key file is in memory" ;;
+    *) verdict FAIL check.secrets "${status:-missing}" ;;
+  esac
   status="$(echo "$report" | grep -E '^sudo ' | head -n 1 | cut -d' ' -f2-)"
   case "$status" in
     pass*) verdict PASS check.sudo "pass" ;;
