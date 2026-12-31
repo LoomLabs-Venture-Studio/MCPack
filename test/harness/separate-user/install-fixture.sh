@@ -7,9 +7,10 @@
 #    (gate.mjs, the counting upstream, @llvs/mcpack and its SDK closure); the Perl upstream in /opt/mcpack-perl;
 #    HOME /srv/mcpack-gate (0755) and its private directory (0700: the manifests, the token table's digests); the
 #    gate's memory directory /run/mcpack-keys (0700: the upstream's secret file, the gate's copy of the tool server's
-#    credential) and the approver's own, /run/mcpack-approver (0700: its token); the tool server that runs as its own user (21B §6.3: its code in /opt/mcpack-tool, its
-#    data, certificate, key and credential in /srv/mcpack-tool, its service file, and the gate's CA file and copy of
-#    the credential); and, root's only, the harness's own secrets and the grant.
+#    credential) and the approver's own, /run/mcpack-approver (0700: its token); the tool server that runs as its own
+#    user (21B §6.3: its code in /opt/mcpack-tool, its data and certificate in /srv/mcpack-tool, its key and credential
+#    in its memory directory /run/mcpack-tool, its service file, and the gate's CA file and copy of the credential); and,
+#    root's only, the harness's own secrets and the grant.
 # 2. Then what needs root: the code and HOME root's, the private directory the gate user's; the grant checked with
 #    visudo and installed as /etc/sudoers.d/mcpack-gate; then keys-service.ts, which encrypts new deployment keys and
 #    the staged credentials and starts the page's mcpack-keys.service, the only way they then reach the gate's memory
@@ -67,6 +68,7 @@ loader="file://$repo/node_modules/tsx/dist/loader.mjs"
 priv="$root/srv/mcpack-gate/private"
 keys="$root/run/mcpack-keys"
 approver="$root/run/mcpack-approver"
+tool="$root/run/mcpack-tool"
 secrets="$root/root/mcpack-separate-user"
 
 privileged() {
@@ -80,9 +82,9 @@ privileged() {
 
 # The memory directories, checked before a key or a token is written into them.
 if [ "$dry" -eq 1 ]; then
-  echo "install: (dry run, not run) the check that $keys and $approver are on tmpfs or ramfs"
+  echo "install: (dry run, not run) the check that $keys, $approver and $tool are on tmpfs or ramfs"
 else
-  for memory in "$keys" "$approver"; do
+  for memory in "$keys" "$approver" "$tool"; do
     install -d -m 0700 "$memory"
     fs="$(stat -f -c %T "$memory")"
     case "$fs" in
@@ -103,7 +105,7 @@ else
   "$node" --import "$loader" "$here/enforce-example.ts" stage
 fi
 
-# 2. Owners: the code and HOME root's, the private directory the gate user's. The tool server's directory is its own
+# 2. Owners: the code and HOME root's, the private directory the gate user's. The tool server's directories are its own
 # already: stage runs the page's commands, by which each user writes its own files.
 privileged chown -R root:root "$root/opt/mcpack-node" "$root/opt/mcpack-gate" "$root/opt/mcpack-perl" "$root/usr/local/sbin/mcpack-gate-launcher"
 privileged chown root:root "$root/srv" "$root/srv/mcpack-gate"
@@ -140,7 +142,7 @@ for path in "$root/opt/mcpack-node/bin/node" "$root/usr/bin/node" "$root/usr/loc
   "$root/opt/mcpack-gate/gate.mjs" "$root/opt/mcpack-gate/deployment.json" "$root/opt/mcpack-perl/server.pl" "$root/srv/mcpack-gate" "$priv" \
   "$keys" "$approver" "$keys/keys.json" "$priv/manifest-flow.json" "$priv/manifest-perl.json" "$priv/tokens.json" "$keys/upstream-token" \
   "$keys/tool-token" "$approver/approver.token" "$root/opt/mcpack-gate/tool-ca.pem" "$root/opt/mcpack-tool" "$root/etc/systemd/system/mcpack-tool.service" \
-  "$root/srv/mcpack-tool" "$root/srv/mcpack-tool/cert.pem" "$root/srv/mcpack-tool/key.pem" "$root/srv/mcpack-tool/token"; do
+  "$root/srv/mcpack-tool" "$root/srv/mcpack-tool/cert.pem" "$tool" "$tool/key.pem" "$tool/token"; do
   echo "install: $(stat -c '%A %U:%G' "$path") $path"
 done
 if [ "$dry" -eq 0 ]; then

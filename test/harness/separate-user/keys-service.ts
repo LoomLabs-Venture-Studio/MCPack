@@ -37,7 +37,7 @@ import {
 } from './enforce-example.js';
 import type { Ctx } from './enforce-example.js';
 import { LOOKUP } from '../../../examples/e2e/requests.js';
-import { KEYS_DIR, pageBlock, replaceOnce, toolLayoutOf } from './tool-layout.js';
+import { KEYS_DIR, pageBlock, replaceOnce } from './tool-layout.js';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 export const KEYS_SERVICE = 'mcpack-keys.service';
@@ -152,12 +152,11 @@ function searchDisks(): void {
     .slice(1)
     .map((line) => line.split(/\s+/)[0]!)
     .filter((path) => path.startsWith('/'));
-  // The tool server's own copy of its credential is its user's, on the disk by the page's layout. Swap files hold
-  // whatever memory was swapped out, which the page says.
-  const left = [toolLayoutOf('').token, ...swaps];
+  // Swap files hold whatever memory was swapped out, which the page says.
+  const left = swaps;
   const mounts = diskMounts(readFileSync('/proc/self/mounts', 'utf8'));
   check(existsSync(MARK), 'disk', `${MARK}, made before any key or credential, is there`);
-  note('disk', `searching, under ${mounts.join(' ')}, every file changed since before the keys and credentials were made; left out: ${left.join(', ')} (the tool server's own copy; active swap), file systems in memory or made by the kernel, read-only squashfs images; deleted files aren't searched`);
+  note('disk', `searching, under ${mounts.join(' ')}, every file changed since before the keys and credentials were made; left out: ${left.join(', ') || 'no file'} (active swap), file systems in memory or made by the kernel, read-only squashfs images; deleted files aren't searched`);
   // In memory, so that the search doesn't find its own list of what to look for.
   const scratch = mkdtempSync('/dev/shm/mcpack-search-');
   try {

@@ -9,8 +9,11 @@
  * The containers the leg runs in get SYS_PTRACE, so its root can read other users' /proc; the gate drops every
  * capability. MCPACK_HOSTS_KEEP=1 keeps the containers; MCPACK_HOSTS_DEBUG=1 prints every docker call.
  *
+ * Everything it makes on the Docker machine has a name of its own, starting `mcpack-hosts`, and only that is removed:
+ * a real gate's volume, container and /run/mcpack-keys stay as they are.
+ *
  * What differs from the page: `billing-token` is the flow gate's `upstream-token` (and its `tool-token`, which the
- * leg reads, goes in the same way); gpg takes its passphrase from a file; image names and uids are the containers'.
+ * leg reads, goes in the same way), and those names. The person's commands are typed at a terminal, as printed.
  */
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -19,16 +22,20 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { keyIdsOf } from '../separate-user/keys-service.js';
-import { pageBlock, replaceOnce } from '../separate-user/tool-layout.js';
+import { handOut, pageBlock, replaceOnce, toolCommand, toolLayoutOf, toolLines } from '../separate-user/tool-layout.js';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 const IMAGE = 'mcpack-hosts-gate';
 const CREDENTIALS = ['upstream-token', 'tool-token'] as const;
 const LAUNCH = ['setpriv', '--reuid=mcpack-gate', '--regid=mcpack-gate', '--init-groups', '/usr/local/sbin/mcpack-gate-launcher'];
 const PASSED = 'MCPack: enforce mode: the separate-OS-user check passed: ';
-const created = { containers: new Set<string>(), dirs: [] as string[] };
-/** The journal's volume, as the page names it. */
-const VOLUME = 'mcpack-private';
+const created = { containers: new Set<string>(), dirs: [] as string[], shared: false };
+/** The journal's volume, where the page has `mcpack-private`. */
+const VOLUME = 'mcpack-hosts-private';
+/** The stand-in host's /run: a directory of its own in the Docker machine's, in memory. */
+const HOST_RUN = '/run/mcpack-hosts';
+/** The stand-in host's image: the plain base, with no account of MCPack's. */
+const PLAIN = 'node:22-bookworm';
 
 // ─── Docker ────────────────────────────────────────────────────────────────────
 
@@ -43,7 +50,7 @@ function run(command: string, args: readonly string[], input = '', env: Record<s
 function ok(args: readonly string[], input = '', env: Record<string, string> = {}): string {
   const done = run('docker', args, input, env);
   if (process.env.MCPACK_HOSTS_DEBUG) process.stderr.write(`+ ${args.join(" ").slice(0, 300)} => ${done.status}\n${done.out.slice(-600)}\n`);
-  if (done.status !== 0) throw new Error(`docker ${args.slice(0, 6).join(' ')}… exit ${String(done.status)}:\n${done.out}`);
+  if (done.status !== 0) throw new Error(`docker ${args.join(' ').slice(0, 160)}… exit ${String(done.status)}:\n${done.out}`);
   return done.out;
 }
 function check(passed: boolean, what: string, detail = ''): void {
@@ -75,23 +82,67 @@ function variant(tag: string, files: Record<string, string>, options: { keys?: s
   return tag;
 }
 
-// ─── The values: what an operator keeps off the machine ────────────────────────
+// ─── A terminal ────────────────────────────────────────────────────────────────
+
+/** Types each text into a root shell on a pty and waits for its answer. Prints the session, without the screen's control codes. */
+const TERMINAL = String.raw`
+import fcntl, json, os, pty, re, select, struct, sys, termios, time
+steps = json.load(sys.stdin)
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ['TERM'] = 'xterm'
+    os.execvp('bash', ['bash', '--norc', '-i'])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
+session = ''
+for text, answer in steps:
+    os.write(fd, text.encode())
+    seen, end = '', time.monotonic() + 60
+    while not re.search(answer, seen, re.M):
+        if time.monotonic() > end:
+            sys.exit(session + seen + '\nno answer like ' + answer)
+        if select.select([fd], [], [], 1)[0]:
+            seen = re.sub(r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][A-Z0-9]|\r', '', seen + os.read(fd, 65536).decode(errors='replace'))
+    session += seen
+print(session)`;
+const DONE = '^done$';
+const typed = (name: string, ...steps: readonly (readonly [text: string, answer: string])[]): string =>
+  ok(['exec', '-i', name, 'python3', '-c', TERMINAL], JSON.stringify([['', '# $'], ...steps]));
+
+// ─── The files: what an operator keeps off the machine ─────────────────────────
 
 interface Values {
   readonly keys: string;
   readonly ids: string;
   readonly files: Record<string, string>;
 }
-/** New deployment keys (the page's `keys init` line, from the person's section) and fresh credential values. */
+const NEW = '/run/mcpack-new';
+/** The page's list of files, with this gate's credentials (and `more`) for `billing-token`. */
+const listed = (block: string, ...more: readonly string[]): string => replaceOnce(block, 'keys.json billing-token', ['keys.json', ...CREDENTIALS, ...more].join(' '));
+/** The page's `mcpack-hand-out` for this gate's files, or with the lines of a tool server that has its own user. */
+function handOutScript(toolServer = false): string {
+  const [keys, credential] = pageBlock('**The script that hands them out.**').trimEnd().split('\n').slice(-2) as [string, string];
+  const line = (name: string): string => `${credential.replaceAll('billing-token', name)}\n`;
+  return handOut(`${keys}\n${line('upstream-token')}${toolServer ? toolLines() : line('tool-token')}`);
+}
+const install = (name: string, path: string, text: string): string => shell(name, `cat > ${path} && chmod 0755 ${path}`, text);
+/** What lies in the container's /run/mcpack-new, `printed` being what `keys init` said. */
+const valuesIn = (name: string, printed: string): Values => ({
+  keys: shell(name, `cat ${NEW}/keys.json`),
+  ids: JSON.stringify({ keyIds: keyIdsOf(printed) }),
+  files: Object.fromEntries(CREDENTIALS.map((credential) => [credential, shell(name, `cat ${NEW}/${credential}`)])),
+});
+/** The page's first block, typed in the container; `tool-token` is the image's, which the leg reads. */
+function make(name: string): Values {
+  const block = pageBlock('**Make the files, once.**').replaceAll('billing-token', 'upstream-token');
+  const printed = typed(name, [block, '\\(mode 600\\): .+\n'], [`${randomBytes(32).toString('base64url')}\n\x04`, DONE]);
+  shell(name, `cp /root/staged/tool-token ${NEW}/`);
+  return valuesIn(name, printed);
+}
 function values(): Values {
-  const made = pageBlock('**Make the archive once,**').split('\n')[0]!;
-  const name = start('mcpack-hosts-values', [], IMAGE);
-  const printed = shell(name, `${made}\necho "DIR $d"`);
-  const dir = /^DIR (.+)$/m.exec(printed)![1]!;
-  const keys = shell(name, `cat ${dir}/keys.json`);
-  const staged = shell(name, 'cat /root/staged/tool-token').trim();
+  const name = start('mcpack-hosts-values', ['--tmpfs', '/run:mode=0755'], IMAGE);
+  const v = make(name);
   ok(['rm', '-f', name]);
-  return { keys, ids: JSON.stringify({ keyIds: keyIdsOf(printed) }), files: { 'upstream-token': `${randomBytes(32).toString('base64url')}\n`, 'tool-token': `${staged}\n` } };
+  return v;
 }
 const all = (v: Values): readonly (readonly [string, string])[] => [['keys.json', v.keys], ...CREDENTIALS.map((name) => [name, v.files[name]!] as const)];
 
@@ -125,24 +176,34 @@ const until = (test: () => boolean): boolean => {
 // ─── A person ──────────────────────────────────────────────────────────────────
 
 function person(): void {
-  const v = values();
   // /run in memory, as on a Linux machine with systemd.
   const name = start('mcpack-hosts-person', ['--tmpfs', '/run:exec,mode=0755'], IMAGE);
-  const passphrase = randomBytes(24).toString('base64url');
-  shell(name, 'umask 077 && cat > /dev/shm/passphrase', passphrase);
-  const batch = (block: string, option: string): string => replaceOnce(block, option, `${option} --batch --pinentry-mode loopback --passphrase-file /dev/shm/passphrase`);
-  // The archive: the page's commands, both credentials, the keys from the off-machine copy in place of new ones.
-  const make = batch(pageBlock('**Make the archive once,**'), 'gpg -c');
-  const lines = make.trimEnd().split('\n');
-  check(lines.length === 3, 'the page makes the archive in three lines');
-  shell(name, 'd=$(mktemp -d -p /dev/shm) && umask 077 && cat > "$d/keys.json" && echo "$d" > /dev/shm/dir', v.keys);
-  for (const credential of CREDENTIALS) shell(name, `d=$(cat /dev/shm/dir); ${lines[1]!.replaceAll('billing-token', credential)}`, v.files[credential]!);
-  shell(name, `d=$(cat /dev/shm/dir); ${lines[2]!.replaceAll('billing-token', CREDENTIALS.join(' '))}`);
+  const passphrase = `${randomBytes(24).toString('base64url')}\r`;
+  const made = make(name);
+  // This server also has a tool server with a user of its own: the page's steps for its key and credential.
+  install(name, '/usr/local/sbin/mcpack-hand-out', handOutScript(true));
+  for (const heading of ['**2. The certificate.**', '**Make the credential**']) typed(name, [pageBlock(heading), DONE]);
+  const v = { ...made, files: valuesIn(name, `(mode 600): x y`).files };
+  const archive = listed(pageBlock('**Make the archive,**'), 'key.pem');
+  const [first, again, open] = ['Enter passphrase', 're-enter', 'passphrase for decryption'];
+  // A file that isn't there, first: the block stops, and nothing is lost.
+  typed(name, [archive.replace('key.pem', 'no-such-file'), 'no-such-file: Cannot stat[\\s\\S]*# $']);
+  check(shell(name, `ls ${NEW} /root/*.gpg 2>&1 || true`).includes('keys.json') && !shell(name, 'ls /root').includes('gpg'), 'with a file missing the archive block stops: no archive, and the plain files are still there');
+  typed(name, [archive, first!], [passphrase, again!], [passphrase, open!], [passphrase, DONE]);
+  check(typed(name, [archive, '# $']).includes('\nmove the old archive away first\n'), 'made at a terminal and opened once; a second archive is refused while the first is there');
+  shell(name, `rm -r ${NEW} /run/mcpack-keys /run/mcpack-tool`); // the restart
   const launch = 'sudo -u mcpack-agent sudo -n -u mcpack-gate /usr/local/sbin/mcpack-gate-launcher < /dev/null 2>&1 || true';
-  check(shell(name, `${launch}`).includes("isn't there"), 'before the commands of after a restart, the start is refused: the file isn\'t there');
-  shell(name, batch(pageBlock('**After each restart,**'), 'gpg --no-symkey-cache'));
-  shell(name, 'rm /dev/shm/passphrase /dev/shm/dir');
-  startsAndPasses(shell(name, launch), "the person's archive, opened by the page's two commands");
+  check(shell(name, launch).includes("isn't there"), "after a restart, before the page's commands, the start is refused: the file isn't there");
+  typed(name, [pageBlock('**Open the archive,**'), open!], [passphrase, DONE], [pageBlock('**Then hand the files out,**'), DONE]);
+  startsAndPasses(shell(name, launch), "the person's archive, opened and handed out by the page's commands");
+  const tool = toolLayoutOf('');
+  check(
+    shell(name, `stat -c '%a %U' ${tool.memory} ${tool.key} ${tool.token} | tr '\\n' ' '; [ -e ${NEW} ] || echo gone`).trim() === '700 mcpack-tool 600 mcpack-tool 600 mcpack-tool gone',
+    "the same archive filled the tool server's own directory, and the plain files are gone",
+  );
+  ok(['exec', '-d', '-u', 'mcpack-tool', name, 'sh', '-c', `exec ${toolCommand('/opt/mcpack-node/bin/node', tool)}`]);
+  const answer = (header: string): string => run('docker', ['exec', '-i', name, 'bash', '-c', `curl -s -o /dev/null -w '%{http_code}' --cacert ${tool.ca} -X POST ${header} https://127.0.0.1:17443/mcp`]).out;
+  check(until(() => answer('') === '401') && !['401', '000'].includes(answer(`-H "Authorization: Bearer $(cat ${tool.gateToken})"`)), "the tool server runs on them: it takes the gate's copy of the credential and refuses a request without it");
   diskClean(name, v);
   flow(name, v);
 }
@@ -150,54 +211,70 @@ function person(): void {
 // ─── Docker and Compose ────────────────────────────────────────────────────────
 
 function docker(): void {
-  const v = values();
-  const uid = ok(['run', '--rm', IMAGE, 'id', '-u', 'mcpack-gate']).trim();
-  const gid = ok(['run', '--rm', IMAGE, 'id', '-g', 'mcpack-gate']).trim();
-  const named = (text: string): string => text.replaceAll('mcpack-gate-image', IMAGE);
+  const own = 'mcpack-hosts-tmpfs';
+  const named = (text: string): string =>
+    text
+      .replaceAll('mcpack-gate-image', IMAGE)
+      .replaceAll('mcpack-private', VOLUME)
+      .replaceAll('--name mcpack-gate ', `--name ${own} `)
+      .replaceAll(/\/run\/(mcpack-(?:keys|new)):\/run/g, (_, dir: string) => `${HOST_RUN}/${dir}:/run`);
+  const command = (line: string): readonly string[] => named(line.trim()).replace(/^docker /, '').split(' ');
   const approver = ['--tmpfs', '/run/mcpack-approver'];
-  const fresh = (): Ran => run('docker', ['volume', 'rm', '-f', VOLUME]);
-  fresh();
+  created.shared = true;
 
-  // The host's memory directory, made by the page's commands in a container that shares it.
-  const host = start('mcpack-hosts-host', ['-v', '/run/mcpack-keys:/run/mcpack-keys'], IMAGE);
-  const [, install, ...writes] = pageBlock('**The host\'s memory directory mounted in**').trimEnd().split('\n');
-  shell(host, `rm -f /run/mcpack-keys/*; ${install!.replaceAll('"$uid"', uid).replace('sudo ', '')}`);
-  for (const [file, text] of all(v)) {
-    const line = writes.find((entry) => entry.includes(file === 'keys.json' ? 'keys.json' : 'billing-token'))!;
-    shell(host, replaceOnce(line.replaceAll('#$uid', `#${uid}`).replaceAll('billing-token', file), ` < ${file}`, ''), text);
-  }
-  const mounted = named(pageBlock('(`keys.json` and `billing-token` here are copies')).trim();
-  const flags = mounted.replace(/^docker run -i --rm /, '').replace(` ${IMAGE}`, '').split(' ');
-  check(flags.includes(`${VOLUME}:/srv/mcpack-gate/private`), "the page's run line keeps the journal on a volume", mounted);
-  startsAndPasses(ok(['run', '--rm', ...flags, IMAGE]), "the host's directory mounted in");
+  // The host: the page's lines run in a plain image, where no account has the gate's number.
+  const host = start('mcpack-hosts-host', ['-v', `${HOST_RUN}:/run`], PLAIN);
+  shell(host, `rm -rf /run/mcpack-new /run/mcpack-keys; mkdir -m 0700 ${NEW}`);
+  const number = pageBlock('**Nobody on the host may have that number.**');
+  check(run('docker', ['exec', host, 'bash', '-c', number]).out === '', "the page's look for the number prints nothing on the host");
+  check(run('docker', ['run', '--rm', IMAGE, 'bash', '-c', number]).out.split('\n').length === 3, 'and names the account and the group where they are');
+  const before = /put `(docker run [^`]+)` before the `([^`]+)` command/.exec(pageText())!;
+  const init = pageBlock('**Make the files, once.**').split('\n').find((line) => line.startsWith(`${before[2]!} `))!;
+  const printed = ok([...command(before[1]!), ...init.split(' ')]);
+  shell(host, `cat > ${NEW}/upstream-token`, `${randomBytes(32).toString('base64url')}\n`);
+  shell(host, `cat > ${NEW}/tool-token`, ok(['run', '--rm', IMAGE, 'cat', '/root/staged/tool-token']));
+  const v = valuesIn(host, printed);
+  install(host, '/usr/local/sbin/mcpack-hand-out', handOutScript().replaceAll('put mcpack-gate ', 'put 61000 '));
+  shell(host, '/usr/local/sbin/mcpack-hand-out');
+  check(new Set(shell(host, `stat -c '%u:%g' /run/mcpack-keys /run/mcpack-keys/*`).trim().split('\n')).size === 1 && shell(host, 'stat -c %u:%g /run/mcpack-keys').trim() === '61000:61000', "the files on the host are the image's number's");
+  const script = pageBlock('**The host\'s memory directory mounted in.**');
+  const mounted = command(/ (docker run .*)$/m.exec(script)![1]!);
+  const flags = mounted.slice(mounted.indexOf('--rm') + 1, -1);
+  startsAndPasses(ok(mounted), "the host's directory mounted in, by the page's line");
   let name = start('mcpack-hosts-mounted', [...flags, ...approver], IMAGE);
+  check(ok(['inspect', '-f', '{{.HostConfig.LogConfig.Type}} {{.LogPath}}', name]).trim() === 'none', "Docker keeps no log of that container's output");
   diskClean(name, v);
   flow(name, v);
   ok(['restart', '-t', '1', name]);
   check(shell(name, 'ls /run/mcpack-keys').includes('keys.json'), 'after a container restart the mounted directory still has its files');
+  ok(['rm', '-f', name]);
+
+  // A volume keeps its old manifest; the page's line brings the image's in.
+  const manifest = '/srv/mcpack-gate/private/manifest-flow.json';
+  const volume = ['run', '--rm', '-v', `${VOLUME}:/srv/mcpack-gate/private`, IMAGE];
+  ok([...volume, 'sh', '-c', `echo old > ${manifest}`]);
+  ok(command(pageBlock('**Keep the journal on a volume.**').replaceAll('manifest.json', 'manifest-flow.json')));
+  check(ok([...volume, 'stat', '-c', '%U %a', manifest]).startsWith('mcpack-gate 600') && ok([...volume, 'cat', manifest]).includes('mcpackManifest'), "the page's line brings the image's manifest into an old volume, as the gate's user");
 
   // The container's own --tmpfs, with the page's waiting entry script.
   const waiting = variant(`${IMAGE}-wait`, { '/usr/local/sbin/mcpack-wait': pageBlock('**A directory of the container\'s own**') });
-  const launchLine = pageBlock('**Start the container with it:**').trimEnd().split('\n')[2]!;
-  check(launchLine.startsWith('docker run -d -i --name mcpack-gate --tmpfs'), "the page's run line", launchLine);
-  const fill = pageBlock('**Then fill it,**').trimEnd().split('\n');
-  const own = `/run/mcpack-keys:mode=0700,uid=${uid},gid=${gid}`;
-  const journal = ['-v', `${VOLUME}:/srv/mcpack-gate/private`];
-  check(launchLine.includes(journal[1]!), "and so does the --tmpfs line", launchLine);
-  const filled = (container: string): void => {
-    for (const [file, text] of all(v)) {
-      const line = fill.find((entry) => entry.includes(file === 'keys.json' ? 'keys.json' : 'billing-token'))!;
-      const commands = /sh -c '(.+)' < /.exec(line)![1]!.replaceAll('billing-token', file);
-      ok(['exec', '-i', '-u', 'mcpack-gate', container, 'sh', '-c', commands], text);
-    }
-    ok(['exec', '-u', 'mcpack-gate', container, 'touch', '/run/mcpack-keys/ready']);
+  const launch = command(pageBlock('**Start the container with it:**')).map((word) => (word === IMAGE ? waiting : word));
+  const local = mkdtempSync(join(tmpdir(), 'mcpack-hosts-'));
+  created.dirs.push(local);
+  for (const [file, text] of all(v)) writeFileSync(join(local, file), text, { mode: 0o600 });
+  /** The page's block, on this machine, from a copy of the files. `exec` stands for its `docker exec`. */
+  const filled = (exec = `docker exec -i -u mcpack-gate ${own}`): void => {
+    const done = run('bash', ['-c', replaceOnce(listed(pageBlock('**Then fill it,**')), NEW, local).replaceAll(/docker exec (?:-i )?-u mcpack-gate mcpack-gate/g, exec)]);
+    check(done.status === 0 && /^done$/m.test(done.out), "the page's block fills the waiting container", done.out);
   };
-  name = start('mcpack-hosts-tmpfs', ['-i', '--tmpfs', own, ...journal, '--entrypoint', '/usr/local/sbin/mcpack-wait'], waiting, LAUNCH);
-  check(!ok(['logs', name]).includes('MCPack:'), 'the entry script waits: nothing has started');
-  filled(name);
-  check(until(() => ok(['logs', name]).includes(PASSED)), "filled from outside, the gate starts", ok(['logs', name]));
-  name = start('mcpack-hosts-tmpfs', ['--tmpfs', own, ...journal, ...approver], waiting);
-  filled(name);
+  run('docker', ['rm', '-f', own]);
+  created.containers.add(own);
+  ok(launch);
+  check(!ok(['logs', own]).includes('MCPack:'), 'the entry script waits: nothing has started');
+  filled();
+  check(until(() => ok(['logs', own]).includes(PASSED)), 'filled from outside, the gate starts', ok(['logs', own]));
+  name = start(own, ['--tmpfs', launch[launch.indexOf('--tmpfs') + 1]!, '-v', `${VOLUME}:/srv/mcpack-gate/private`, ...approver], waiting);
+  filled();
   flow(name, v);
   ok(['restart', '-t', '1', name]);
   check(shell(name, 'ls -A /run/mcpack-keys').trim() === '', 'after a container restart the --tmpfs directory is empty');
@@ -211,12 +288,12 @@ function docker(): void {
     writeFileSync(path, text);
     return path;
   };
-  const up = (path: string, ...args: string[]): string => ok(['compose', '-p', 'mcpack-hosts', '-f', path, ...args], '', { GATE_UID: uid, GATE_GID: gid });
+  const up = (path: string, ...args: string[]): string => ok(['compose', '-p', 'mcpack-hosts', '-f', path, ...args]);
   startsAndPasses(up(file('mounted', named(first!)), 'run', '--rm', '-T', 'gate'), 'Compose, the mounted directory');
   const tmpfs = file('tmpfs', named(second!).replace(IMAGE, waiting));
   up(tmpfs, 'up', '-d');
-  const container = up(tmpfs, 'ps', '-q', 'gate').trim();
-  filled(container);
+  const [, exec] = /\(`docker (compose exec [^`]+)` does what/.exec(pageText())!;
+  filled(`docker compose -p mcpack-hosts -f ${tmpfs} ${exec!.replace('compose ', '')}`);
   check(until(() => up(tmpfs, 'logs', 'gate').includes(PASSED)), "Compose, --tmpfs and the waiting entry script: the gate starts", up(tmpfs, 'logs', 'gate'));
   up(tmpfs, 'down', '-t', '1');
   writeFileSync(join(compose, 'token'), 'a-value-on-the-host\n');
@@ -228,7 +305,6 @@ function docker(): void {
   }
   const env = start('mcpack-hosts-dash-e', ['-e', 'BILLING_TOKEN=visible-to-docker'], IMAGE);
   check(ok(['inspect', '-f', '{{json .Config.Env}}', env]).includes('visible-to-docker'), "docker run -e keeps the value in the container's configuration");
-  shell(host, 'rm -f /run/mcpack-keys/*');
 }
 const pageText = (): string => ok(['run', '--rm', IMAGE, 'cat', '/repo/docs/enforce-mode.md']);
 
@@ -265,24 +341,31 @@ function env(): void {
 
 // ─── A cloud machine, with stand-ins ───────────────────────────────────────────
 
-const STAND_IN = `require('node:http').createServer((q, s) => { const f = '/dev/shm/store' + q.url; try { s.end(require('node:fs').readFileSync(f)) } catch { s.statusCode = 404; s.end() } }).listen(80, '169.254.169.254')`;
+const STAND_IN = `for (const host of ['169.254.169.254', 'fd00:ec2::254']) require('node:http').createServer((q, s) => { const f = '/dev/shm/store' + q.url; try { s.end(require('node:fs').readFileSync(f)) } catch { s.statusCode = 404; s.end('<html>not found</html>') } }).listen(80, host)`;
 
 function cloud(): void {
-  const v = values();
-  // NET_ADMIN is for this container's own network only: the address on lo and the firewall rule.
+  // NET_ADMIN is for this container's own network only: the two addresses on lo and the firewall rules.
   const name = start('mcpack-hosts-cloud', ['--cap-add', 'NET_ADMIN', '--tmpfs', '/run:exec,mode=0755'], IMAGE);
-  shell(name, 'ip addr add 169.254.169.254/32 dev lo && mkdir -m 0700 /dev/shm/store');
-  for (const [file, text] of all(v)) shell(name, `umask 077 && cat > /dev/shm/store/${file}`, text);
+  const v = make(name);
+  shell(name, `ip addr add 169.254.169.254/32 dev lo; ip addr add fd00:ec2::254/128 dev lo nodad; mv ${NEW} /dev/shm/store`);
   ok(['exec', '-d', name, 'node', '-e', STAND_IN]);
-  shell(name, 'umask 022 && cat > /usr/local/sbin/mcpack-fetch-secret && chmod 0755 /usr/local/sbin/mcpack-fetch-secret', '#!/bin/sh\n# The stand-in for yours.\nexec curl -sf "http://169.254.169.254/$1"\n');
-  const fill = replaceOnce(pageBlock('**The script that fills the directory:**'), 'for name in keys.json billing-token; do', `for name in keys.json ${CREDENTIALS.join(' ')}; do`);
-  shell(name, 'cat > /usr/local/sbin/mcpack-fill-keys && chmod 0755 /usr/local/sbin/mcpack-fill-keys', fill);
-  check(until(() => run('docker', ['exec', name, 'curl', '-sf', '-o', '/dev/null', 'http://169.254.169.254/keys.json']).status === 0), 'the stand-in answers');
-  const as = (user: string): number | null => run('docker', ['exec', name, 'setpriv', `--reuid=${user}`, `--regid=${user}`, '--clear-groups', 'curl', '-sf', '-m', '5', '-o', '/dev/null', 'http://169.254.169.254/keys.json']).status;
-  check(as('mcpack-agent') === 0, 'before the rule the agent\'s account reaches the address');
-  shell(name, replaceOnce(pageBlock('**Close the metadata address to the agent.**'), 'sudo ', ''));
-  check(as('mcpack-agent') !== 0 && as('mcpack-gate') === 0, "with the page's rule mcpack-agent is refused and mcpack-gate gets through");
-  shell(name, '/usr/local/sbin/mcpack-fill-keys');
+  install(name, '/usr/local/sbin/mcpack-fetch-secret', '#!/bin/sh\n# The stand-in for yours.\nexec curl -s --fail "http://169.254.169.254/$1"\n');
+  install(name, '/usr/local/sbin/mcpack-hand-out', handOutScript());
+  const FILL = '/usr/local/sbin/mcpack-fill-keys';
+  install(name, FILL, listed(pageBlock('**The script that fills the directory:**')));
+  const gets = (user: string, host: string): boolean => run('docker', ['exec', name, 'setpriv', `--reuid=${user}`, `--regid=${user}`, '--clear-groups', 'curl', '-sf', '-m', '5', '-o', '/dev/null', `http://${host}/keys.json`]).status === 0;
+  const both = (user: string): string => ['169.254.169.254', '[fd00:ec2::254]'].map((host) => (gets(user, host) ? 'got' : 'refused')).join(' ');
+  check(until(() => both('root') === 'got got'), 'the stand-in answers at both addresses');
+  // 100005 is a number an account's subordinate range has.
+  const others = ['mcpack-agent', 'mcpack-tool', 'www-data', '100005', 'mcpack-gate'];
+  check(others.every((user) => both(user) === 'got got'), `before the rules every account reaches it: ${others.join(', ')}`);
+  shell(name, pageBlock('**Close the metadata address to everybody but root.**'));
+  check(both('root') === 'got got' && others.every((user) => both(user) === 'refused refused'), "with the page's rules root gets through and every one of them is refused, at both addresses");
+  shell(name, pageBlock("**A `KeyProvider` that reads the store runs as the gate's user**"));
+  check(gets('mcpack-gate', '169.254.169.254') && others.slice(0, -1).every((user) => both(user) === 'refused refused'), "the page's exception lets the gate's user through and nobody else");
+  shell(name, 'mv /dev/shm/store/tool-token /dev/shm/kept');
+  check(run('docker', ['exec', name, FILL]).status !== 0 && shell(name, `ls -d ${NEW} /run/mcpack-keys 2>/dev/null || true`) === '', 'a secret the store answers with an error page stops the script: nothing is handed out or left behind');
+  shell(name, `mv /dev/shm/kept /dev/shm/store/tool-token; ${FILL}`);
   startsAndPasses(shell(name, 'sudo -u mcpack-agent sudo -n -u mcpack-gate /usr/local/sbin/mcpack-gate-launcher < /dev/null 2>&1'), "the files the page's script fetched");
   shell(name, 'rm -r /dev/shm/store');
   flow(name, v);
@@ -316,11 +399,12 @@ function k8s(): void {
   const image = variant(`${IMAGE}-k8s`, {}, { keys: '/run/mcpack/keys' });
   const saved = spawnSync('bash', ['-c', `docker save ${image} | docker exec -i ${node} ctr images import -`], { encoding: 'utf8', timeout: 600_000 });
   check(saved.status === 0, 'the image is in the cluster', saved.stderr);
-  shell0(node, 'mkdir -p /tmp/secret');
-  for (const [file, text] of all(v)) ok(['exec', '-i', node, 'sh', '-c', `cat > /tmp/secret/${file}`], text);
+  shell0(node, `mkdir -m 0700 ${NEW}`);
+  for (const [file, text] of all(v)) ok(['exec', '-i', node, 'sh', '-c', `cat > ${NEW}/${file}`], text);
   check(until(() => kubectl(['get', 'serviceaccount', 'default']).status === 0), 'the default service account exists');
-  check(kubectl(['create', 'secret', 'generic', 'mcpack-keys', ...all(v).map(([file]) => `--from-file=/tmp/secret/${file}`)]).status === 0, 'the Secret is made');
-  const page = replaceOnce(pageBlock('**The pod:**', 'yaml'), 'for name in keys.json billing-token;', `for name in keys.json ${CREDENTIALS.join(' ')};`).replaceAll('image: mcpack-gate-image', `image: ${image}\n      imagePullPolicy: Never`);
+  const secret = replaceOnce(pageBlock('**Make the Secret**'), '--from-file=billing-token', CREDENTIALS.map((name) => `--from-file=${name}`).join(' '));
+  check(/^done$/m.test(shell0(node, secret)), "the Secret is made by the page's block");
+  const page = listed(pageBlock('**The pod:**', 'yaml')).replaceAll('image: mcpack-gate-image', `image: ${image}\n      imagePullPolicy: Never`);
   const pod = (name: string, manifest: string): void => {
     kubectl(['delete', 'pod', name, '--ignore-not-found', '--grace-period=1']);
     check(kubectl(['apply', '-f', '-'], manifest).status === 0, `pod ${name} applied`);
@@ -339,6 +423,7 @@ function k8s(): void {
   const modes = (): string => inPod("stat -f -c %T /run/mcpack; stat -c '%A %U:%G %n' /run/mcpack /run/mcpack/keys /run/mcpack/keys/*").out;
   const first = modes();
   process.stdout.write(first);
+  check(inPod('test ! -e /var/run/secrets/kubernetes.io').status === 0, "the pod holds no token of the cluster's");
   spawnSync('sleep', ['150']);
   check(modes() === first && first.includes('tmpfs') && first.includes('drwxr-xr-x root:root /run/mcpack\n'), 'after 150 s the kubelet has not opened the volume again');
   // The volume as the cluster gives it, and then open to every user without the sticky bit, which must be refused.
@@ -369,7 +454,8 @@ function image(): void {
   created.dirs.push(context);
   const copied = spawnSync('bash', ['-o', 'pipefail', '-c', `tar --null -T - -cf - | tar -xf - -C '${context}'`], { cwd: REPO, input: files, env: { ...process.env, COPYFILE_DISABLE: '1' } });
   check(copied.status === 0, 'the build context is copied');
-  const built = spawnSync('docker', ['build', '-t', IMAGE, '-f', join(context, 'test/harness/hosts/Dockerfile'), context], { stdio: 'inherit', env: { ...process.env, DOCKER_BUILDKIT: '1' } });
+  const account = /^RUN (groupadd .*)$/m.exec(pageBlock('Give `mcpack-gate` a fixed high number of its own:', 'dockerfile'))![1]!;
+  const built = spawnSync('docker', ['build', '-t', IMAGE, '--build-arg', `GATE_ACCOUNT=${account}`, '-f', join(context, 'test/harness/hosts/Dockerfile'), context], { stdio: 'inherit', env: { ...process.env, DOCKER_BUILDKIT: '1' } });
   check(built.status === 0, `the image ${IMAGE} is built`);
 }
 
@@ -388,7 +474,10 @@ try {
 } finally {
   if (process.env.MCPACK_HOSTS_KEEP === undefined) {
     for (const name of created.containers) run('docker', ['rm', '-f', '-v', name]);
-    run('docker', ['volume', 'rm', '-f', VOLUME]);
+    if (created.shared) {
+      run('docker', ['volume', 'rm', '-f', VOLUME]);
+      run('docker', ['run', '--rm', '-v', '/run:/host-run', PLAIN, 'rm', '-rf', HOST_RUN.replace('/run', '/host-run')]);
+    }
     for (const dir of created.dirs) rmSync(dir, { recursive: true, force: true });
   }
 }

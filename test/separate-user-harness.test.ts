@@ -26,7 +26,7 @@ import { IDENTITY, UPSTREAM_FILES, launcherText, withNodeFlags, layoutOf, packag
 import { PARSER_ONLY, PROBE_PATH, comparedCases } from './harness/separate-user/policy-vectors.js';
 import { selfCheck } from './harness/separate-user/self-check.js';
 import { PAGE_MKDIR } from './harness/separate-user/dev-shm.js';
-import { PAGE_COMMAND, TOOL_FILES, TOOL_URL, pageChecks, pageProblems, toolLayoutOf, toolUnit } from './harness/separate-user/tool-layout.js';
+import { PAGE_COMMAND, TOOL_FILES, TOOL_URL, handOut, pageBlock, pageChecks, pageProblems, toolLayoutOf, toolLines, toolUnit } from './harness/separate-user/tool-layout.js';
 import { FAULTS } from './harness/separate-user/tool-user.js';
 import { credentialCommands, encryptAgainCommands, diskMounts, keyCommands, keyIdsOf, keysUnit } from './harness/separate-user/keys-service.js';
 
@@ -478,22 +478,27 @@ describe('the tool server as its own user (21B contracts §6.3)', () => {
     expect(withoutCommand(documented!)).toBe(withoutCommand(toolUnit('/opt/mcpack-node/bin/node', toolLayoutOf(''))));
   });
 
-  it('the documented certificate commands are the ones the job runs, in order', () => {
-    const script = readFileSync(join(HARNESS, 'tool-certificates.sh'), 'utf8').split('\n');
-    const commands = script.filter((line) => /^(openssl|printf|rm) /.test(line));
-    expect(commands).toHaveLength(5);
-    expect(page).toContain(`${commands.join('\n')}\n`);
-  });
-
   it('the documented command for a test in /dev/shm is the one the job runs', () => {
     expect(page).toContain(`\n${PAGE_MKDIR}\n`);
   });
 
-  it("the page's commands write the server's files as the server's user, never as root", () => {
+  it("the page's commands write each user's files as that user, never as root, and the secret ones only in memory", () => {
     const step = page.slice(page.indexOf('**2. The certificate.**'), page.indexOf('**4. The service.**'));
-    const writes = step.split('\n').filter((line) => /^(?!rm ).*(?:\/srv\/mcpack-|\/run\/mcpack-keys)/.test(line) && !line.startsWith('`'));
-    expect(writes).toHaveLength(4);
-    for (const line of writes) expect(line).toMatch(/sudo -u (mcpack-(?:tool|gate)) sh -c 'cd \/(?:srv\/\1|run\/mcpack-keys) && rm -f (\S+) && umask 077 && cat > \2'/);
+    const written = step.split('\n').filter((line) => /^sudo .*\/srv\/mcpack-/.test(line));
+    expect(written).toEqual(["sudo -u mcpack-tool sh -c 'cd /srv/mcpack-tool && rm -f cert.pem && umask 077 && cat > cert.pem' < cert.pem"]);
+    const script = handOut(toolLines());
+    expect(script).toContain('setpriv --reuid="$1" --regid="$1" --clear-groups sh -c \'umask 077 && cat > "$0"\' "$3" < "/run/mcpack-new/$2"');
+    expect(script.split('\n').filter((line) => line.startsWith('put mcpack-'))).toEqual([
+      'put mcpack-gate tool-token /run/mcpack-keys/tool-token',
+      'put mcpack-tool tool-token /run/mcpack-tool/token',
+      'put mcpack-tool key.pem /run/mcpack-tool/key.pem',
+    ]);
+  });
+
+  it('every block of the page that makes, stores or hands out a key stops at its first failure and says done at its end', () => {
+    const headings = ['**Make the files, once.**', '**Make the archive,**', '**Open the archive,**', '**Then hand the files out,**', '**Then fill it,**', '**Make the Secret**', '**2. The certificate.**', '**Make the credential**'];
+    for (const heading of headings) expect(pageBlock(heading), heading).toMatch(/^\( set -eu;[^|]*echo done \)\n$/);
+    for (const heading of ['**The script that hands them out.**', '**The script that fills the directory:**', '**The entry script:**']) expect(pageBlock(heading), heading).toContain('\nset -eu');
   });
 
   it("the page's checks of the rest of the layout are five, and the service they expect is the documented one", () => {
@@ -552,7 +557,7 @@ describe('the tool server as its own user (21B contracts §6.3)', () => {
   it("the job runs the page's own checks of the service, the credential, the account, the listener and the CA file, with faults for each", () => {
     expect(pageChecks().map(({ role }) => provenBy(role))).toEqual([
       ['tool-in-gate-group', 'drop-in-adds-a-group', 'drop-in-directory-writable', 'root-runs-the-tools-program', 'code-in-the-tools-directory', 'credential-in-the-service-file'],
-      ['credential-copied', 'server-key-copied', 'access-list-on-the-credential', 'ca-key-kept'],
+      ['credential-copied', 'server-key-copied', 'access-list-on-the-credential', 'tool-files-on-a-disk', 'ca-key-kept'],
       ['agent-in-tool-group', 'tool-has-grant', 'agent-becomes-tool', 'agent-becomes-tool-by-doas', 'tool-has-a-password', 'container-runtime-open'],
       ['listens-everywhere', 'second-listener'],
       ['second-ca-trusted'],
