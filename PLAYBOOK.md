@@ -68,7 +68,7 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] Board merged PR #12 into `main` (2026-12-23); post-ship docs (CLAUDE.md, PLAYBOOK, STATE, ROADMAP; the README was already current)
 **Next after 21A:** Phase 21B, then 21C, then Phase 22.
 
-### Sprint 6: Phases 21B (done), 21C (the freeze is left) and 21D (several tool servers behind one gate; design)
+### Sprint 6: Phases 21B (done), 21C (the freeze is left) and 21D (several tool servers behind one gate; the live run is left)
 **Priority:** P0
 **Decision (board, 2026-12-26):** the former 21B is split. 21B is HTTP upstreams and a separate OS user for the tool server; 21C is the response hook, sessions, cross-tool rules and the ADR-004 freeze. Both ship in 2.0.0.
 **Acceptance criteria for the draft (no product code in this step):**
@@ -207,7 +207,44 @@ Phase 22's pieces are under Sprint 7. #27 to #53, less #30, cost $261.29 in agen
 
 Together $586.19 at API prices, the agents only (#56, #64, #66, #71 to #78, #80, #81 and #91 are rounded in their PRs).
 
-**Where it stands (2026-12-30):** 21B is complete. Of 21C, PRs 1 to 12 are merged and sessions are switched on; PR 13, the freeze of `docs/contracts.md`, is left, then the judged speed run with the new cell on a quiet Mac.
+**Merged from 2026-12-30 to 2026-12-31** (#99 to #117; each PR says what checked it; no human read the code):
+
+| Work | PR | Agents' cost |
+|---|---|---|
+| Records: what had merged, clarified wording, several tool servers in 2.0 | #99 | none (the lead only) |
+| Conformance suite: a sink that skips by number alone fails | #100 | $3.00 |
+| 22-5: random testing of calls and plans | #101 | $14 |
+| `search_tools` ranks over the caller's own tools only | #102 | $1 |
+| 21D: the operator confirms tool servers MCPack starts, on the record | #103 | $14 |
+| 21D: kept server IDs, no `*` in names, a strict stdio tool list | #104 | $3 |
+| 21D: a call after a stdio tool server has gone is never sent; metrics for each server | #105 | $15 |
+| 21D: enforce mode's limits for several servers, open refusal lists | #106 | $5 |
+| 21D: a tool server's tools carry its name | #107 | $24 |
+| 21D: approvals are bound to the tool servers of their own tools | #108 | $19 |
+| 21D: the start says what a rulebook change blocks; a changed server's dead letters need an override | #109 | $14 |
+| A held call sent again names its hold's own decision | #110 | $1.20 |
+| 21D: several tool servers inside one gate | #111 | $21 |
+| 21D: several tool servers and your own tools behind one gate | #112 | $26 |
+| 21D: `'<id>.*'` in a role, an example with three sources | #113 | $10 |
+| A result JSON can't hold is answered as invalid (build and wrap mode) | #114 | $6.20 |
+| A held call without a plan is told to call again | #115 | $0.75 |
+| `mcpack manifest pins` names a tool server's error without its words | #116 | $1.40 |
+| A tool server that puts the session ID into a message's own `_meta` can be used | #117 | $5.49 (the PR says about $6 with the lead's part) |
+
+Together about $184 for the agents, and about $770 with the table above (from #56). Most figures are rounded in their PRs. The gateway's design and its reviews aren't in these sums.
+
+**Speed in CI:** the one run a PR's text names is on #99, which changes documents and one comment. Its latency job failed once: in 3 of 15 repetitions of one durable cell (G0′d, N=32) the p99s were 174 to 208 ms, in the other 12 they were 23 to 33 ms, and the estimate (18.4 ms) was within the limit (67.9 ms). It was put down to the runner's disk and run again once.
+
+**Where it stands (2026-12-31):** 21B is complete. Of 21C, PRs 1 to 12 are merged and sessions are switched on. 21D is in `main`; what is left of it is the live run. Then comes the freeze of `docs/contracts.md` (21C PR 13), then the rest of Phase 22.
+
+**Decisions (the user, 2026-12-30), about the product:**
+- Several tool servers, and tools written in code, behind one gate (decision 3 below). The design is approved (`21D-DESIGN.md` in Phase 21's folder), with these answers:
+  - A tool server's tools always carry its short name, also when there is only one server.
+  - Enforce mode starts a tool server itself only after the operator confirms that it is trusted like the gate, and the confirmation is on the record.
+  - 2.0 doesn't start when a tool server is down. Starting without it is promised for a later version.
+  - The fix to how `search_tools` ranks is part of 2.0 (#102).
+- A tool server that puts the session ID into a message's own `_meta` can be used: the key is removed and the rest is used. This changes `docs/contracts.md` §4.5 (#117).
+- The live run uses Stripe and Linear.
 
 **Decisions (the user, 2026-12-29 and 30):**
 1. A run again's time limit is the earlier of the plan's expiry and the end of the dead letter's retention (#91). A replaced person key leaves a marked pseudonym on the record (#88). A mark on a session lasts 48 hours and up to one more minute (#89).
@@ -219,8 +256,6 @@ Together $586.19 at API prices, the agents only (#56, #64, #66, #71 to #78, #80,
 7. When the tool server and the person key change at the same start, a waiting approval ends without an evidence record, as `docs/contracts.md` §6 says. It stays so in 2.0: nothing ran, and the start logs how many.
 
 **The lead's rulings, for the record:** the rule "ask again" in an earlier `docs/contracts.md` §3.6 was wrong and is corrected (#93). No older released version has a journal, so 2.0's format 3 was written without the take-over step (#95). Dated notes in 21A's draft (§2.3, B-21A-34) and in `22-PLAN.md` follow from decision 2.
-
-**Running (2026-12-30):** the design for several tool servers; random testing of calls and plans (22-5); the sink check (decision 6).
 
 **Decisions (the user, 2026-12-28 and 29):**
 1. GitHub's safety settings are on (private vulnerability reports, dependency alerts, secret scanning, no forced push or deletion of `main`).
@@ -272,7 +307,7 @@ Together $586.19 at API prices, the agents only (#56, #64, #66, #71 to #78, #80,
 **Plan:** `.planning/phases/22-hardening-docs-and-release/22-PLAN.md`: 22 pieces of work, their acceptance criteria, what each waits for, the fuzzing, and the release in 13 steps. In this file they are 22-1 to 22-22, so as not to be taken for 21B's PRs.
 **Merged 2026-12-28:** the plan (#29, $6.27); 22-2, the release rehearsal (#33, $3.77); 22-7, Docker Desktop's shared folders refused (#40, $1.55); 22-10, the threat list and its check (#37, $13.83); 22-11, the migration guide (#31, $4.35); 22-12, the embeddings adapter 1.2.0 beside 1.1.x and 2.0 (#47, $2.14; not published); 22-14, a newer journal format stops a running copy (#41, $11.02); 22-15 (#49, in the table above).
 **1.1.2 is on npm since 2026-12-28** (22-13; branch `release/1.1.x`, tag `v1.1.2`; `main` records it in #39, $0.46). The user published it.
-**Next (2026-12-30):** 22-5 runs. 22-8 when the machine is quiet, then 22-9. 22-6, 19, 20 and 21 after 21C and 21D.
+**Next (2026-12-31):** 22-5 is merged (#101). 22-8 when the machine is quiet, then 22-9. 22-6, 19, 20 and 21 after 21C and 21D.
 **What checked the plan:** the lead read all of it and checked against the code and GitHub: the cited lines for the two journal faults, the filesystem list and the key limit; the repository's settings; the docs address that answers 404; and that `c0c25d3`, the base of the 1.1.x branch, is the public repository's own first commit. The two journal faults aren't reproduced yet; 22-14 and 22-15 do that first.
 **Estimate:** $200 to $380, and $40 to $120 for what the fuzzing, the busy-server test and the audit find. It was made from 21B's costs before they were corrected, so it is probably high.
 **For the board (section 8 of the plan), open since 2026-12-27:**
