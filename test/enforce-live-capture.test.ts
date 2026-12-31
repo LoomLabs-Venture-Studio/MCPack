@@ -52,7 +52,7 @@ function goodFiles(platform: Platform): Raw {
   const checkLast =
     platform === 'wsl'
       ? 'enforce check: failed: wsl.'
-      : "enforce check: none of the 6 checks it ran failed; this is a dry run of 6 of 11 checks, not a verification of the deployment.";
+      : "enforce check: none of the 7 checks it ran failed; this is a dry run of 7 of 12 checks, not a verification of the deployment.";
   const wheel = mac ? 'wheel' : 'root';
   return {
     'facts.txt': [

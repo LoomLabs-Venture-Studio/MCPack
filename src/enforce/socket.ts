@@ -47,7 +47,7 @@ export function judgeSocketDirectory(directory: string, io: PathCheckIo = {}): s
   }
 }
 
-/** Each assembled gate's seam, for the approver socket's directory (tests only; none in a real deployment). */
+/** Each assembled gate's seam, for the approver socket's directory and the keys' second look (tests only; none in a real deployment). */
 const SEAMS = new WeakMap<object, EnforceIo | undefined>();
 
 /** Remember the internal input's seam for `owner`, the assembled gate (`serve.ts` does this once, in `assemble`). */
@@ -55,7 +55,12 @@ export function rememberEnforceSeam(owner: object, internals: { readonly enforce
   SEAMS.set(owner, internals.enforceIo);
 }
 
+/** The seam {@link rememberEnforceSeam} kept for `owner`; nothing given, the real system's reads. */
+export function enforceSeamOf(owner: object): EnforceIo {
+  return SEAMS.get(owner) ?? {};
+}
+
 /** {@link judgeSocketDirectory} through the seam {@link rememberEnforceSeam} kept for `owner`, or the real system's. */
 export function judgeSocketDirectoryOf(owner: object, directory: string): string | undefined {
-  return judgeSocketDirectory(directory, SEAMS.get(owner) ?? {});
+  return judgeSocketDirectory(directory, enforceSeamOf(owner));
 }

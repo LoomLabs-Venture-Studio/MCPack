@@ -87,6 +87,8 @@ export interface EnforceConfig {
     readonly toolsCannotActAsGateUser: true;
     /** Approvals come from another device, or an account no agent uses. */
     readonly approvalsFromElsewhere: true;
+    /** No key or credential this gate uses can be read from a disk of this machine, or from an image, a snapshot or a backup of one: not in plain text (a plain file on an encrypted disk counts), and not encrypted beside what decrypts it. That includes the source of a file in memory, what a KeyProvider or your own code reads, and a tool server's own copy of its credential on this machine. */
+    readonly noSecretReadableFromDisk: true;
     /**
      * Required when MCPack starts a tool server itself (a stdio upstream): you trust every such server like MCPack
      * itself. It runs as the gate's user: it could read every key and credential, approve calls and change the record.

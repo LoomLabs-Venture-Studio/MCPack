@@ -197,8 +197,9 @@ describe('GW-E1: enforce mode starts a tool server itself only with the operator
     expect(failed.detail).toContain('would start tool servers "billing", "mail" as the gate\'s own user: each could read every key and credential');
     expect(check(CONFIRMED.declaration, upstreams)).toMatchObject({ status: 'pass' });
     // With another statement missing too, the one refusal says both.
-    expect(check({}, upstreams).detail).toBe(`${DECLARATION_DETAIL.notTrue}; ${notConfirmedDetail(['billing', 'mail'])}`);
-    expect(check(undefined, upstreams).detail).toBe(`${DECLARATION_DETAIL.notTrue}; ${notConfirmedDetail(['billing', 'mail'])}`);
+    const all = `${DECLARATION_DETAIL.notTrue}; ${DECLARATION_DETAIL.secretsOnDisk}; ${notConfirmedDetail(['billing', 'mail'])}`;
+    expect(check({}, upstreams).detail).toBe(all);
+    expect(check(undefined, upstreams).detail).toBe(all);
   });
 
   it('without a server MCPack starts it isn\'t required: a remote one alone, build and wrap mode; there `true` is accepted and `false` is a statement that isn\'t true', () => {

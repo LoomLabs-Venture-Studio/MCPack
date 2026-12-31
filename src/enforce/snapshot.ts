@@ -75,7 +75,7 @@ export function snapshotFacts(snapshot: object): SnapshotFacts {
 }
 
 /** A `KeyProvider` as `resolveKeyProvider` tells one: an object with a `load` function. */
-function isProvider(value: unknown): boolean {
+export function isProvider(value: unknown): boolean {
   return typeof value === 'object' && value !== null && typeof (value as { load?: unknown }).load === 'function';
 }
 

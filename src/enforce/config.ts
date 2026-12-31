@@ -50,6 +50,7 @@ export const DECLARATION_NAMES = [
   'startedOnlyThroughLauncher',
   'toolsCannotActAsGateUser',
   'approvalsFromElsewhere',
+  'noSecretReadableFromDisk',
   'stdioServersTrustedAsGate',
   'windowsSideTrusted',
 ] as const;

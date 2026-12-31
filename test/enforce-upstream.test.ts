@@ -224,6 +224,7 @@ const REFERENCE: EnforceConfig = {
     startedOnlyThroughLauncher: true,
     toolsCannotActAsGateUser: true,
     approvalsFromElsewhere: true,
+    noSecretReadableFromDisk: true,
     stdioServersTrustedAsGate: true,
   },
 };

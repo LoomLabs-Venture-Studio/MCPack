@@ -36,7 +36,8 @@ import type { CommitResult, StateStore } from './state/store.js';
 import { assertStoreAllowed } from './state/test-only.js';
 import { CONFIG_MODE_REFUSAL, checkDeclaredUpstreams, givenStatements, modeOf, readEnforceConfig, stdioServers } from './enforce/config.js';
 import { runEnforceCheck } from './enforce/check.js';
-import { judgeSocketDirectoryOf, rememberEnforceSeam } from './enforce/socket.js';
+import { enforceSeamOf, judgeSocketDirectoryOf, rememberEnforceSeam } from './enforce/socket.js';
+import { loadInEnforceStart, readInEnforceStart } from './enforce/storage.js';
 import { enforceFailText, enforcePassLine, enforcementOf, watchLine } from './enforce/report.js';
 import type { EnforcementReport, TamperAlarm } from './enforce/report.js';
 import type { EnforceCheckResult } from './enforce/check.js';
@@ -562,6 +563,17 @@ export function checkAtStartup(snapshot: MCPackConfig, internal: AssembleInterna
     }
   }
   record.checked = true;
+}
+
+/**
+ * Step 3 (draft §1.5): `read` reads the configuration's credential files, after the check. In enforce mode MCPack's
+ * readers judge each open file again, and refuse one that isn't in memory (`enforce/storage.ts`).
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function readSecretsAtStartup(snapshot: MCPackConfig, internal: AssembleInternals, read: () => void): void {
+  if (modeOf(snapshot) === 'enforce') readInEnforceStart(internal, read);
+  else read();
 }
 
 const STDIO_CONFIG_KEYS: readonly string[] = ['maxMessageBytes', 'implicitSession'];
@@ -2833,9 +2845,12 @@ export async function startAssembled(
     reportStartup(assembled, undefined);
     return assembled;
   }
+  const provider = assembled.keyProvider;
+  const load = (): Promise<DeploymentKeys> => loadDeploymentKeys(provider, options.keyLoadTimeoutMs ?? DEFAULT_KEY_LOAD_TIMEOUT_MS);
   let keys: DeploymentKeys;
   try {
-    keys = await loadDeploymentKeys(assembled.keyProvider, options.keyLoadTimeoutMs ?? DEFAULT_KEY_LOAD_TIMEOUT_MS);
+    // In enforce mode MCPack's key-file reader judges the open file again, whichever provider called it.
+    keys = await (assembled.mode === 'enforce' ? loadInEnforceStart(enforceSeamOf(assembled.gate), load) : load());
   } catch (error: unknown) {
     // 20-11a (draft §5.1 "Other callers"): the copy's shutdown, waiting for nothing, so a retried startup
     // accumulates nothing (the gate's and the engine's timers stop).

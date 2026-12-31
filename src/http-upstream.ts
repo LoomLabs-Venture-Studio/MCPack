@@ -12,7 +12,7 @@ import { ownKeysOnce, readOnce } from './backend.js';
 import { hasLoneSurrogate } from './canonical.js';
 import { escapeForDisplay } from './display.js';
 import { unnamed } from './enforce/snapshot.js';
-import { checkedFileReason, isLinkRefusal, readCheckedFile } from './keys/file-provider.js';
+import { checkedFileReason, isLinkRefusal, readCheckedSecret } from './keys/file-provider.js';
 import { decodeUtf8Strict } from './transport/ingress.js';
 
 /** An upstream ID: a lowercase letter, then up to 63 lowercase letters, digits, `-` or `_`. */
@@ -165,8 +165,11 @@ function plainName(name: string): string {
   return name.toLowerCase().replace(/^x[-_]/, '').replace(/[-_.]/g, '');
 }
 
-/** The entry of the list, or the ending, that makes `name` credential-like; `undefined` when none does. */
-function credentialMatch(name: string): string | undefined {
+/**
+ * The entry of the list, or the ending, that makes `name` credential-like; `undefined` when none does. The `secrets`
+ * check asks it too, for the names in `config.enforce.launcher.env`.
+ */
+export function credentialMatch(name: string): string | undefined {
   const plain = plainName(name);
   return CREDENTIAL_NAMES.has(plain) ? plain : CREDENTIAL_ENDINGS.find((ending) => plain.endsWith(ending));
 }
@@ -338,9 +341,9 @@ function errorCode(error: unknown): string {
 
 /** A secret header's file (§1.4): the key file's checks, then what a header can carry. */
 function readSecretHeaderFile(path: string, scheme: string | undefined): { bytes: Buffer; value: string } | { reason: string } {
-  let read: ReturnType<typeof readCheckedFile>;
+  let read: ReturnType<typeof readCheckedSecret>;
   try {
-    read = readCheckedFile(path, { maxBytes: SECRET_MAX_BYTES });
+    read = readCheckedSecret(path, { maxBytes: SECRET_MAX_BYTES });
   } catch (error: unknown) {
     return { reason: `can't be read (${errorCode(error)})` };
   }

@@ -12,6 +12,7 @@ import { modeCheck } from './checks/mode.js';
 import { ownerCheck } from './checks/owner.js';
 import { privilegesCheck } from './checks/privileges.js';
 import { rootCheck } from './checks/root.js';
+import { secretsCheck } from './checks/secrets.js';
 import { checkSudo } from './checks/sudo.js';
 import { upstreamResult } from './checks/upstream.js';
 import { wslCheck } from './checks/wsl.js';
@@ -28,6 +29,7 @@ export const CHECK_IDS = [
   'ancestor_user',
   'owner',
   'mode',
+  'secrets',
   'launcher',
   'upstream',
   'sudo',
@@ -82,6 +84,7 @@ const CHECKS: Record<EnforceCheckId, Check> = {
   declaration: declarationCheck,
   owner: ownerCheck,
   mode: modeCheck,
+  secrets: secretsCheck,
   launcher: launcherCheck,
   upstream,
   sudo,
@@ -114,7 +117,7 @@ function sudo(input: EnforceCheckInput, io: EnforceIo): EnforceCheckResult {
 }
 
 /**
- * Run the checks, in order: every one, or just the IDs given (`mcpack enforce check` runs six). Synchronous: each
+ * Run the checks, in order: every one, or just the IDs given (`mcpack enforce check` runs seven). Synchronous: each
  * check's reads are synchronous.
  *
  * @since v2.0 (Phase 21)

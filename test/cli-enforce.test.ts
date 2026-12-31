@@ -1,6 +1,6 @@
 /**
  * 21A-15: `mcpack enforce check` (contracts draft §1.8; plan 21A-15 task 1). A dry run of `root`, `privileges`, `owner`,
- * `mode`, `sudo` and `wsl` for one gate user, over the paths the flags give; the other five print `not run here`, a word
+ * `mode`, `secrets`, `sudo` and `wsl` for one gate user, over the paths the flags give; the other five print `not run here`, a word
  * the gate's report never uses. Exit codes 0, 1, 2 and 4; exit 0 still lists every item that wasn't verified.
  *
  * Every run reads through the internal seam (`McpackCliIo.checkReads`, the same members as the gate's startup check), so
@@ -75,7 +75,7 @@ function seam(over: Partial<EnforceIo> & { runner?: number; owner?: number; extr
 }
 
 describe('EC-1: what it prints, and the exit code of a clean run', () => {
-  it('a healthy machine: all eleven checks on their own lines (five `not run here`), the closing line, exit 0', async () => {
+  it('a healthy machine: all twelve checks on their own lines (six `not run here`: no key file is named), the closing line, exit 0', async () => {
     const r = await run(CHECK, seam());
     expect(r.code).toBe(MCPACK_EXIT.ok);
     expect(r.err).toBe('');
@@ -86,11 +86,12 @@ describe('EC-1: what it prints, and the exit code of a clean run', () => {
     expect(line(r, 'mode')).toBe('mode pass');
     expect(line(r, 'sudo')).toBe('sudo pass');
     expect(line(r, 'wsl')).toBe('wsl pass');
+    expect(line(r, 'secrets')).toBe('secrets not run here: it judges the key file, and --keys names none');
     for (const id of ['ancestor_user', 'launcher', 'upstream', 'developer_approver', 'declaration']) {
       expect(line(r, id)).toMatch(new RegExp(`^${id} not run here: `));
     }
     expect(lines(r).at(-1)).toBe(
-      'enforce check: none of the 6 checks it ran failed; this is a dry run of 6 of 11 checks, not a verification of the deployment.',
+      'enforce check: none of the 6 checks it ran failed; this is a dry run of 6 of 12 checks, not a verification of the deployment.',
     );
   });
 
@@ -101,7 +102,7 @@ describe('EC-1: what it prints, and the exit code of a clean run', () => {
     const declared = await run(CHECK, seam({ readTextFile: (path) => (path === '/etc/sudoers' ? { text: '%mcpack-admins ALL=(ALL:ALL) ALL\n' } : 'missing') }));
     expect(declared.code).toBe(MCPACK_EXIT.ok);
     expect(line(declared, 'sudo')).toBe("sudo declared: /etc/sudoers:1 grants an administrator's right");
-    for (const r of [unreadable, declared]) expect(lines(r)).toHaveLength(12);
+    for (const r of [unreadable, declared]) expect(lines(r)).toHaveLength(13);
   });
 
   it('`not run here` is this command\'s word: the gate\'s report never prints it, whatever the results', () => {
@@ -127,7 +128,7 @@ describe('EC-2: which user it judges (C21A-R2-7)', () => {
     expect(line(r, 'root')).toBe('root pass');
     expect(line(r, 'privileges')).toBe('privileges pass');
     expect(lines(r)).toContain('privileges capability sets: not run here (they belong to a process, not an account)');
-    expect(lines(r)).toHaveLength(13);
+    expect(lines(r)).toHaveLength(14);
   });
 
   it('--gate-user by ID, as root: the same account, and `owner` and `mode` judged against its ID', async () => {
@@ -350,7 +351,7 @@ describe('EC-4: the paths the flags give (§1.8): trusted ones root\'s, private 
 });
 
 describe('EC-5: --json', () => {
-  it('prints { checks: [{ id, status, detail }] } for all eleven, ASCII, with `not run here` for the five', async () => {
+  it('prints { checks: [{ id, status, detail }] } for all twelve, ASCII, with `not run here` for the six it doesn\'t run', async () => {
     const r = await run([...CHECK, '--json'], seam({ readTextFile: (path) => (path === '/etc/sudoers' ? 'unreadable' : 'missing') }));
     expect(r.code).toBe(MCPACK_EXIT.ok);
     const json = JSON.parse(r.out) as { checks: { id: string; status: string; detail: string }[] };
@@ -359,7 +360,7 @@ describe('EC-5: --json', () => {
     expect(json.checks.every((c) => Object.keys(c).join() === 'id,status,detail')).toBe(true);
     expect(json.checks.find((c) => c.id === 'root')).toEqual({ id: 'root', status: 'pass', detail: '' });
     expect(json.checks.find((c) => c.id === 'sudo')).toEqual({ id: 'sudo', status: 'unreadable', detail: "/etc/sudoers can't be read" });
-    expect(json.checks.filter((c) => c.status === 'not run here').map((c) => c.id)).toEqual(['ancestor_user', 'launcher', 'upstream', 'developer_approver', 'declaration']);
+    expect(json.checks.filter((c) => c.status === 'not run here').map((c) => c.id)).toEqual(['ancestor_user', 'secrets', 'launcher', 'upstream', 'developer_approver', 'declaration']);
     // eslint-disable-next-line no-control-regex
     expect(/^[ -~\n]*$/.test(r.out)).toBe(true);
   });
@@ -440,12 +441,12 @@ describe('EC-7a: the real `id` (no seam): an account is looked up, and its group
   });
 });
 
-describe('EC-7: the real system (no seam): it decides, prints eleven lines, and exits 0 or 1', () => {
+describe('EC-7: the real system (no seam): it decides, prints twelve lines, and exits 0 or 1', () => {
   it('whatever this machine is, the exit code follows the failed line, and the output is well formed', async () => {
     let out = '';
     const code = await runMcpackCli(CHECK, { stdout: { write: (t: string) => (out += t) }, stderr: { write: () => true } });
     const all = out.trimEnd().split('\n');
-    expect(all).toHaveLength(12);
+    expect(all).toHaveLength(13);
     expect([...CHECK_IDS].every((id, index) => all[index]!.startsWith(`${id} `))).toBe(true);
     expect(code).toBe(all.at(-1)!.startsWith('enforce check: failed: ') ? MCPACK_EXIT.refused : MCPACK_EXIT.ok);
   });

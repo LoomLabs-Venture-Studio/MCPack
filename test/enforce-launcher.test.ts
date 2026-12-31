@@ -63,6 +63,7 @@ const REFERENCE: EnforceConfig = {
     startedOnlyThroughLauncher: true,
     toolsCannotActAsGateUser: true,
     approvalsFromElsewhere: true,
+    noSecretReadableFromDisk: true,
   },
 };
 
@@ -395,7 +396,7 @@ describe('EN: the launcher check (§1.2, §1.4 row `launcher`, §1.6)', () => {
     expect(launcherCheck(inputWith(), seam())).toEqual(PASS);
     const results = runEnforceCheck({ enforce: readEnforceConfig(REFERENCE), developerApprover: undefined }, { ...HEALTHY_IO, ...seam() });
     expect(results.find((result) => result.id === 'launcher')).toEqual(PASS);
-    expect(CHECK_IDS.indexOf('launcher')).toBe(5);
+    expect(CHECK_IDS.indexOf('launcher')).toBe(6);
   });
 
   it('config.enforce not given fails, whatever the process is', () => {

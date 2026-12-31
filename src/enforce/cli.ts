@@ -1,9 +1,10 @@
 /**
  * `mcpack enforce check` (21A-15; contracts draft §1.8): a dry run of the file and account checks for one gate user,
- * meant to be run before the first start. It builds a check input from its flags, runs the six checks it can run
- * (`root`, `privileges`, `owner`, `mode`, `sudo`, `wsl`) and prints each result on its own line. The other five
+ * meant to be run before the first start. It builds a check input from its flags, runs the seven checks it can run
+ * (`root`, `privileges`, `owner`, `mode`, `secrets`, `sudo`, `wsl`) and prints each result on its own line. The other five
  * (`ancestor_user`, `launcher`, `upstream`, `developer_approver`, `declaration`) are about the gate's own process and
- * configuration: they print `not run here`, a word only this command uses, never the gate's report.
+ * configuration: they print `not run here`, a word only this command uses, never the gate's report. `secrets` judges the
+ * file `--keys` names; without one it has nothing to judge, and prints `not run here` too.
  *
  * Which user it judges (C21A-R2-7): without `--gate-user`, the user running it, which must not be root; with it, that
  * account, whoever runs the command (the account's IDs and groups come from `id`, which any user may run; reading
@@ -71,9 +72,10 @@ export type EnforceCheckOutcome =
     };
 
 /** The checks this command runs, and the word and reason for each it doesn't. */
-const RUNS: readonly EnforceCheckId[] = ['root', 'privileges', 'owner', 'mode', 'sudo', 'wsl'];
+const RUNS: readonly EnforceCheckId[] = ['root', 'privileges', 'owner', 'mode', 'secrets', 'sudo', 'wsl'];
 const NOT_RUN: Readonly<Record<string, string>> = Object.freeze({
   ancestor_user: "it judges the gate's own process, which doesn't exist yet",
+  secrets: 'it judges the key file, and --keys names none',
   launcher: "it judges the gate's own process, which doesn't exist yet",
   upstream: "it judges the configuration's proxy upstreams, which this command isn't given",
   developer_approver: "it judges the gate's configuration, which this command isn't given",
@@ -210,7 +212,7 @@ export function runEnforceCheckCommand(args: EnforceCheckArgs, reads: EnforceIo 
     },
     reads,
     // Another account's IDs and groups replace what `root` and `privileges` read of this process.
-    account === undefined ? RUNS : RUNS.filter((id) => id !== 'root' && id !== 'privileges'),
+    RUNS.filter((id) => (id !== 'secrets' || args.keys !== undefined) && (account === undefined || (id !== 'root' && id !== 'privileges'))),
   );
   const results =
     account === undefined ? ran : [...ran, judgeRoot([account.uid]), judgePrivileges(userPrivileges(reads, account))].sort(byOrder);

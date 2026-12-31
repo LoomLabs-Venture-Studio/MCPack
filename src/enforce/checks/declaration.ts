@@ -13,7 +13,9 @@
  * - `startedOnlyThroughLauncher`: the gate is started only through `config.enforce.launcher`;
  * - `toolsCannotActAsGateUser` (N5): no tool the gate serves lets an agent read or change the gate's files, or run
  *   code, as the gate's user (a proxy upstream and a build-mode handler run as that user);
- * - `approvalsFromElsewhere`: approvals come from another device, or an account no agent uses.
+ * - `approvalsFromElsewhere`: approvals come from another device, or an account no agent uses;
+ * - `noSecretReadableFromDisk`: no key or credential of the gate can be read from a disk, or an image, a snapshot or a
+ *   backup of one (covers `secrets`' `declared`, and what that check doesn't see).
  * - `stdioServersTrustedAsGate` (21D), required only when MCPack starts a tool server itself: the operator trusts each
  *   like MCPack itself. It runs as the gate's user, and no setting of MCPack's keeps it from the keys, the journal or
  *   the gate's memory. Without such a server it may be given, and says nothing.
@@ -34,6 +36,7 @@ export const REQUIRED_STATEMENTS: readonly DeclarationName[] = Object.freeze(
 export const DECLARATION_DETAIL = Object.freeze({
   notGiven: "config.enforce isn't given",
   notTrue: 'not every statement of config.enforce.declaration is true',
+  secretsOnDisk: "config.enforce.declaration.noSecretReadableFromDisk isn't true: say that no key or credential of this gate can be read from a disk",
 });
 
 /** The detail when the gate would start `servers` (by ID) and the operator didn't confirm it: what it means, and the two ways out (21D). */
@@ -57,9 +60,10 @@ export function declarationCheck(input: EnforceCheckInput): EnforceCheckResult {
   const servers = stdioServers(input.config) ?? [];
   const unconfirmed = servers.length > 0 && confirmed !== true;
   const problems: string[] = [];
-  if (statements === undefined || REQUIRED_STATEMENTS.some((name) => statements[name] !== true) || (confirmed === false && !unconfirmed)) {
-    problems.push(DECLARATION_DETAIL.notTrue);
-  }
+  const missing = REQUIRED_STATEMENTS.filter((name) => statements?.[name] !== true);
+  // The statement about keys at rest has its own text: a configuration from before it misses only that one.
+  if (missing.some((name) => name !== 'noSecretReadableFromDisk') || (confirmed === false && !unconfirmed)) problems.push(DECLARATION_DETAIL.notTrue);
+  if (missing.includes('noSecretReadableFromDisk')) problems.push(DECLARATION_DETAIL.secretsOnDisk);
   if (unconfirmed) problems.push(notConfirmedDetail(servers));
   if (problems.length > 0) return Object.freeze({ id: 'declaration', status: 'fail', detail: problems.join('; ') });
   return Object.freeze({ id: 'declaration', status: 'pass', detail: '' });

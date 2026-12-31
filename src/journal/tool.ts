@@ -195,12 +195,13 @@ Commands:
                 [--manifest <file>] [--wrapper <file>] [--service-file <file>] [--script <file>]
                 [--upstream-code <p>]... [--path <p>]... [--ca <file>]... [--json]
       A dry run, before the first start, of the checks on accounts and files
-      that enforce mode makes at startup: root, privileges, owner, mode, sudo
-      and wsl, for the user running it (which must not be root) or, with
+      that enforce mode makes at startup: root, privileges, owner, mode,
+      secrets (for the file --keys names, which must be in memory), sudo and
+      wsl, for the user running it (which must not be root) or, with
       --gate-user, that account. It prints every check, and a check it can't
       run (ancestor_user, launcher, upstream, developer_approver, declaration)
       as "not run here". A clean exit is not a verification of the
-      deployment: the gate runs all eleven at its own startup.
+      deployment: the gate runs all twelve at its own startup.
 
 Options:
   --json        verify, manifest check, manifest pins, keys init, enforce check: print JSON
@@ -684,7 +685,7 @@ function manifestOutput(outcome: ManifestOutcome, json: boolean, ctx: Ctx): numb
 
 /**
  * `enforce check` (21A-15; draft §1.8): the file and account checks, as a dry run. It prints one line for each of the
- * 11 checks (`not run here` for the five it can't run) and a last line; `--json`, `{ "checks": [...] }`. Exit 0 when
+ * 12 checks (`not run here` for the ones it can't run) and a last line; `--json`, `{ "checks": [...] }`. Exit 0 when
  * no check it ran failed, 1 when one did, 2 usage, 4 I/O; the lines of an exit 0 still list every item that wasn't
  * verified.
  */

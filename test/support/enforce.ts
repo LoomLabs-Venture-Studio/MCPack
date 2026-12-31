@@ -1,7 +1,7 @@
 /**
  * How MCPack's own tests enforce (21A-09a; contracts draft §1.10). `config.mode` is gone: a deployment enforces when
  * it gives `config.enforce`, and the separate-OS-user check must pass. A test passes the internal seam `enforceIo`
- * through `assemble`'s own input, the way it passes `journalIo` and `evidenceIo`, and every one of the eleven checks
+ * through `assemble`'s own input, the way it passes `journalIo` and `evidenceIo`, and every one of the twelve checks
  * reads the seam's healthy answers ({@link HEALTHY_IO}: 21A-11, 21A-12a, 21A-13a, 21A-13b, 21A-14). There is no
  * shortcut that makes a check pass (21A-15 deleted the old one); a test of one check's failure degrades one
  * read ({@link degrade}).
@@ -61,6 +61,7 @@ export function fixtureLookup(user: string): EnforceUserRead {
  *   directory, `/usr/bin/node` and the script with no Node option, `PATH` and `HOME` only), the script a regular file.
  * - 21A-13b's `upstream` read: a command's first bytes, an ELF header. A proxy test's upstream (`process.execPath` and
  *   a fixture in {@link PROXY_FIXTURES}) is the Node form, so it passes on the path answers above.
+ * - The `secrets` check's read, and the readers' second look: every path and every open file is on `tmpfs`.
  */
 export const HEALTHY_IO_SOURCE = String.raw`({
   platform: 'linux',
@@ -82,6 +83,7 @@ export const HEALTHY_IO_SOURCE = String.raw`({
   lstat: (path) => (/(?:\.m?js|\.cjs|\.pem|\/bin\/node)$/.test(path) ? { type: 'file', uid: 0, mode: 0o100700 } : { type: 'directory', uid: 0, mode: 0o40700 }),
   readdir: () => [],
   commandHeader: () => new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]),
+  fileSystem: () => 0x01021994,
   launch: () => ({
     cwd: '/opt/mcpack-test',
     execPath: '/usr/bin/node',
@@ -93,7 +95,7 @@ export const HEALTHY_IO_SOURCE = String.raw`({
 })`;
 
 /**
- * The healthy answers for all eleven checks ({@link HEALTHY_IO_SOURCE}, evaluated): what every enforcing test, a watch
+ * The healthy answers for all twelve checks ({@link HEALTHY_IO_SOURCE}, evaluated): what every enforcing test, a watch
  * copy and a test of a check's report read. An enforcing child embeds {@link HEALTHY_IO_SOURCE} itself.
  */
 export const HEALTHY_IO: EnforceIo = Object.freeze(new Function(`return ${HEALTHY_IO_SOURCE};`)() as EnforceIo);
@@ -101,7 +103,8 @@ export const HEALTHY_IO: EnforceIo = Object.freeze(new Function(`return ${HEALTH
 /**
  * One degraded read for each check the seam can fail (21A-15): `degrade(FAILING_READS.root)` is the healthy machine with
  * only the user IDs unreadable. Each makes its own check fail and no other. `upstream`, `developer_approver` and
- * `declaration` judge the configuration, not a read, so a test degrades those with the configuration ({@link degraded}).
+ * `declaration` judge the configuration, not a read, so a test degrades those with the configuration ({@link degraded});
+ * so it does `secrets`, which has a file system to ask about only when the configuration names a file.
  */
 export const FAILING_READS = Object.freeze({
   root: { userIds: () => 'unreadable' },
@@ -152,7 +155,7 @@ export const PROXY_FIXTURES = dirname(fileURLToPath(import.meta.url));
 
 /**
  * A valid `config.enforce`: the launcher block with absolute fixtures, `upstreamCode` naming the proxy fixtures'
- * directory (21A-13b; judged only in a proxy deployment), and the declaration statements `true`: the five, and 21D's
+ * directory (21A-13b; judged only in a proxy deployment), and the declaration statements `true`: the six, and 21D's
  * confirmation of a tool server the gate starts itself (needed only in a proxy deployment with one).
  */
 export function enforceFixture(): EnforceConfig {
@@ -170,6 +173,7 @@ export function enforceFixture(): EnforceConfig {
       startedOnlyThroughLauncher: true,
       toolsCannotActAsGateUser: true,
       approvalsFromElsewhere: true,
+      noSecretReadableFromDisk: true,
       stdioServersTrustedAsGate: true,
     },
   };

@@ -11,9 +11,9 @@ import { modeOf, stdioServers } from './enforce/config.js';
 import { launchSensitive } from './enforce/names.js';
 import { stdioServerLine } from './enforce/report.js';
 import { assertNoReservedArguments, assertNoReservedToolNames } from './gate.js';
-import { checkedFileReason, readCheckedFile } from './keys/file-provider.js';
+import { checkedFileReason, readCheckedSecret } from './keys/file-provider.js';
 import type { SecretFileInput } from './manifest/fingerprint.js';
-import { PROXY_CONFIG_KEYS, assemble, checkAtStartup, servingSurface, snapshotForStartup, startAssembled } from './serve.js';
+import { PROXY_CONFIG_KEYS, assemble, checkAtStartup, readSecretsAtStartup, servingSurface, snapshotForStartup, startAssembled } from './serve.js';
 import type { AssembleInternals } from './serve.js';
 import { backendOf, readSources, startSources } from './sources.js';
 import type { RunningSource, Source } from './sources.js';
@@ -317,8 +317,8 @@ export interface SecretFileRead extends SecretFileInput {
 
 /**
  * Read an upstream's secret files (21A-13a; draft §1.3, §1.5 step 3): each once, in the order given, with the key
- * file's checks (`readCheckedFile`: `lstat`, an `O_NOFOLLOW` open, the descriptor's `fstat`: a regular file this user
- * owns with no group or other access), at most {@link SECRET_FILE_MAX_BYTES} bytes. The gate calls it after the
+ * file's checks (`readCheckedSecret`: `lstat`, an `O_NOFOLLOW` open, the descriptor's `fstat`: a regular file this user
+ * owns with no group or other access; in an enforce start, in memory), at most {@link SECRET_FILE_MAX_BYTES} bytes. The gate calls it after the
  * separate-OS-user check and before the upstream starts, in both modes. A failure refuses startup with
  * `MCPack: upstream "<id>": secret file for <NAME> (<path>) <reason>; see docs/proxy.md.`, the reason fixed text (the
  * key file's, `is over 4,096 bytes`, `holds a NUL or a line break`, `isn't UTF-8`, or `can't be read (<code>)`), never
@@ -332,9 +332,9 @@ export function readSecretFiles(upstream: ProxyUpstream): SecretFileRead[] {
     for (const { name, path } of upstream.secretFiles) {
       const refuse = (reason: string): Error =>
         new Error(`MCPack: upstream ${JSON.stringify(upstream.id)}: secret file for ${name} (${escapeForDisplay(path)}) ${reason}; see docs/proxy.md.`);
-      let read: ReturnType<typeof readCheckedFile>;
+      let read: ReturnType<typeof readCheckedSecret>;
       try {
-        read = readCheckedFile(path, { maxBytes: SECRET_FILE_MAX_BYTES });
+        read = readCheckedSecret(path, { maxBytes: SECRET_FILE_MAX_BYTES });
       } catch (error: unknown) {
         const code = (error as { code?: unknown } | null)?.code;
         throw refuse(`can't be read (${typeof code === 'string' ? code : 'error'})`);
@@ -709,7 +709,7 @@ export async function startProxy(config: MCPackProxyConfig, internal: AssembleIn
   const sources = upstreams.map((upstream, index) => (has(upstream, 'transport') ? httpSource(upstream, entryLabel(index), enforce) : stdioSource(upstream)));
   try {
     // §1.5 step 3: every credential file, read by the gate itself, once, after the check and before the upstream starts.
-    readSources(sources);
+    readSecretsAtStartup(snapshot, internal, () => readSources(sources));
     // 21B contracts §5.1: before anything is sent to a remote server.
     if (enforce) for (const upstream of upstreams) if (has(upstream, 'transport')) log(remoteServerLine(upstream.id));
     // Once for all, so that a missing package is one refusal and nothing has started.

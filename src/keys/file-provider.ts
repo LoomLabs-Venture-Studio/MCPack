@@ -11,9 +11,13 @@
  * POSIX only: on Windows the provider refuses, because file modes and owners
  * do not describe who can read the file there.
  *
+ * While an enforce start loads its keys, the open file must also be in memory
+ * (`src/enforce/storage.ts`), whoever calls `load`.
+ *
  * @since v2.0 (Phase 18)
  */
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { ON_DISK, cannotTell, enforceStart, keyFileOnDisk, refusedStorage } from '../enforce/storage.js';
 import { KEY_PURPOSES, ringFromConfig, type KeyProvider, type KeyPurpose, type KeyRing } from './provider.js';
 
 /**
@@ -28,7 +32,8 @@ export interface FileKeyProviderOptions {
 
 /**
  * A `KeyProvider` that reads a JSON key file after checking its type, mode
- * and owner. The file is read once, on the first `load`.
+ * and owner. The file is read once, on the first `load`; an enforce start
+ * reads it once itself, and refuses a file on a disk.
  *
  * @since v2.0 (Phase 18)
  */
@@ -42,11 +47,17 @@ export function fileKeyProvider(options: FileKeyProviderOptions): KeyProvider {
     throw new Error('MCPack: fileKeyProvider needs { path } naming the key file.');
   }
   const path = options.path;
-  let rings: Promise<Map<KeyPurpose, KeyRing>> | undefined;
+  // By start: what was read outside an enforce start wasn't judged as one judges it, so the start reads the file itself.
+  const reads = new WeakMap<object, Promise<Map<KeyPurpose, KeyRing>>>();
   const provider: KeyProvider = Object.freeze({
     name: 'file',
     load: async (purpose: KeyPurpose) => {
-      rings ??= readKeyFile(path);
+      const reader = enforceStart() ?? provider;
+      let rings = reads.get(reader);
+      if (rings === undefined) {
+        rings = readKeyFile(path);
+        reads.set(reader, rings);
+      }
       return (await rings).get(purpose) as KeyRing;
     },
   });
@@ -76,6 +87,12 @@ export type FileFinding =
   | { readonly kind: 'type' }
   | { readonly kind: 'mode'; readonly mode: number }
   | { readonly kind: 'owner'; readonly uid: number };
+
+/** Why an enforce start doesn't accept a secret's file: it is on a disk, or MCPack can't tell. @internal */
+export interface StorageFinding {
+  readonly kind: 'storage';
+  readonly storage: 'disk' | 'untold';
+}
 
 /** The members of a `Stats` the checks read. */
 export interface OwnStats {
@@ -110,7 +127,7 @@ export function ownFinding(stats: OwnStats, directory = false): FileFinding | un
  *
  * @internal
  */
-export function checkedFileReason(finding: FileFinding): string {
+export function checkedFileReason(finding: FileFinding | StorageFinding): string {
   switch (finding.kind) {
     case 'symlink':
       return 'is a symbolic link';
@@ -120,6 +137,8 @@ export function checkedFileReason(finding: FileFinding): string {
       return `is readable or writable by group or others (mode ${finding.mode.toString(8)})`;
     case 'owner':
       return 'is not owned by the user running MCPack';
+    case 'storage':
+      return finding.storage === 'disk' ? ON_DISK : "may be on a disk: MCPack can't tell on this system whether a file is in memory";
   }
 }
 
@@ -139,6 +158,23 @@ export function isLinkRefusal(error: unknown): boolean {
  * @internal
  */
 export function readCheckedFile(path: string, options: { readonly maxBytes?: number } = {}): { readonly bytes: Buffer } | FileFinding {
+  return readChecked<never>(path, options.maxBytes, () => undefined);
+}
+
+/**
+ * {@link readCheckedFile} for a key or credential: while an enforce start loads its secrets, the open file must also be
+ * in memory, judged on the descriptor before any byte is read.
+ *
+ * @internal
+ */
+export function readCheckedSecret(path: string, options: { readonly maxBytes?: number } = {}): { readonly bytes: Buffer } | FileFinding | StorageFinding {
+  return readChecked(path, options.maxBytes, (fd): StorageFinding | undefined => {
+    const storage = refusedStorage(fd);
+    return storage === undefined ? undefined : { kind: 'storage', storage };
+  });
+}
+
+function readChecked<F>(path: string, maxBytes: number | undefined, judge: (fd: number) => F | undefined): { readonly bytes: Buffer } | FileFinding | F {
   const before = ownFinding(lstatSync(path));
   if (before !== undefined) return before;
   let fd: number;
@@ -152,8 +188,10 @@ export function readCheckedFile(path: string, options: { readonly maxBytes?: num
   try {
     const after = ownFinding(fstatSync(fd));
     if (after !== undefined) return after;
-    if (options.maxBytes === undefined) return { bytes: readFileSync(fd) };
-    const buffer = Buffer.alloc(options.maxBytes + 1);
+    const refused = judge(fd);
+    if (refused !== undefined) return refused;
+    if (maxBytes === undefined) return { bytes: readFileSync(fd) };
+    const buffer = Buffer.alloc(maxBytes + 1);
     let length = 0;
     for (;;) {
       const n = readSync(fd, buffer, length, buffer.length - length, null);
@@ -167,8 +205,13 @@ export function readCheckedFile(path: string, options: { readonly maxBytes?: num
 }
 
 async function readKeyFile(path: string): Promise<Map<KeyPurpose, KeyRing>> {
-  const read = readCheckedFile(path);
-  if (!('bytes' in read)) throw new Error(keyFileRefusal(read));
+  const read = readCheckedSecret(path);
+  if (!('bytes' in read)) {
+    const refusal = keyFileRefusal(read, path);
+    const start = enforceStart();
+    if (read.kind === 'storage' && start !== undefined) start.refusal ??= refusal;
+    throw new Error(refusal);
+  }
   const text = read.bytes.toString('utf8');
   let parsed: unknown;
   try {
@@ -187,8 +230,8 @@ async function readKeyFile(path: string): Promise<Map<KeyPurpose, KeyRing>> {
   return out;
 }
 
-/** The refusal for a key file that isn't trusted (unchanged since Phase 18). */
-function keyFileRefusal(finding: FileFinding): string {
+/** The refusal for a key file that isn't trusted (Phase 18's, and an enforce start's for one that isn't in memory). */
+function keyFileRefusal(finding: FileFinding | StorageFinding, path: string): string {
   switch (finding.kind) {
     case 'symlink':
       return 'MCPack: the key file is a symlink; name the file itself.';
@@ -198,5 +241,7 @@ function keyFileRefusal(finding: FileFinding): string {
       return `MCPack: the key file is readable or writable by group or others (mode ${finding.mode.toString(8)}); run chmod 600 on it.`;
     case 'owner':
       return 'MCPack: the key file is not owned by the user running MCPack.';
+    case 'storage':
+      return `MCPack: ${finding.storage === 'disk' ? keyFileOnDisk(path) : cannotTell(path)}. See docs/enforce-mode.md.`;
   }
 }

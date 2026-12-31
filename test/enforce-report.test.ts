@@ -16,6 +16,7 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import { CHECK_IDS, runEnforceCheck } from '../src/enforce/check.js';
 import type { EnforceCheckResult, EnforceCheckStatus } from '../src/enforce/check.js';
 import { FAILING_READS, HEALTHY_IO, degraded, enforceFixture } from './support/enforce.js';
+import { inMemory } from './support/memory-keys.js';
 import type { EnforceIo } from '../src/enforce/io.js';
 import { enforceFailText, enforcePassLine, enforcementOf, neutralise, watchLine } from '../src/enforce/report.js';
 import { readEnforceConfig } from '../src/enforce/config.js';
@@ -122,8 +123,8 @@ describe('21A-10 §1.6: the three lines', () => {
     expect(enforcementOf(undefined)).toEqual({ checked: false, failed: [] });
     expect(enforcementOf(PASSING)).toEqual({ checked: true, failed: [] });
     // Every check fails: the account reads, `owner` and `mode` on a platform the walk doesn't judge (21A-12a), `sudo` on a policy file that can't be
-    // read (21A-14), and `upstream` on a proxy deployment without config.enforce.upstreamCode (21A-13b).
-    const proxy = { upstreams: [{ id: 'up', transport: 'stdio', command: '/usr/bin/node' }] };
+    // read (21A-14), `secrets` where MCPack can't tell, and `upstream` on a proxy deployment without config.enforce.upstreamCode (21A-13b).
+    const proxy = { upstreams: [{ id: 'up', transport: 'stdio', command: '/usr/bin/node', secretFiles: { TOKEN: '/srv/token' } }] };
     const failing = runEnforceCheck({ enforce: undefined, developerApprover: {}, config: proxy }, { ...BLIND, pathFacts: { platform: 'aix' }, readTextFile: () => 'failed' });
     expect(enforcementOf(failing)).toEqual({ checked: true, failed: [...CHECK_IDS] });
     expect(Object.isFrozen(enforcementOf(failing).failed)).toBe(true);
@@ -192,7 +193,8 @@ async function start(
     config = {
       roles: { agent: { tools: '*' }, approver: { tools: '*' } },
       defaultRole: 'agent',
-      keys: deploymentKeys(),
+      // From memory where a test wants a watch copy that enforce mode would accept.
+      keys: how === 'watch-seam' ? inMemory(deploymentKeys()) : deploymentKeys(),
       manifest: { file, hash: loadManifest(file).hash },
       journal: { dir: join(root, 'journal'), fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
       ...(over.sink === undefined ? {} : { evidence: { sink: over.sink } }),
@@ -227,7 +229,7 @@ async function start(
   };
 }
 
-const ALL_PASS = /^MCPack: enforce mode: the separate-OS-user check passed: root pass; privileges pass; ancestor_user pass; owner pass \(\d+ paths?\); mode pass; launcher pass; upstream pass; sudo pass; wsl pass; developer_approver pass; declaration pass\. Tamper alarm: /;
+const ALL_PASS = /^MCPack: enforce mode: the separate-OS-user check passed: root pass; privileges pass; ancestor_user pass; owner pass \(\d+ paths?\); mode pass; secrets declared; launcher pass; upstream pass; sudo pass; wsl pass; developer_approver pass; declaration pass\. Tamper alarm: /;
 
 describe('21A-10 §1.6: a start reports once, to the operator log, and the metric and the record agree with it', () => {
   it('enforce, the reference file sink: one line, the alarm is local, metric and writer record say checked and nothing failed (T-J4 (vi))', async () => {
@@ -352,8 +354,8 @@ describe('21A-10 §1.6: a start reports once, to the operator log, and the metri
     }
     expect(message).toBe(enforceFailText(runEnforceCheck({ enforce: readEnforceConfig(enforceFixture()), developerApprover: undefined, config }, BLIND)));
     // `owner`, `mode`, `launcher` and `sudo` (21A-12a, 21A-13a, 21A-14) pass on HEALTHY_IO's answers, `upstream` (21A-13b: not a proxy
-    // deployment), `developer_approver` and `declaration` on the configuration.
-    const passed = ['owner', 'mode', 'launcher', 'upstream', 'sudo', 'developer_approver', 'declaration'];
+    // deployment), `secrets` (no key or credential), `developer_approver` and `declaration` on the configuration.
+    const passed = ['owner', 'mode', 'secrets', 'launcher', 'upstream', 'sudo', 'developer_approver', 'declaration'];
     for (const id of CHECK_IDS.filter((one) => !passed.includes(one))) expect(message).toContain(`${id} (`);
     for (const id of passed) expect(message).not.toContain(`${id} (`);
     expect(message.indexOf('root (')).toBeLessThan(message.indexOf('wsl ('));

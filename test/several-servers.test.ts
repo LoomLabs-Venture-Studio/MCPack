@@ -38,8 +38,8 @@ vi.mock('../src/keys/file-provider.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/keys/file-provider.js')>();
   return {
     ...actual,
-    readCheckedFile: (...args: Parameters<typeof actual.readCheckedFile>) => {
-      const read = actual.readCheckedFile(...args);
+    readCheckedSecret: (...args: Parameters<typeof actual.readCheckedSecret>) => {
+      const read = actual.readCheckedSecret(...args);
       if ('bytes' in read) reads.push({ path: args[0], bytes: read.bytes });
       return read;
     },
