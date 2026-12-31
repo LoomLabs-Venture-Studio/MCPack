@@ -122,6 +122,7 @@ export function urlUpstream(args: UrlPinsArgs): { readonly upstream: HttpUpstrea
 export async function pinsFromUrl(
   upstream: HttpUpstream,
   timeoutMs: number,
+  log: (line: string) => void,
   importClient?: () => Promise<unknown>,
 ): Promise<PinsOutcome> {
   const message = (error: unknown): string => (error as Error).message.replace(/^MCPack: /, '');
@@ -138,7 +139,7 @@ export async function pinsFromUrl(
     return { status: 'io', message: message(error) };
   }
   try {
-    const tools = await listHttpTools(upstream, files, { identity: { name: 'mcpack-proxy', version: '0.0.0' }, timeoutMs, clientClass });
+    const tools = await listHttpTools(upstream, files, { identity: { name: 'mcpack-proxy', version: '0.0.0' }, timeoutMs, clientClass, log });
     try {
       return { status: 'ok', upstream: upstream.id, tools: manifestToolPins(tools, upstream.id) };
     } catch (error: unknown) {
