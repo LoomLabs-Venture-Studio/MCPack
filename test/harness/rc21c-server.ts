@@ -32,6 +32,7 @@ import type { GateMode, Marker, RootPaths } from './rc21a-server.js';
 import { appendLine, parseLog, tappedStdio } from './rc21a-upstream.mjs';
 import type { Json } from './rc21a-upstream.mjs';
 import { SPARE_TOOL, TOOLS, runUpstream } from './rc21c-upstream.mjs';
+import { ownToken, removeRootTokens } from './approver-token.js';
 
 export const UPSTREAM_ID = 'crosstest';
 const DEPLOYMENT_ID = 'mcpack-rc21c';
@@ -105,6 +106,7 @@ async function runGate({ mode, dir, agent, person, fault }: GateOptions): Promis
     ]);
   createOnce(paths.keys, () => newKeyFile(KEY_PURPOSES));
   createOnce(paths.token, () => `${randomBytes(32).toString('base64url')}\n`);
+  ownToken(paths.token);
   const tools = fault === 'no-label' ? [...TOOLS, SPARE_TOOL] : TOOLS;
   const manifestText = `${JSON.stringify(
     {
@@ -287,6 +289,7 @@ export function resetCommand(dir: string): number {
     return 1;
   }
   rmSync(dir, { recursive: true, force: true });
+  removeRootTokens(dir, ['watch', 'enforce', 'control', 'fault']);
   out(`removed ${dir}`);
   return 0;
 }

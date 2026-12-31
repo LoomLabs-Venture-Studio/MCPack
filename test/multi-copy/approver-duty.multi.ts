@@ -77,7 +77,8 @@ async function heldRefund(proc: CopyProcess, amount = 150): Promise<string> {
 
 function cliIo() {
   const out = { stdout: '', stderr: '' };
-  return { out, io: { stdout: { write: (t: string) => (out.stdout += t) }, stderr: { write: (t: string) => (out.stderr += t) } } };
+  // The token file is in memory, whatever the temporary directory is on (`mcpack-approve` asks on Linux).
+  return { out, io: { stdout: { write: (t: string) => (out.stdout += t) }, stderr: { write: (t: string) => (out.stderr += t) }, fileSystem: () => 0x01021994 } };
 }
 
 describe('the approver listener as a single duty', () => {

@@ -224,6 +224,15 @@ export function isBearer(value: unknown): value is string {
   return typeof value === 'string' && value.length <= MAX_TOKEN_CHARS && BEARER.test(value);
 }
 
+/** Whether `value` is a URL naming a loopback host, by the client's own rule (a trailing dot aside). `mcpack-approve`'s. @internal */
+export function isLoopbackUrl(value: string): boolean {
+  try {
+    return LOOPBACK.test(new URL(value).hostname.replace(/\.$/, ''));
+  } catch {
+    return false;
+  }
+}
+
 type Place =
   | { readonly kind: 'socket'; readonly path: string }
   | { readonly kind: 'journal'; readonly dir: string }

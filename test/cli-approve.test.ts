@@ -18,7 +18,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
-import { promises as fsp } from 'node:fs';
+import { promises as fsp, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -27,6 +27,7 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
 import { APPROVE_EXIT, APPROVE_USAGE, forTerminal, runApproveCli } from '../src/approver/cli.js';
+import type { ApproveCliIo } from '../src/approver/cli.js';
 import { defaultApproverSocketPath, POSIX_ONLY_MESSAGE, readDeveloperToken, readPrivateTokenFile, TOKEN_FILE_MAX_BYTES } from '../src/approver/listener.js';
 import type { ListenerEnvironment } from '../src/approver/listener.js';
 import { escapeForDisplay } from '../src/display.js';
@@ -275,14 +276,22 @@ interface Run {
   readonly stderr: string;
 }
 
-/** Run the CLI in process; every run is checked for tokens and for raw unsafe characters. */
-async function cli(argv: readonly string[], env?: ListenerEnvironment): Promise<Run> {
+/** `statfs`'s type of a memory file system and of a disk's (ext4). */
+const TMPFS = 0x01021994;
+const EXT4 = 0xef53;
+
+/**
+ * Run the CLI in process; every run is checked for tokens and for raw unsafe characters. The token files are in memory
+ * unless `fileSystem` says otherwise, whatever the temporary directory is on.
+ */
+async function cli(argv: readonly string[], env?: ListenerEnvironment, fileSystem: ApproveCliIo['fileSystem'] = () => TMPFS): Promise<Run> {
   let stdout = '';
   let stderr = '';
   const code = await runApproveCli(argv, {
     stdout: { write: (text: string) => void (stdout += text) },
     stderr: { write: (text: string) => void (stderr += text) },
     ...(env === undefined ? {} : { env }),
+    fileSystem,
   });
   for (const secret of SECRETS) expect(stdout + stderr).not.toContain(secret);
   expect(stdout + stderr).not.toMatch(UNSAFE);
@@ -713,6 +722,116 @@ describe('CLI-1: mcpack-approve checks the socket before any token is sent', { t
   });
 });
 
+// ─── CLI-5: the token is in memory ───────────────────────────────────────────
+
+describe('CLI-5: on Linux, over the socket or a loopback --url, the token file must be in memory', { timeout: 30_000 }, () => {
+  const onDisk: ApproveCliIo['fileSystem'] = () => EXT4;
+  const refusal = (path: string): string => `mcpack-approve: the approver token file ${path} is on a disk in plain text: keep it only in memory. See docs/approvals.md.\n`;
+
+  it('a file on a disk is refused over every local address form, judged on the open file, and nothing is connected', async () => {
+    const file = await tokenFile();
+    const base = await tempDir();
+    const uid = process.getuid!();
+    await fsp.mkdir(join(base, `mcpack-${uid}`), { mode: 0o700 });
+    const byDefault = await fakeApi(undefined, join(base, `mcpack-${uid}`));
+    await fsp.rename(byDefault.socketPath, defaultApproverSocketPath({ uid, tmpdir: base }));
+    const api = await fakeApi();
+    const journal = join(await tempDir(), 'journal');
+    await fsp.mkdir(join(journal, 'approver'), { recursive: true, mode: 0o700 });
+    const inJournal = await fakeApi(undefined, join(journal, 'approver'));
+    await fsp.rename(inJournal.socketPath, join(journal, 'approver', 'approver.sock'));
+    const asked: (string | number)[] = [];
+    const disk: ApproveCliIo['fileSystem'] = (at) => {
+      asked.push(at);
+      return EXT4;
+    };
+    const places = [
+      ['--socket', api.socketPath],
+      ['--journal', journal],
+      [],
+      // Nothing listens at these: the refusal comes before a connection.
+      ['--url', 'http://127.0.0.1:1'],
+      ['--url', 'http://127.1.2.3:1'],
+      ['--url', 'http://LOCALHOST:1/base'],
+      ['--url', 'https://localhost.:1'],
+      ['--url', 'https://[::1]:1'],
+    ];
+    for (const place of places) {
+      for (const command of [['list'], ['approve', 'hold_1']]) {
+        expect(await cli([...command, ...place, '--token-file', file.path], linux({ tmpdir: base }), disk), place.join(' ')).toEqual({
+          code: APPROVE_EXIT.refused,
+          stdout: '',
+          stderr: refusal(file.path),
+        });
+      }
+    }
+    expect([api.seen, byDefault.seen, inJournal.seen]).toEqual([[], [], []]);
+    // The open file is judged, by its descriptor.
+    expect(asked).toHaveLength(places.length * 2);
+    expect(asked.every((at) => typeof at === 'number')).toBe(true);
+  });
+
+  it('the token file is judged before a byte of it is read', async () => {
+    const api = await fakeApi();
+    const file = await tokenFile();
+    const later = randomBytes(32).toString('base64url');
+    SECRETS.push(later);
+    // The judge rewrites the open file, so whatever is read after it is what gets sent.
+    const rewrites: ApproveCliIo['fileSystem'] = () => {
+      writeFileSync(file.path, `${later}\n`);
+      return TMPFS;
+    };
+    expect((await cli(['list', '--socket', api.socketPath, '--token-file', file.path], linux(), rewrites)).code).toBe(APPROVE_EXIT.ok);
+    expect(api.seen).toEqual([`Bearer ${later}`]);
+  });
+
+  it('a file system MCPack can\'t read is refused too', async () => {
+    const api = await fakeApi();
+    const file = await tokenFile();
+    expect(await cli(['list', '--socket', api.socketPath, '--token-file', file.path], linux(), () => ({ error: 'ENOENT' }))).toEqual({
+      code: APPROVE_EXIT.refused,
+      stdout: '',
+      stderr: `mcpack-approve: ${file.path}: MCPack can't tell on this system whether a file is in memory. See docs/approvals.md.\n`,
+    });
+    expect(api.seen).toEqual([]);
+  });
+
+  it('a file in memory is read: tmpfs and ramfs', async () => {
+    const api = await fakeApi();
+    const file = await tokenFile();
+    for (const type of [TMPFS, 0x858458f6]) {
+      expect(await cli(['list', '--socket', api.socketPath, '--token-file', file.path], linux(), () => type)).toEqual({ code: 0, stdout: 'No holds.\n', stderr: '' });
+    }
+    expect(api.seen).toHaveLength(2);
+  });
+
+  it('any other --url, and every other system, reads a file on a disk as before', async () => {
+    const api = await fakeApi();
+    const file = await tokenFile();
+    // Not this machine: past the token, to the network's failure.
+    const remote = await cli(['list', '--url', 'https://approvals.invalid', '--token-file', file.path], linux(), onDisk);
+    expect(remote.stderr).not.toContain('token file');
+    expect(remote.code).toBe(APPROVE_EXIT.refused);
+    for (const platform of ['darwin', 'freebsd'] as const) {
+      expect(await cli(['list', '--socket', api.socketPath, '--token-file', file.path], linux({ platform }), onDisk)).toEqual({ code: 0, stdout: 'No holds.\n', stderr: '' });
+    }
+  });
+
+  it('a watch copy opens no socket, so there is nothing to refuse it over: the socket check says so first', async () => {
+    const file = await tokenFile();
+    const socketPath = join(await tempDir(), 'approver.sock');
+    // A deployment with a developer approver runs in watch mode.
+    const d = await deployment({ extra: { developerApprover: { principal: DEVELOPER, tokenFile: file.path } }, listener: { socketPath } });
+    expect(d.listener.active).toBe(false);
+    await expect(fsp.lstat(socketPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await cli(['list', '--socket', socketPath, '--token-file', file.path], linux(), onDisk)).toEqual({
+      code: APPROVE_EXIT.refused,
+      stdout: '',
+      stderr: 'mcpack-approve: no approver listener is listening at this socket yet; no token was sent.\n',
+    });
+  });
+});
+
 // ─── CLI-2: the token file ────────────────────────────────────────────────────
 
 describe('CLI-2: the token file is private and holds one bearer token', { timeout: 30_000 }, () => {
@@ -1068,6 +1187,7 @@ describe('usage, --help, the platform and the exit codes', { timeout: 30_000 }, 
     const file = await tokenFile();
     let stderr = '';
     const code = await runApproveCli(['list', '--socket', api.socketPath, '--token-file', file.path], {
+      fileSystem: () => TMPFS,
       stdout: {
         write: () => {
           throw Object.assign(new Error(`write EPIPE ${file.token}`), { code: 'EPIPE' });
@@ -1078,6 +1198,7 @@ describe('usage, --help, the platform and the exit codes', { timeout: 30_000 }, 
     expect(code).toBe(APPROVE_EXIT.refused);
     expect(stderr).toBe('mcpack-approve: unexpected failure (Error)\n');
     const thrown = await runApproveCli(['list', '--socket', api.socketPath, '--token-file', file.path], {
+      fileSystem: () => TMPFS,
       stdout: {
         write: () => {
           throw 'not an error';

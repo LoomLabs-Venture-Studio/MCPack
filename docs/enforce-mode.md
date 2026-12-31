@@ -116,6 +116,7 @@ sudo -u mcpack-gate /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llv
 [ "$#" -eq 0 ] || exit 64
 exec /usr/bin/env -i PATH=/opt/mcpack-node/bin:/usr/bin:/bin HOME=/srv/mcpack-gate /bin/sh -c '
 umask 077
+ulimit -c 0
 cd /srv/mcpack-gate || exit 1
 exec /usr/bin/env -u OLDPWD -u PWD -u SHLVL /opt/mcpack-node/bin/node --disable-sigusr1 /opt/mcpack-gate/gate.mjs'
 ```
@@ -130,7 +131,7 @@ What it does: `env -i` drops whatever `sudo`, `doas` or a service manager passed
 
 Rules for a launcher of your own (the reference one follows them; the `sudo` check's judgement of your grant relies on them):
 
-- **Drop the caller's environment (`env -i`), set `umask 077`, and `cd` to the gate's working directory.** The `sudo` check treats `CWD=*`, `closefrom_override`, `preserve_groups` and `umask=0777` in a grant as neutral because the reference launcher does these three things.
+- **Drop the caller's environment (`env -i`), set `umask 077`, and `cd` to the gate's working directory.** Set `ulimit -c 0` too: it stops the kernel from writing a core file, but not from piping a dump to a collector ([keys at rest](#keys-at-rest)). The `sudo` check treats `CWD=*`, `closefrom_override`, `preserve_groups` and `umask=0777` in a grant as neutral because the reference launcher does these three things.
 - **Start it directly.** `sudo`, `doas` or the service manager runs it through its `#!/bin/sh` line. **Never as `bash mcpack-gate-launcher`**: bash started that way runs the caller's `BASH_ENV` file before the launcher's `env -i`. A service file's `ExecStart` names the launcher itself.
 - **`config.enforce.launcher.command` must not contain `--`.** Node never reports it, so a command naming it never matches and `launcher` fails at every start. The script's path is absolute, so `--` is never needed.
 - **Write Node's options as `--name=value`.** Node rejects `--max-old-space-size 4096`, `--max-semi-space-size 16` and `--stack-size 900` (`bad option`, exit 9).
@@ -360,7 +361,18 @@ Without a copy a lost `keys.json` can't be made again: what the journal holds se
 
 **What you state.** MCPack sees that the system reports a memory file system, not where the file came from. So `secrets` is `declared`, never `pass`, and `noSecretReadableFromDisk` is your word for the rest: where you keep the copies on this machine, what a `KeyProvider` or your own code reads (also through `fileKeyProvider`, when that is not seen: a provider that read the file before the start or keeps what it read, one that reads it in a worker thread or outside the start's own calls, and a second installed copy of the package), a credential MCPack doesn't recognise (in an upstream's `args`, in a webhook's address, in a variable whose name MCPack doesn't know), and a tool server's own copy of its credential on this machine. A file that is encrypted beside what decrypts it doesn't count as safe.
 
-**What it doesn't do.** It doesn't keep a key from root, from the gate's own user (and so from a tool server MCPack starts), or from whoever can read the running machine's memory. Memory can also reach a disk through swap or a core dump, which MCPack doesn't check.
+**What it doesn't do.** It doesn't keep a key from root, from the gate's own user (and so from a tool server MCPack starts), or from whoever can read the running machine's memory.
+
+**Swap and core dumps.** Memory can also reach a disk through swap or a core dump. At each start in enforce mode on Linux, MCPack warns on the operator's log when the machine has swap, when the gate's soft core limit isn't 0, or when `/proc/sys/kernel/core_pattern` starts with `|`:
+
+`MCPack: warning: keys in memory could reach this machine's disk: it has swap and the gate may leave a core dump. See docs/enforce-mode.md.`
+
+It names only the reason it found, and never refuses: it can't tell encrypted swap from plain. Swap kept in memory (zram) counts as swap too. A container reads its host's swap, so the line can come from the host. Where `/proc` can't be read, nothing is said. The reference [launcher](#the-launcher) sets `ulimit -c 0`, which the servers the gate starts inherit. That stops the kernel from writing a core file. It doesn't stop a collector the kernel pipes dumps to, which gets the memory whatever the limit:
+
+- **apport** (stock Ubuntu) stores it, limit or not. Turn it off with `sudo systemctl disable --now apport`.
+- **systemd-coredump** stores no memory at limit 0, but still writes the crashed process's environment to the journal, and that is where a server MCPack starts has its credential.
+
+So MCPack warns for any pipe, whatever the program. Not tried on a real host: turning apport off, and systemd-coredump (this rests on its source).
 
 **Moving a deployment that has its keys on a disk:** put the files in memory, change the paths, add the statement, raise `deployment.generation` once, and start. With the same keys and credentials nothing that waits for approval ends. Then delete the old files. Old backups still hold them, so change the keys and credentials too, at a time when nothing waits.
 
