@@ -219,7 +219,7 @@ sudo -u mcpack-gate sh -c 'umask 077 && cat > /run/mcpack-keys/billing-token'
 Before the first start, [`mcpack enforce check`](#mcpack-enforce-check) judges the files and accounts the gate user depends on. Run it as the gate's user:
 
 ```sh
-sudo -u mcpack-gate /usr/bin/env -i PATH=/usr/bin:/bin HOME=/ /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js enforce check --journal /srv/mcpack-gate/private/journal --keys /run/mcpack-keys/keys.json --manifest /srv/mcpack-gate/private/manifest.json --path /run/mcpack-keys/billing-token --wrapper /usr/local/sbin/mcpack-gate-launcher --script /opt/mcpack-gate/gate.mjs --upstream-code /opt/mcpack-upstream
+sudo -u mcpack-gate /usr/bin/env -i PATH=/usr/bin:/bin HOME=/ /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js enforce check --journal /srv/mcpack-gate/private/journal --keys /run/mcpack-keys/keys.json --manifest /srv/mcpack-gate/private/manifest.json --secret /run/mcpack-keys/billing-token --wrapper /usr/local/sbin/mcpack-gate-launcher --script /opt/mcpack-gate/gate.mjs --upstream-code /opt/mcpack-upstream
 ```
 
 Then start the gate once the way the agent's client will, with its input closed so it exits after the startup line:
@@ -253,7 +253,7 @@ Every other check fails closed. A file that may legitimately not exist and doesn
 | `privileges` | The gate's user is in an administrator group (`root`, `sudo`, `wheel`, `admin`, or group ID 0; also the saved group ID on Linux) or in a [container-runtime or virtual-machine group](#groups-privileges-refuses), or any of `CapEff`, `CapPrm` or `CapAmb` is non-zero (Linux), or a group or the capability sets can't be read | |
 | `ancestor_user` | Any ancestor process, from the parent to PID 1, runs as the gate's user: a stdio client of that user, a launcher that doesn't `exec`, the gate user's shell or user-level service manager | `unreadable` when `/proc` is mounted `hidepid` and hides an ancestor's IDs |
 | `owner` | A private path isn't the gate user's, or a trusted path (or a component above one) isn't root's; a private leaf is a link; a code-tree link leads out of the trusted roots; a private path is inside a code tree; a path or listing can't be read; on WSL a path is on Windows storage (`9p`, `drvfs`); the code trees hold more than 100,000 entries | |
-| `mode` | A private path has any group or other access (the journal's directories must be exactly 0700); a trusted path or component is writable by group or others (the sticky `/tmp` too); on macOS an ACL gives another user a right on a private path or a write-class right on a trusted one | |
+| `mode` | A private path has any group or other access (the journal's directories must be exactly 0700); a trusted path or component is writable by group or others (the sticky `/tmp` too, except above a secret file a sticky directory of root's in memory); on macOS an ACL gives another user a right on a private path or a write-class right on a trusted one | |
 | `secrets` | A key or credential the configuration names is on a disk, isn't there, or can't be judged; `config.keys` holds the keys themselves; a name in `launcher.env` looks like a credential ([keys at rest](#keys-at-rest)) | `declared` whenever the deployment has a key or credential, and none failed |
 | `launcher` | `config.enforce` isn't given; the working directory isn't `launcher.cwd`; the command line differs from `launcher.command`; a Node option isn't on the [allow-list](#nodes-option-allow-list); the environment isn't exactly `launcher.env`; the script isn't an absolute path of a regular file | |
 | `upstream` | A proxy deployment without `upstreamCode` (a [remote tool server](#a-remote-tool-server) needs none), or an upstream whose launch MCPack can't verify ([below](#a-proxy-upstreams-launch)) | `declared` when an upstream runs a [declared program](#declared-programs) or is a [remote tool server](#a-remote-tool-server), and none failed |
@@ -275,7 +275,7 @@ The detail is fixed text. Operator paths are display-escaped, and no secret or e
 | `ancestor_user` | `process <pid> ("<name>"), an ancestor, runs as the gate's user <uid>; start the gate through the launcher, which must exec Node` / `the gate's ancestors changed during each of <n> walks (a process vanished mid-walk)` / `process <pid>, an ancestor, can't be read` / `the gate's user IDs can't be read` / `process <pid>, an ancestor, hides its user IDs (/proc is mounted hidepid); config.enforce.declaration.noAgentRunsAsGateUser covers it` |
 | `owner` | `<path> belongs to user <uid>, not root` (or `not user <uid>`) / `<path> is a symbolic link` / `<component> belongs to user <uid>` / `<link> in the code tree leads outside it` / `<path> is on Windows storage` / `<path> can't be examined (<code>)` / `the code trees have more than 100,000 entries` |
 | `mode` | `<path> has mode <octal>; it must have no group or other access` / `<component> is writable by group or others` / `<path> has an ACL entry allowing another user or group` / `the ACLs of <path> can't be listed` |
-| `secrets` | `the key file <path> is on a disk in plain text: keep it only in memory, or give config.keys a KeyProvider` / `upstream "<id>": the secret file for <NAME> (<path>) is on a disk in plain text: keep it only in memory` (`secret file <n>` for a header) / `config.keys holds the keys themselves: give a KeyProvider that fetches them, or fileKeyProvider with a file in memory` / `config.enforce.launcher.env names <NAME>, which looks like a credential, in plain text in the launcher: give a tool server's in secretFiles, and your own through a KeyProvider` / `<path> isn't there: a file in memory is gone after a restart, so put it back first` / `<path>: MCPack can't tell on this system whether a file is in memory`. The first finding, then `(and <n> more)` |
+| `secrets` | `the key file <path> is on a disk in plain text: keep it only in memory, or give config.keys a KeyProvider` / `upstream "<id>": the secret file for <NAME> (<path>) is on a disk in plain text: keep it only in memory` (`secret file <n>` for a header; `the secret file <path> is on a disk …` for a file `mcpack enforce check --secret` names) / `config.keys holds the keys themselves: give a KeyProvider that fetches them, or fileKeyProvider with a file in memory` / `config.enforce.launcher.env names <NAME>, which looks like a credential, in plain text in the launcher: give a tool server's in secretFiles, and your own through a KeyProvider` / `<path> isn't there: a file in memory is gone after a restart, so put it back first` / `<path>: MCPack can't tell on this system whether a file is in memory`. The first finding, then `(and <n> more)` |
 | `launcher` | `config.enforce isn't given` / `the working directory isn't config.enforce.launcher.cwd` / `the command line differs from config.enforce.launcher.command at element <n>` / `Node option <option> isn't on the allow-list` / `the environment has <n> names config.enforce.launcher.env doesn't list` / `…lacks <n> names …lists` / `the environment has <n> values that differ` / `the script isn't an absolute path of a regular file` |
 | `upstream` | `config.enforce.upstreamCode isn't given; a proxy deployment needs it in enforce mode` / `upstream "<id>": its command <command> isn't an absolute path` / `upstream "<id>" runs <command>, which isn't Node or a native executable inside config.enforce.upstreamCode` / `…, which isn't an executable for this machine (<wanted>)` / `…, which config.enforce.upstreamCode doesn't name itself` / `…, an interpreter, launcher or process wrapper MCPack refuses in enforce mode` / `upstream "<id>": Node option <option> isn't on the allow-list` / `upstream "<id>": its entry point <path> isn't inside config.enforce.upstreamCode` / `upstream "<id>": its argument <path> belongs to user <uid>` / `upstream "<id>": args[<n>] (<path>) would be created in <dir>, which belongs to user <uid>: use a folder owned by the gate's user that no one else can write to` / `upstream "<id>": env names <NAME>, a launch-sensitive variable` / `upstream "<id>": <path> can't be examined (<code>)` / `upstream "<id>": config.enforce.declaredPrograms names <program>, which doesn't lead to its command <command>` |
 | `sudo` | `<file>:<line> lets another user run something other than the launcher with no arguments as the gate's user` / `<file>:<line> can't be judged` / `<file>:<line> includes <path>, which doesn't exist` / `<file>:<line> grants an administrator's right` (`declared`) / `<path> can't be read` (`unreadable`) / `/etc/nsswitch.conf:<line> names a sudoers source other than files` (`unreadable`) / `/etc/sudo.conf:<line> names a sudo policy other than /etc/sudoers` (`unreadable`) / `/etc/sudo.conf:<line> developer_mode lets sudo load plugins root doesn't own` |
@@ -342,7 +342,15 @@ No setting turns this off. Watch mode keeps plain files: its line only says what
 sudo install -d -o mcpack-gate -g mcpack-gate -m 0700 /run/mcpack-keys
 ```
 
-**It is empty after every restart of the machine,** and the gate doesn't start until the directory and its files are back (`<path> isn't there: …`). So keep a copy of `keys.json` and of each credential off the machine, in a password manager for example. To put a file back, make the directory again, then paste the file, press Enter, then Ctrl-D:
+**For a test: `/dev/shm`.** On most Linux systems it is in memory, and every user can write there. It is sticky: only a file's owner or root can rename or remove the file. So `mode` accepts such a directory above a key or credential file, if it is root's, in memory and sticky; above anything else (the journal, the manifest, `config.enforce.paths`) it still fails. The files need a directory of their own in it, the gate user's alone; a file directly in `/dev/shm` is refused:
+
+```sh
+sudo -u mcpack-gate mkdir -m 0700 /dev/shm/mcpack-keys
+```
+
+Another user can take that name first. Then this command fails, and a start that uses the name is refused: take another name. Every user can also fill `/dev/shm`. So use `/run/mcpack-keys` for a real deployment.
+
+**`/run/mcpack-keys` is empty after every restart of the machine,** and the gate doesn't start until the directory and its files are back (`<path> isn't there: …`). So keep a copy of `keys.json` and of each credential off the machine, in a password manager for example. To put a file back, make the directory again, then paste the file, press Enter, then Ctrl-D:
 
 ```sh
 sudo -u mcpack-gate sh -c 'umask 077 && cat > /run/mcpack-keys/keys.json'
@@ -473,7 +481,7 @@ MCPack: upstream "<id>" is a remote server: MCPack can't see what code it runs, 
 - whether the agent can reach it some other way (the login test below finds some mistakes);
 - whether opening a session or listing its tools has side effects. MCPack does both at every start.
 
-**Its files.** Each `secretHeaders` file and its directory are in the private set: the gate user's, with no group or other access, under directories nobody else can write. `caFile` is in the trusted set: a regular file, root's like every directory above it, and not a symbolic link. `owner` and `mode` judge them before the gate reads them. The gate's own read, in both modes, then refuses a link, a file that isn't a regular one, and a wrong owner or mode again (for `caFile` alone it accepts root or the gate's user).
+**Its files.** Each `secretHeaders` file and its directory are in the private set: the gate user's, with no group or other access, under directories nobody else can write, except above a secret file a sticky directory of root's in memory. `caFile` is in the trusted set: a regular file, root's like every directory above it, and not a symbolic link. `owner` and `mode` judge them before the gate reads them. The gate's own read, in both modes, then refuses a link, a file that isn't a regular one, and a wrong owner or mode again (for `caFile` alone it accepts root or the gate's user).
 
 **Name the scheme in `scheme`, not in the file.** In both modes, an `Authorization` file without a `scheme` that holds a space or a tab, such as `Bearer` and a space before the token, stops the start. A `scheme` is a letter followed by up to 31 letters, digits, `-` or `_`. The login test puts a random value in the credential's place and keeps `scheme`. With the scheme in the file it would send no scheme, and a server that takes any token would refuse that for its form alone, and pass.
 
@@ -616,13 +624,13 @@ sudo systemctl enable --now mcpack-tool
 
 **The URL has the exact address the server listens on, never `localhost`.** That name can mean `::1` first, so another local user who opens the same port there would stop every call while the real server runs.
 
-Then [check it](#check-it-then-start-it), with these options in place of the stdio upstream's `--path` and `--upstream-code`:
+Then [check it](#check-it-then-start-it), with these options in place of the stdio upstream's `--secret` and `--upstream-code`:
 
 ```sh
---path /run/mcpack-keys/tool-token --ca /opt/mcpack-gate/tool-ca.pem --upstream-code /opt/mcpack-tool --service-file /etc/systemd/system/mcpack-tool.service
+--secret /run/mcpack-keys/tool-token --ca /opt/mcpack-gate/tool-ca.pem --upstream-code /opt/mcpack-tool --service-file /etc/systemd/system/mcpack-tool.service
 ```
 
-`owner` and `mode` must pass.
+`owner` and `mode` must pass, and `secrets` must be `declared`.
 
 **6. The rest of the layout.** That command doesn't look at the account, the service, its folder, or copies of the credential. Check those in the root shell, with the service running. The CI job runs these same commands. Each part must print exactly its `#>` lines; anything more or less is a mistake in the layout. Only the `ExecStartEx` line differs: it has your server's command. Its program must be the Node you ran `mcpack enforce check` with, and its code under the `--upstream-code` path, because that command judged both:
 
@@ -709,11 +717,11 @@ A dry run of the file and account checks for one gate user, to run before the fi
 
 ```
 mcpack enforce check [--gate-user <name|uid>] [--policy-root <dir>] [--journal <dir>] [--keys <file>] [--manifest <file>]
-                     [--wrapper <file>] [--service-file <file>] [--script <file>] [--upstream-code <p>]... [--path <p>]... [--ca <file>]... [--json]
+                     [--wrapper <file>] [--service-file <file>] [--script <file>] [--upstream-code <p>]... [--path <p>]... [--secret <file>]... [--ca <file>]... [--json]
 ```
 
 - **Which user it judges.** Without `--gate-user`, the user running it, which must not be root (`root` fails). With `--gate-user`, that account, whoever runs the command: `root` judges its ID, `privileges` its groups (`id -Gn <user>`), `owner` and `mode` its ID, `sudo` the grants that let another user run as it. The capability sets belong to a process, so for another account they're `not run here`.
-- **What it runs:** `root`, `privileges`, `owner`, `mode`, `secrets`, `sudo`, `wsl`. `secrets` judges the file `--keys` names and no other credential file, and is `not run here` without it. Paths: `--journal`, `--keys`, `--manifest`, `--path` are private; `--wrapper`, `--service-file`, `--script` (with its code tree), `--upstream-code` and `--ca` are trusted. `--ca` is a [remote tool server's](#a-remote-tool-server) `caFile`, which must be a regular file and not a link; give it once for each remote server (each file is judged, and `owner` and `mode` each name the first one that fails; a file named twice is judged once), and their credential files with `--path`. `sudo` is judged against `--wrapper`; without it, any grant is "something other than the launcher".
+- **What it runs:** `root`, `privileges`, `owner`, `mode`, `secrets`, `sudo`, `wsl`. `secrets` judges the files `--keys` and `--secret` name, and is `not run here` without either. Paths: `--journal`, `--keys`, `--manifest`, `--path` and `--secret` are private; `--wrapper`, `--service-file`, `--script` (with its code tree), `--upstream-code` and `--ca` are trusted. `--secret` is a credential file, one that `secretFiles` or `secretHeaders` names: it must also be [in memory](#keys-at-rest). Give it once for each; a file named twice is judged once. `--path` is for any other private path, and doesn't accept one below `/dev/shm`. `--ca` is a [remote tool server's](#a-remote-tool-server) `caFile`, which must be a regular file and not a link; give it once for each remote server (each file is judged, and `owner` and `mode` each name the first one that fails; a file named twice is judged once). `sudo` is judged against `--wrapper`; without it, any grant is "something other than the launcher".
 - **What it can't run:** `ancestor_user`, `launcher`, `upstream`, `developer_approver` and `declaration` are about the gate's own process and configuration. It prints them as `not run here`, a word only this command prints.
 - **It reads declarations from `config.enforce` only, and has no flag to give one.** So on WSL `wsl` fails there unless the configuration the gate reads declares `windowsSideTrusted`.
 - **Unprivileged, `sudo` reads `unreadable`.** The gate's user (and any ordinary user) can't read `/etc/sudoers`. `unreadable` is listed and isn't a failure. Run as root, it reads `sudoers`. `--policy-root <dir>` reads `sudoers`, its includes, `doas.conf`, `nsswitch.conf` and `sudo.conf` from `<dir>/etc/` instead, to audit a staged policy, and must name an existing directory.
@@ -729,7 +737,7 @@ privileges fail (the gate's user is in group "sudo")
 ancestor_user not run here: it judges the gate's own process, which doesn't exist yet
 owner fail (/home/dev belongs to user 1000)
 mode pass
-secrets not run here: it judges the key file, and --keys names none
+secrets not run here: it judges key and credential files, and neither --keys nor --secret names one
 launcher not run here: it judges the gate's own process, which doesn't exist yet
 upstream not run here: it judges the configuration's proxy upstreams, which this command isn't given
 sudo unreadable: /etc/sudoers can't be read
