@@ -426,6 +426,7 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 - **One gate in front of many servers** (from v1.2 Phase 11; the v2.1 headline by the board's decision of 2026-12-06): **moved into 2.0 on 2026-12-30**, see Phase 21D
 - **Optional gateway package** (`@llvs/mcpack-gateway`)
 - **Starting without a tool server that is down** (promised by the user, 2026-12-30): first after 2.0. The cluster mode is also recorded as the first item after 2.0 (D-19-44); the order of the two isn't decided
+- **Two of the same tool server** (two GitHubs, say), as a future option (asked for by the user, 2026-12-30)
 - **The fuzz job on pushes to `main` too:** it runs on pull requests only, so two PRs that merge one after the other can break its self-test on `main` unseen
 - **Shared state store across machines** (D8's later adapter)
 - **Several companies in one deployment**
