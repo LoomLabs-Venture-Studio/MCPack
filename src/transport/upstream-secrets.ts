@@ -4,6 +4,10 @@
  * holds them, adds them to a request, and searches the server's messages for
  * them. They are in `#` fields, so printing it never shows them.
  *
+ * A message that repeats one is withheld whole, with one exception: some
+ * servers put the session ID into a message's own `_meta`, and there the keys
+ * that hold it are removed instead ({@link UpstreamSecrets.withoutSession}).
+ *
  * It serves one session, as its transport does. The IDs of all the sessions in
  * use are in one {@link SessionsInUse}, so that a message on any of them is
  * searched for every one.
@@ -16,6 +20,7 @@
  */
 import type { ClientRequest } from 'node:http';
 import type { JSONRPCMessage, RequestId } from '@modelcontextprotocol/server';
+import type { ServerMessage } from './upstream-messages.js';
 
 /** The header that carries the session ID, both ways. */
 export const SESSION_HEADER = 'Mcp-Session-Id';
@@ -28,6 +33,9 @@ const TAIL = 16;
 /** The text in place of a tool's answer that repeats one of them: the backend's to give ({@link withheldBy}). */
 export const WITHHELD_TEXT =
   'The tool answered, but its reply contained a credential that belongs to MCPack, so the reply is withheld. Do not call the tool again to see it; tell the operator.';
+
+/** What a message repeats. A credential decides: `session` means that there is none. */
+export type Repeated = 'credential' | 'session';
 
 /** One secret header: `value` is the credential file's content, sent after the scheme and a space if there is one. */
 export interface UpstreamSecretHeader {
@@ -95,6 +103,8 @@ export class SessionsInUse {
   }
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
 export class UpstreamSecrets {
   readonly #headers: readonly UpstreamSecretHeader[];
   /** One search for each credential. */
@@ -144,32 +154,42 @@ export class UpstreamSecrets {
     if (this.#session !== undefined) request.setHeader(SESSION_HEADER, this.#session);
   }
 
-  /** Whether a string or an object key anywhere in a parsed JSON value contains a credential or the ID of a session in use. */
-  areIn(json: unknown): boolean {
+  /** What a string or an object key anywhere in a parsed JSON value contains: a credential, else the ID of a session in use. */
+  foundIn(json: unknown): Repeated | undefined {
     const open: unknown[] = [json];
+    let session = false;
     while (open.length > 0) {
       const value = open.pop();
       if (typeof value === 'string') {
-        if (this.#isIn(value)) return true;
+        if (this.repeatsCredential(value)) return 'credential';
+        // A credential may still follow, so the search goes on, for that alone.
+        session ||= this.#sessions.areIn(value);
       } else if (Array.isArray(value)) {
         for (const item of value) open.push(item);
-      } else if (typeof value === 'object' && value !== null) {
-        for (const key of Object.keys(value)) {
-          if (this.#isIn(key)) return true;
-          open.push((value as Record<string, unknown>)[key]);
-        }
+      } else if (isRecord(value)) {
+        for (const key of Object.keys(value)) open.push(key, value[key]);
       }
     }
-    return false;
+    return session ? 'session' : undefined;
+  }
+
+  /**
+   * The message without the keys of its own `_meta` whose name or value contains the ID of a session in use, but no
+   * credential. Its own is `result._meta` of an answer and `params._meta` of what the server sends by itself; no other
+   * `_meta` is touched, and none that isn't an object. The caller searches what is left. The one given isn't changed.
+   */
+  withoutSession(message: ServerMessage): ServerMessage {
+    const part = message.kind === 'answer' ? 'result' : 'params';
+    const holder = message.raw[part];
+    if (!isRecord(holder) || !isRecord(holder._meta)) return message;
+    // `fromEntries` and the spreads define each key, so one named `__proto__` stays a key.
+    const _meta = Object.fromEntries(Object.entries(holder._meta).filter((entry) => this.foundIn(entry) !== 'session'));
+    return { ...message, raw: { ...message.raw, [part]: { ...holder, _meta } } };
   }
 
   /** Whether the text contains a credential; a session ID doesn't count. */
   repeatsCredential(text: string): boolean {
     return this.#credentials.some((finds) => finds(text));
-  }
-
-  #isIn(text: string): boolean {
-    return this.repeatsCredential(text) || this.#sessions.areIn(text);
   }
 }
 

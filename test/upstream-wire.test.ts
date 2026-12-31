@@ -11,7 +11,7 @@ import { inspect } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import type { JSONRPCMessage } from '@modelcontextprotocol/server';
 import { describe, expect, it, vi } from 'vitest';
-import { UPSTREAM_MAX_WAITING_LENGTH, UPSTREAM_MAX_WAITING_REPLIES, UpstreamHttpTransport } from '../src/transport/upstream-http.js';
+import { UPSTREAM_MAX_WAITING_LENGTH, UPSTREAM_MAX_WAITING_REPLIES, UpstreamHttpTransport, UpstreamShared } from '../src/transport/upstream-http.js';
 import type { UpstreamHttpOptions } from '../src/transport/upstream-http.js';
 import { UpstreamSecrets, withheldBy, WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
 import type { Fault } from './support/https-upstream.js';
@@ -458,21 +458,23 @@ describe("HU-O2: where the SDK's own transport waits or sends twice, a call sett
 describe('HU-K2: a message that repeats a credential or the session ID', () => {
   const secret = 'MARKER-credential';
   const session = 'MARKER-session-1'; // 16 characters
-  /** Plays one answer to a call in a session, and gives what the client's side saw. */
+  /** Plays one answer to a call in a session, and gives what the client's side saw, and what `onWithheld` was told. */
   const ask = async (body: (answer: string) => Body, id = session) => {
     const upstream = await serve(certificates.good, { ...withSession(id), fault: bytes(STREAM_TYPE, body) });
     const onWithheld = vi.fn();
     const { transport, answers } = await open(upstream.url, { onWithheld });
     await transport.send(initialize);
     answers.length = 0;
-    return { result: await outcome(transport.send(call('fault'))), answers, count: onWithheld.mock.calls.length };
+    return { result: await outcome(transport.send(call('fault'))), answers, told: onWithheld.mock.calls.flat() };
   };
   const withResult = (result: object) => (answer: string): Body => event({ ...(JSON.parse(answer) as object), result });
   const text = (value: string, more: object = {}) => ({ content: [{ type: 'text', text: value }], ...more });
 
-  it.each<[string, boolean, (answer: string) => Body]>([
+  it.each<[string, boolean, (answer: string) => Body, string?]>([
     ['the credential in a text', false, withResult(text(`Authorization: Bearer ${secret}\n`))],
-    ['the session ID in a text', false, withResult(text(`x${session}x`))],
+    ['the session ID in a text', false, withResult(text(`x${session}x`)), 'session'],
+    ['both, the session ID first', false, withResult({ content: [session, secret].map((value) => ({ type: 'text', text: value })) })],
+    ['both, the session ID last', false, withResult({ content: [secret, session].map((value) => ({ type: 'text', text: value })) })],
     ['in an object key', false, withResult(text('', { structuredContent: { a: [{ [`x-${secret}`]: 1 }] } }))],
     ['in a key named __proto__', false, (answer) => event(answer.replace('"content"', `"__proto__":["${secret}"],"content"`))],
     ['written with escapes', false, (answer) => event(answer.replace('done', secret.replace('M', '\\u004d')))],
@@ -480,9 +482,9 @@ describe('HU-K2: a message that repeats a credential or the session ID', () => {
     ['in a result that says isError', true, withResult(text(secret, { isError: true }))],
     ['in a result that says isError: false', false, withResult(text(secret, { isError: false }))],
     ['in a JSON-RPC error', true, (answer) => event({ jsonrpc: '2.0', id: (JSON.parse(answer) as { id: number }).id, error: { code: -1, message: 'x', data: { [secret]: 1 } } })],
-  ])('%s: the answer is withheld, isError: %s', async (_name, isError, body) => {
-    const { result, answers, count } = await ask(body);
-    expect([result, count]).toEqual(['answered', 1]);
+  ])('%s: the answer is withheld, isError: %s', async (_name, isError, body, repeated = 'credential') => {
+    const { result, answers, told } = await ask(body);
+    expect([result, told]).toEqual(['answered', [repeated]]);
     // An error only for the SDK's client: the backend makes the caller's answer of it (21C contracts §1.4).
     const { error } = answers[0] as { error: { data: unknown } };
     expect(answers).toEqual([{ jsonrpc: '2.0', id: 1, error: { code: -32_603, message: WITHHELD_TEXT, data: { isError } } }]);
@@ -503,8 +505,9 @@ describe('HU-K2: a message that repeats a credential or the session ID', () => {
   it('a notification or a request is dropped, and the request still counts toward the 16', async () => {
     const before = (count: number) => [note(secret), ...Array.from({ length: count }, () => ({ ...ping(), params: { x: session } })), note('kept')];
     const stream = (count: number) => (answer: string): Body => [...before(count), answer].map(event).join('');
-    expect(await ask(stream(16))).toMatchObject({ result: 'answered', answers: [note('kept'), { id: 1 }], count: 17 });
-    expect(await ask(stream(17))).toMatchObject({ result: 'unknown', answers: [], count: 17 });
+    const told = ['credential', ...Array(16).fill('session')];
+    expect(await ask(stream(16))).toMatchObject({ result: 'answered', answers: [note('kept'), { id: 1 }], told });
+    expect(await ask(stream(17))).toMatchObject({ result: 'unknown', answers: [], told });
   });
 
   it.each(['initialize', 'tools/list'])('the answer to %s: a failure that says so, without the text', async (method) => {
@@ -512,7 +515,7 @@ describe('HU-K2: a message that repeats a credential or the session ID', () => {
     const onWithheld = vi.fn();
     const { transport, answers } = await open((await serve(certificates.good, { [method]: echo })).url, { onWithheld });
     expect(await outcome(transport.send({ ...initialize, method } as JSONRPCMessage))).toBe('unknown withheld');
-    expect([answers, onWithheld.mock.calls]).toEqual([[], [[]]]);
+    expect([answers, onWithheld.mock.calls]).toEqual([[], [[method === 'initialize' ? 'session' : 'credential']]]);
   });
 
   it('a session ID of 15 characters, a value written as a number, and a part of a value are no match: nothing is changed', async () => {
@@ -521,10 +524,10 @@ describe('HU-K2: a message that repeats a credential or the session ID', () => {
       content: [{ type: 'image', data: Buffer.from(secret).toString('base64'), mimeType: 'image/png' }, { type: 'text', text: `${id} ${secret.slice(1)} ${secret.toLowerCase()}` }],
       structuredContent: { schema: { type: 'object', properties: { [id]: { const: Number(id) } } }, 'a\u2028b': [null, true, 1.5, ''] },
     };
-    expect(await ask(withResult(result), id)).toEqual({ result: 'answered', answers: [{ jsonrpc: '2.0', id: 1, result }], count: 0 });
+    expect(await ask(withResult(result), id)).toEqual({ result: 'answered', answers: [{ jsonrpc: '2.0', id: 1, result }], told: [] });
     // One digit more, and it is searched for: in a string, not in a number.
-    expect(await ask(withResult(text('', { structuredContent: { x: 1234567890123456 } })), `${id}6`)).toMatchObject({ count: 0 });
-    expect(await ask(withResult(text(`${id}6`)), `${id}6`)).toMatchObject({ count: 1 });
+    expect(await ask(withResult(text('', { structuredContent: { x: 1234567890123456 } })), `${id}6`)).toMatchObject({ told: [] });
+    expect(await ask(withResult(text(`${id}6`)), `${id}6`)).toMatchObject({ told: ['session'] });
   });
 
   it('a value is found exactly where it is, also in a text made of its own pieces', () => {
@@ -539,7 +542,7 @@ describe('HU-K2: a message that repeats a credential or the session ID', () => {
       const value = plain.slice(0, at) + letters(1) + plain.slice(at + 1);
       let searched = round % 4 === 0 ? '\u0100' : '';
       while (searched.length < 60) searched += below(2) === 0 ? value.slice(0, below(value.length)) : value.slice(1 + below(value.length));
-      const finds = new UpstreamSecrets([{ name: 'x', value }]).areIn([searched]);
+      const finds = new UpstreamSecrets([{ name: 'x', value }]).foundIn([searched]) !== undefined;
       if (finds !== searched.includes(value)) expect.fail(`${value} in ${searched}: ${finds}`);
       found[Number(finds)]!++;
     }
@@ -560,12 +563,165 @@ describe('HU-K2: a message that repeats a credential or the session ID', () => {
         const secrets = new UpstreamSecrets([]);
         expect(secrets.keepSession(id)).toBe(true);
         const start = performance.now();
-        expect(secrets.areIn(searched)).toBe(false);
+        expect(secrets.foundIn(searched)).toBeUndefined();
         best[index] = Math.min(best[index]!, performance.now() - start);
       }
     }
     expect(Math.max(...best)).toBeLessThan(best[0]! * 10);
   }, 30_000);
+
+  describe("the session ID in a message's own `_meta`", () => {
+    const answered = (result: object) => ({ result: 'answered', answers: [{ jsonrpc: '2.0', id: 1, result }], told: [] });
+    const own = (_meta: unknown, more: object = {}) => text('done', { _meta, ...more });
+
+    it.each<[string, object, object]>([
+      ['as a value', { 'a.example/session': session, kept: 'x' }, { kept: 'x' }],
+      ['inside a value', { a: `x${session}x`, kept: session.slice(1) }, { kept: session.slice(1) }],
+      ["in a key's name", { [`a.example/${session}`]: 1, kept: [null, 1.5, { b: '' }] }, { kept: [null, 1.5, { b: '' }] }],
+      ['deep in a value', { a: { b: [1, { _meta: { [session]: true } }], c: 'x' }, kept: { a: { b: [] } } }, { kept: { a: { b: [] } } }],
+      ['in two keys', { a: session, kept: 'x', b: [session] }, { kept: 'x' }],
+      ['in the only key', { a: session }, {}],
+    ])('%s: that key is removed, and nothing else', async (_name, meta, kept) => {
+      expect(await ask(withResult(own(meta)))).toEqual(answered(own(kept)));
+      expect(await ask(withResult(own(meta, { isError: true })))).toEqual(answered(own(kept, { isError: true })));
+    });
+
+    const part = (more: object) => ({ content: [{ type: 'text', text: 'done', ...more }] });
+    it.each<[string, object]>([
+      ['also in the text', { ...text(session), _meta: { a: session } }],
+      ["in a content part's", part({ _meta: { a: session } })],
+      ["in an embedded resource's", { content: [{ type: 'resource', resource: { uri: 'a:b', text: '', _meta: { a: session } } }] }],
+      ["in a tool's", { tools: [{ name: 'a', inputSchema: { type: 'object' }, _meta: { a: session } }] }],
+      ["in structuredContent's", text('', { structuredContent: { _meta: { a: session } } })],
+      ['in one beside the own one', own({ kept: 'x' }, { other: { _meta: { a: session } } })],
+      ['in one that is an array', own([session])],
+      ['in one that is a string', own(session)],
+      ['in the text beside one that is null', { ...text(session), _meta: null }],
+    ])('%s: the answer is withheld', async (_name, result) => {
+      for (const isError of [false, true]) {
+        const seen = await ask(withResult({ ...result, ...(isError ? { isError } : {}) }));
+        expect(seen).toMatchObject({ result: 'answered', answers: [{ error: { message: WITHHELD_TEXT, data: { isError } } }], told: ['session'] });
+      }
+    });
+
+    it.each<[string, object]>([
+      ["in an error's data", { error: { code: -1, message: 'x', data: { _meta: { a: session } } } }],
+      ["in an error's", { error: { code: -1, message: 'x', _meta: { a: session } } }],
+      ['in one beside the result', { result: text('done'), _meta: { a: session } }],
+      ["in an answer's params", { result: text('done'), params: { _meta: { a: session } } }],
+    ])('%s: the answer is withheld', async (_name, body) => {
+      const seen = await ask(() => event({ jsonrpc: '2.0', id: 1, ...body }));
+      expect(seen).toMatchObject({ answers: [{ error: { message: WITHHELD_TEXT, data: { isError: 'error' in body } } }], told: ['session'] });
+    });
+
+    it.each<[string, object]>([
+      ['in the same text', { a: `${session} ${secret}` }],
+      ['in the same value, before it', { a: [secret, session] }],
+      ['in the same value, after it', { a: [session, secret] }],
+      ["in the name of the ID's key", { [secret]: session }],
+      ['in the value of the key it names', { [session]: { b: secret } }],
+      ['in another key, before it', { a: secret, b: session }],
+      ['in another key, after it', { a: session, b: secret }],
+    ])('and a credential %s: the answer is withheld, for the credential', async (_name, meta) => {
+      expect(await ask(withResult(own(meta)))).toMatchObject({ answers: [{ error: { message: WITHHELD_TEXT } }], told: ['credential'] });
+    });
+
+    it('a notification and a request: removed from `params._meta`; anywhere else they are dropped', async () => {
+      const stamped = { ...note(), params: { ...note().params, _meta: { a: session, kept: 'x' } } };
+      const asked = { ...ping('p'), params: { _meta: { [session]: 1 } } };
+      const elsewhere = [{ ...note(), result: { _meta: { a: session } } }, { ...note(), params: { ...note().params, data: { _meta: { a: session } } } }];
+      const secretToo = { ...note(), params: { ...note().params, _meta: { a: session, b: secret } } };
+      const { answers, told } = await ask((answer) => [stamped, asked, ...elsewhere, secretToo, answer].map(event).join(''));
+      const params = { ...note().params, _meta: { kept: 'x' } };
+      expect(answers).toEqual([{ ...note(), params }, { ...ping('p'), params: { _meta: {} } }, expect.objectContaining({ id: 1 })]);
+      expect(told).toEqual(['session', 'session', 'credential']);
+    });
+
+    it.each(['initialize', 'tools/list'])('the answer to %s', async (method) => {
+      const stamp: Fault = ({ response, answer }) => void response.setHeader('Mcp-Session-Id', session).end(answer.replace('"result":{', `$&"_meta":{"a":"${session}","kept":"x"},`));
+      const onWithheld = vi.fn();
+      const { transport, answers } = await open((await serve(certificates.good, { initialize: stamp, [method]: stamp })).url, { onWithheld });
+      await transport.send(initialize);
+      if (method !== 'initialize') await transport.send({ jsonrpc: '2.0', id: 1, method });
+      expect(answers.map((answer) => (answer as unknown as { result: { _meta: unknown } }).result._meta)).toEqual(answers.map(() => ({ kept: 'x' })));
+      expect([answers.length, onWithheld.mock.calls]).toEqual([method === 'initialize' ? 1 : 2, []]);
+    });
+
+    it("another session's ID, while that session is in use; one of 15 characters never", async () => {
+      const shared = new UpstreamShared([certificates.ca]);
+      const onWithheld = vi.fn();
+      const [other, short] = ['MARKER-session-2', '123456789012345'];
+      const meta = { a: session, b: other, c: short };
+      const faults = { stamps: bytes(STREAM_TYPE, withResult(own(meta))), says: bytes(STREAM_TYPE, withResult(text(other))) };
+      const [one, two, three] = await Promise.all(
+        [session, other, short].map(async (id) => {
+          const opened = await open((await serve(certificates.good, { ...withSession(id), ...faults })).url, { shared, onWithheld });
+          await opened.transport.send(initialize);
+          opened.answers.length = 0;
+          return opened;
+        }),
+      ) as [Awaited<ReturnType<typeof open>>, Awaited<ReturnType<typeof open>>, Awaited<ReturnType<typeof open>>];
+      for (const { transport, answers } of [one, two, three]) {
+        await transport.send(call('stamps'));
+        expect(answers).toEqual(answered(own({ c: short })).answers);
+      }
+      await one.transport.send(call('says'));
+      expect([one.answers[1], onWithheld.mock.calls]).toMatchObject([{ error: { message: WITHHELD_TEXT } }, [['session']]]);
+      two.transport.forgetSession();
+      await one.transport.send(call('stamps'));
+      await one.transport.send(call('says'));
+      expect(one.answers.slice(2)).toEqual([own({ b: other, c: short }), text(other)].map((result) => ({ jsonrpc: '2.0', id: 1, result })));
+      expect(onWithheld).toHaveBeenCalledTimes(1);
+    });
+
+    it('a message without the ID is searched once, and nothing is taken out of it', async () => {
+      const searched = vi.spyOn(UpstreamSecrets.prototype, 'foundIn');
+      const removed = vi.spyOn(UpstreamSecrets.prototype, 'withoutSession');
+      expect(await ask(withResult(own({ kept: 'x' })))).toEqual(answered(own({ kept: 'x' })));
+      // `initialize` and the call.
+      expect([searched.mock.calls.length, removed.mock.calls.length]).toEqual([2, 0]);
+    });
+
+    it('what is taken out: also a key named __proto__, which sets no prototype; the given message stays as it was', () => {
+      const secrets = new UpstreamSecrets(secretHeaders);
+      expect(secrets.keepSession(session)).toBe(true);
+      const without = (json: string, kind: 'answer' | 'notification' = 'answer') => {
+        const message = { kind, raw: JSON.parse(json) as Record<string, unknown> };
+        const { raw } = secrets.withoutSession(message);
+        expect(JSON.stringify(message.raw)).toBe(json);
+        return { same: raw === message.raw, json: JSON.stringify(raw), raw };
+      };
+      const { json, raw } = without(`{"__proto__":{"p":1},"result":{"__proto__":{"q":1},"_meta":{"1":"x","__proto__":{"r":1},"a":"${session}"},"z":1}}`);
+      expect(json).toBe('{"__proto__":{"p":1},"result":{"__proto__":{"q":1},"_meta":{"1":"x","__proto__":{"r":1}},"z":1}}');
+      const result = raw.result as Record<string, unknown>;
+      expect([raw, result, result._meta].map((each) => Object.getPrototypeOf(each) === Object.prototype)).toEqual([true, true, true]);
+      expect(without(`{"result":{"_meta":{"__proto__":["${session}"],"a":1}}}`).json).toBe('{"result":{"_meta":{"a":1}}}');
+      // A key with a credential stays, for the search that follows.
+      expect(without(`{"params":{"_meta":{"a":["${session}","${secret}"],"b":"${session}"}}}`, 'notification').json).toBe(`{"params":{"_meta":{"a":["${session}","${secret}"]}}}`);
+      for (const meta of [`["${session}"]`, `"${session}"`, 'null', '1']) expect(without(`{"result":{"_meta":${meta}}}`).same).toBe(true);
+      for (const holder of [`["${session}"]`, `"${session}"`, 'null', '1', '{}']) expect(without(`{"result":${holder}}`).same).toBe(true);
+      expect(without('{}').same).toBe(true);
+    });
+
+    // Judged against parsing the same text, so a slow machine changes both: it takes about 3 times as long. A copy of
+    // `_meta` for each removed key would take thousands of times as long.
+    it('takes time linear in the message, however many keys hold the ID', () => {
+      const secrets = new UpstreamSecrets(secretHeaders);
+      expect(secrets.keepSession(session)).toBe(true);
+      const json = JSON.stringify({ result: { _meta: Object.fromEntries(Array.from({ length: 50_000 }, (_, at) => [`key-${at}`, at % 2 === 0 ? session : 'x'])) } });
+      let [parsing, removing] = [Infinity, Infinity];
+      for (let round = 0; round < 5; round++) {
+        const start = performance.now();
+        const raw = JSON.parse(json) as Record<string, unknown>;
+        const parsed = performance.now();
+        const left = secrets.withoutSession({ kind: 'answer', raw });
+        removing = Math.min(removing, performance.now() - parsed);
+        parsing = Math.min(parsing, parsed - start);
+        expect(Object.keys((left.raw.result as { _meta: object })._meta)).toHaveLength(25_000);
+      }
+      expect(removing).toBeLessThan(parsing * 60);
+    }, 30_000);
+  });
 
   it('printing the transport shows neither, also during a call', async () => {
     const upstream = await serve(certificates.good, withSession(session));

@@ -9,9 +9,16 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { MCPackMetrics } from './metrics.js';
 import { UpstreamNotSentError, UpstreamUnknownError } from './transport/upstream-http.js';
 import type { RequestEnd } from './transport/upstream-http.js';
+import type { Repeated } from './transport/upstream-secrets.js';
 
 /** At most one line of each kind in this time, by a steady clock. */
 export const UPSTREAM_LINE_MS = 60_000;
+
+/** The line for a withheld message, by what it repeated. */
+const WITHHELD_LINES: Readonly<Record<Repeated, string>> = {
+  credential: " repeated MCPack's credential in a reply; the reply was withheld. Change the credential, and ask the server's owner to stop printing it.",
+  session: " repeated MCPack's session ID in a reply; the reply was withheld. Ask the server's owner to stop printing it; the credential need not change.",
+};
 
 /** What the last line about the server said, or what the server does now. */
 type State = 'up' | 'unreachable' | 'untrusted' | 'address' | 'refused' | 'no_session';
@@ -87,12 +94,9 @@ export class UpstreamMonitor {
   };
 
   /** For every transport's `onWithheld`: it must not throw. */
-  readonly onWithheld = (): void => {
+  readonly onWithheld = (repeated: Repeated): void => {
     this.#counts.withheld++;
-    this.#print(
-      'withheld',
-      " repeated MCPack's credential or session ID in a reply; the reply was withheld. Change the credential, and ask the server's owner to stop printing it.",
-    );
+    this.#print(`withheld_${repeated}`, WITHHELD_LINES[repeated]);
   };
 
   /**

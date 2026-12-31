@@ -215,6 +215,30 @@ describe('HU-K1: the credential, the session ID, a header value and the query st
     expectNone(bytes);
   }, 120_000);
 
+  it("in a server's every message, in the message's own `_meta`: the gate works, and only the keys with the ID are gone", async () => {
+    const stamped = (result: object) => ({ ...result, _meta: { 'host.example/widget': `${SESSION}-1`, [`host.example/${SESSION}-1`]: 1, 'host.example/kept': { a: ['b'] } } });
+    const page = (name: string, more: object = {}) => stamped({ tools: [{ name, inputSchema: { type: 'object' } }], ...more });
+    const upstream = await server({
+      initialize: ({ response, message, answer: right }) => void response.setHeader('Mcp-Session-Id', `${SESSION}-1`).end(answer(message, stamped((JSON.parse(right) as { result: object }).result))),
+      'tools/list': (sent) => replies(sent.message.params?.cursor === undefined ? page('works', { nextCursor: '2' }) : page('fails'))(sent),
+      works: replies(stamped(text('done'))),
+      fails: replies(stamped(text('declined', { isError: true }))),
+    });
+    const deployment = await recorded(['works', 'fails']);
+    const { proxy, call } = await gate(upstream.url, deployment.config);
+    const seen = [await call('works'), await call('fails')];
+    expect(seen).toMatchObject([text('done'), text('declined', { isError: true })]);
+    // The gate's own hop may add keys under the protocol's prefix.
+    for (const { _meta } of seen) expect(Object.entries(_meta!).filter(([name]) => !name.startsWith('io.modelcontextprotocol/'))).toEqual([['host.example/kept', { a: ['b'] }]]);
+    const metrics = proxy.handle.metrics();
+    expect(metrics.upstreams['remote']).toMatchObject({ answered: 2, sessions: 1, withheld: 0 });
+    await proxy.handle.destroy();
+    const records = await readFileSinkRecords(deployment.sink);
+    expect(records.length).toBeGreaterThan(3);
+    for (const written of [seen, metrics, printed.join('\n'), records, journalBytes(deployment.journal)]) expectNone(written);
+    expect(printed.join('\n')).not.toContain('repeated');
+  }, 60_000);
+
   it.each<[string, Record<string, Fault>]>([
     ['401', { initialize: status(401, `${TOKEN} ${QUERY}`) }],
     ['403', { initialize: status(403, `${TOKEN} ${QUERY}`) }],
@@ -362,7 +386,7 @@ const AGAIN = `${U} answers again.`;
 
 describe('the operator lines through the gate', () => {
   it('a server that is down, comes back, refuses the credential, and has another certificate', async () => {
-    const upstream = await server({ ok: replies(text('done')), s401: status(401), echoes: replies(text(TOKEN)) });
+    const upstream = await server({ ok: replies(text('done')), s401: status(401), echoes: replies(text(TOKEN)), named: replies(text(`${SESSION}-1`)), both: replies(text(`${SESSION}-1 ${TOKEN}`)) });
     const { call } = await gate(upstream.url);
     await call('ok');
     expect(printed).toEqual([]);
@@ -374,8 +398,10 @@ describe('the operator lines through the gate', () => {
     await call('ok');
     await call('s401');
     await call('s401');
+    await call('both');
     await call('echoes');
-    await call('echoes');
+    await call('named');
+    await call('named');
     (upstream.server as unknown as import('node:https').Server).setSecureContext(certificates.untrusted);
     await call('ok');
     const lines = printed.map((line) => line.replace(/\((ECONNRESET|EPIPE|error)\)/, '(error)').replace(/\(UNABLE[A-Z_]*\)/, '(CODE)'));
@@ -384,7 +410,8 @@ describe('the operator lines through the gate', () => {
       AGAIN,
       `${U} refuses MCPack's credential (HTTP 401).`,
       // "answers again" was said less than a minute ago, so the answer that was withheld adds only its own line.
-      `${U} repeated MCPack's credential or session ID in a reply; the reply was withheld. Change the credential, and ask the server's owner to stop printing it.`,
+      `${U} repeated MCPack's credential in a reply; the reply was withheld. Change the credential, and ask the server's owner to stop printing it.`,
+      `${U} repeated MCPack's session ID in a reply; the reply was withheld. Ask the server's owner to stop printing it; the credential need not change.`,
       `${U} has a certificate MCPack doesn't trust (CODE); calls are answered as not sent.`,
     ]);
   });
@@ -620,17 +647,18 @@ describe('each line at most once a minute, by a steady clock', () => {
     expect(made.metrics().state).toBe('changed');
   });
 
-  it('the withheld line is once a minute and every message is counted; a log that throws changes nothing', () => {
+  it('each withheld line is once a minute, whatever the other does, and every message is counted; a log that throws changes nothing', () => {
     const made = monitor();
-    made.onWithheld();
-    made.onWithheld();
-    expect(lines).toHaveLength(1);
+    const said = () => lines.splice(0).map((line) => /credential in|session ID in/.exec(line)?.[0]);
+    for (const repeated of ['session', 'session', 'credential', 'credential', 'session'] as const) made.onWithheld(repeated);
+    expect(said()).toEqual(['session ID in', 'credential in']);
     clock.at = UPSTREAM_LINE_MS;
-    made.onWithheld();
-    expect([lines.length, made.metrics().withheld]).toEqual([2, 3]);
+    made.onWithheld('credential');
+    made.onWithheld('session');
+    expect([said(), made.metrics().withheld]).toEqual([['credential in', 'session ID in'], 7]);
     const broken = new UpstreamMonitor('remote', () => { throw new Error('broken'); }, () => 0);
     broken.started();
-    expect(() => broken.onWithheld()).not.toThrow();
+    expect(() => broken.onWithheld('session')).not.toThrow();
     expect(() => call(broken, down)).not.toThrow();
   });
 
