@@ -372,7 +372,7 @@ A file that fails refuses startup, in both modes, with `MCPack: upstream "<id>":
 
 In enforce mode each file and its directories are in the private set too, so their parents are checked first. Under the reference launcher MCPack's environment is `PATH` and `HOME`, so a credential reaches a proxy upstream only through `secretFiles`.
 
-**Build and wrap mode** run your code in the gate's process, which reads its own credentials. Read them as `secretFiles` does, from a file listed in `config.enforce.paths`. Not supported in 2.0: `LoadCredential=` of a service manager (its files aren't verified against these checks), and a root-owned credential read under `sudo` or `doas`, which can't work, since both run the launcher as the gate's user.
+**Build and wrap mode** run your code in the gate's process, which reads its own credentials. Read them as `secretFiles` does, from a file [in memory](#keys-at-rest) that is listed in `config.enforce.paths`; MCPack doesn't judge where that file is. Not supported in 2.0: `LoadCredential=` of a service manager (its files aren't verified against these checks), and a root-owned credential read under `sudo` or `doas`, which can't work, since both run the launcher as the gate's user.
 
 Rotating a credential is a new configuration generation: the fingerprint holds each secret file's keyed digest and the values of the variables the gate forwards, so two copies given different credentials are refused as different configurations.
 
