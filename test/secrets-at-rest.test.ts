@@ -7,7 +7,7 @@
  * last suite asks the real system, on Linux.
  */
 import { randomBytes } from 'node:crypto';
-import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CallToolResult } from '@modelcontextprotocol/server';
@@ -15,6 +15,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
 import { runEnforceCheck } from '../src/enforce/check.js';
+import { DECLARATION_DETAIL } from '../src/enforce/checks/declaration.js';
 import { SECRETS_DETAIL } from '../src/enforce/checks/secrets.js';
 import { readEnforceConfig } from '../src/enforce/config.js';
 import type { EnforceIo } from '../src/enforce/io.js';
@@ -124,8 +125,29 @@ describe('the secrets check', () => {
   });
 
   it('a name in launcher.env that looks like a credential fails; PWD, PATH, HOME and a name MCPack can\'t know don\'t', () => {
-    for (const name of ['KMS_KEY', 'BILLING_TOKEN', 'X_PWD', 'DB_PASSWORD', 'jwt']) expect(secrets({}, disk(), env({ [name]: 'v' })), name).toEqual({ id: 'secrets', status: 'fail', detail: envText(name) });
+    for (const name of ['KMS_KEY', 'BILLING_TOKEN', 'X_PWD', 'DB_PASSWORD', 'jwt', 'pwd']) expect(secrets({}, disk(), env({ [name]: 'v' })), name).toEqual({ id: 'secrets', status: 'fail', detail: envText(name) });
     expect(secrets({}, disk(), env({ PWD: '/opt/mcpack-test', DATABASE_URL: 'postgres://u:hunter2@db/x' }))).toMatchObject({ status: 'pass' });
+  });
+
+  it('a relative key path with `..` behind a link is judged at the file the reader opens', () => {
+    for (const dir of [memory, onDisk]) mkdirSync(join(dir, 'sub'));
+    symlinkSync(join(memory, 'sub'), join(onDisk, 'to-memory'));
+    symlinkSync(join(onDisk, 'sub'), join(memory, 'to-disk'));
+    const from = (cwd: string, path: string) => secrets({ keys: fileKeyProvider({ path }) }, { ...disk(), pathFacts: { ...HEALTHY_IO.pathFacts, cwd } });
+    // By its text the first path is on the disk and the second in memory; the links say otherwise.
+    expect(from(onDisk, 'to-memory/../keys.json').status).toBe('declared');
+    expect(from(memory, 'to-disk/../keys.json').detail).toBe(keyText(`${memory}/to-disk/../keys.json`));
+  });
+
+  it('a control character in a missing file\'s path is escaped', () => {
+    const { detail } = secrets({ keys: fileKeyProvider({ path: join(memory, 'gone\u001b.json') }) });
+    expect(detail).toBe(`${join(memory, 'gone\\u{1b}.json')} isn't there: a file in memory is gone after a restart, so put it back first`);
+  });
+
+  it('a missing statement about keys at rest has its own text beside another missing statement\'s', () => {
+    const { noSecretReadableFromDisk: _, approvalsFromElsewhere: __, ...declaration } = enforceFixture().declaration!;
+    const input = { enforce: readEnforceConfig({ ...enforceFixture(), declaration }), developerApprover: undefined, config: deepenConfig({}) };
+    expect(runEnforceCheck(input, disk(), ['declaration'])[0]!.detail).toBe(`${DECLARATION_DETAIL.notTrue}; ${DECLARATION_DETAIL.secretsOnDisk}`);
   });
 
   it('several findings: the first, and how many more; no value, key or content is in a detail', () => {
@@ -260,6 +282,30 @@ describe('MCPack\'s readers judge the open file again', () => {
     expect(await refusal(build(wrap(file(path).load), enforceFixture(), disk()))).toBe('started');
     const blind = degrade({ fileSystem: () => ({ error: 'ENOENT' }) });
     expect(await refusal(build(wrap(file(path).load), enforceFixture(), blind))).toBe(`MCPack: ${path}: MCPack can't tell on this system whether a file is in memory. See docs/enforce-mode.md.`);
+  });
+
+  it('the second look comes before any byte is read: the key file and a stdio and a remote server\'s credential', async () => {
+    const unread: boolean[] = [];
+    /** Memory by path, a disk for every open file. Reading it here takes all of it only if nothing was read before. */
+    const late = (): EnforceIo => {
+      const io = disk();
+      return {
+        ...io,
+        fileSystem: (at) => {
+          if (typeof at !== 'number') return io.fileSystem!(at);
+          const { size } = fstatSync(at);
+          unread.push(readSync(at, Buffer.alloc(size), 0, size, null) === size);
+          return EXT4;
+        },
+      };
+    };
+    const [keys, token] = [join(memory, 'keys.json'), join(memory, 'token')];
+    expect(await refusal(build(file(keys), enforceFixture(), late()))).toBe(READER(keys));
+    for (const upstream of [stdio(token), { ...http(token), secretHeaders: { Authorization: { scheme: 'Bearer', file: token } } }]) {
+      const start = startProxy({ allowAll: true, enforce: enforceFixture(), upstreams: [upstream] } as unknown as MCPackProxyConfig, { enforceIo: late() });
+      expect(await refusal(start)).toContain('is on a disk in plain text');
+    }
+    expect(unread).toEqual([true, true, true]);
   });
 
   /** The seam, with the file at `path` replaced by the one on the disk as soon as the check has judged it. */
