@@ -438,11 +438,11 @@ describe('EN-12a-3: T-J5, the private set (the gate user\'s, no group or other a
     expect(owner(healthy().dir('/etc/mcpack', GATE, 0o700), withPaths)).toBe("/etc/mcpack/private.json can't be examined (ENOENT)");
   });
 
-  it('the key file itself is its provider\'s: its mode and owner aren\'t judged here (the provider refuses them in both modes)', () => {
+  it('the key file itself is its provider\'s: its mode and owner aren\'t judged here (the provider refuses them in both modes); a link fails `owner`', () => {
     expect(owner(healthy().file(KEY_FILE, OTHER, 0o644))).toBe('pass 11');
     expect(mode(healthy().file(KEY_FILE, OTHER, 0o644))).toBe('pass');
     expect(owner(healthy().remove(KEY_FILE))).toBe('pass 11');
-    expect(owner(healthy().remove(KEY_FILE).link(KEY_FILE, '/tmp/k'))).toBe('pass 11');
+    expect(owner(healthy().remove(KEY_FILE).link(KEY_FILE, '/tmp/k'))).toBe(`${KEY_FILE} is a symbolic link`);
   });
 
   it('a private leaf that is a link fails, even to a good target', () => {
@@ -1192,7 +1192,7 @@ describe('EN-12a-10: a path is judged as it is opened: a `..` behind a link lead
     });
   });
 
-  it('a key or credential path that isn\'t a regular file fails `owner`, in the CA file\'s words; a link, and `mode`, are judged as before', () => {
+  it('a key or credential path that isn\'t a regular file fails `owner`, in the CA file\'s words; a link fails as a private leaf, and `mode` is judged as before', () => {
     const path = '/srv/k/keys.json';
     const not = (at: string): string => `${at} can't be examined (not a regular file)`;
     const withFile = (change: (fs: FakeFs) => FakeFs): EnforceIo => change(linked(0o700, 0o700)).io();
@@ -1202,7 +1202,7 @@ describe('EN-12a-10: a path is judged as it is opened: a `..` behind a link lead
       expect(judged(withFile((fs) => fs.dir(path, GATE, 0o750)), config, secrets), what).toEqual({ owner: not(path), mode: key ? 'pass' : OPEN(path) });
       expect(judged(withFile((fs) => fs.other(path, 'fifo', GATE)), config, secrets), what).toEqual({ owner: not(path), mode: key ? 'pass' : `${path} can't be examined (fifo)` });
       expect(judged(withFile((fs) => fs.other(path, 'socket', GATE)), config, secrets).owner, what).toBe(not(path));
-      expect(judged(withFile((fs) => fs.link(path, '/srv/k', GATE)), config, secrets), what).toEqual({ owner: key ? 'pass' : `${path} is a symbolic link`, mode: 'pass' });
+      expect(judged(withFile((fs) => fs.link(path, '/srv/k', GATE)), config, secrets), what).toEqual({ owner: `${path} is a symbolic link`, mode: 'pass' });
     }
     for (const [what, config, secrets] of kinds(`${path}/`)) expect(judged(linked(0o700, 0o700).io(), config, secrets).owner, what).toBe(not(`${path}/`));
     // The type is that of what is opened: behind a link, a `..` isn't folded here either.

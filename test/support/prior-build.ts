@@ -21,7 +21,7 @@
  * @since v2.0 (Phase 21)
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -72,12 +72,15 @@ export function priorBuildDist(options: PriorBuildOptions = {}): string | null {
   }
   const full = git(repo, ['rev-parse', `${commit}^{commit}`]).trim();
   const final = join(options.cache ?? tmpdir(), `mcpack-prior-build-${full}`);
-  const dist = join(final, 'dist');
-  if (!existsSync(join(final, 'complete'))) {
-    // Built beside the final name and renamed into place, so a second process never sees half a build.
-    const work = `${final}.work-${process.pid}`;
-    rmSync(work, { recursive: true, force: true });
-    mkdirSync(work, { recursive: true });
+  // The first of `final`, `final.2`, `final.3`, ... that holds a whole build, else the first free one, which gets it. A
+  // name held by a directory without the mark (macOS empties old temporary files) is passed over, never deleted.
+  const whole = (dir: string): boolean => existsSync(join(dir, 'complete'));
+  const named = (n: number): string => (n === 1 ? final : `${final}.${n}`);
+  let n = 1;
+  while (!whole(named(n)) && existsSync(named(n))) n += 1;
+  if (!whole(named(n))) {
+    // Built under a name of this run's own and renamed into place, so a second process never sees half a build.
+    const work = mkdtempSync(`${final}.work-`);
     try {
       const tar = join(work, 'source.tar');
       git(repo, ['archive', '--format=tar', `--output=${tar}`, full]);
@@ -87,14 +90,15 @@ export function priorBuildDist(options: PriorBuildOptions = {}): string | null {
       execFileSync(process.execPath, [join(repo, 'node_modules', 'typescript', 'bin', 'tsc')], { cwd: work, stdio: ['ignore', 'pipe', 'pipe'] });
       writeFileSync(join(work, 'complete'), `${full}\n`);
       try {
-        renameSync(work, final);
+        renameSync(work, named(n));
       } catch (error) {
         // Another process finished first: use its build.
-        if (!existsSync(join(final, 'complete'))) throw error;
+        if (!whole(named(n))) throw error;
       }
     } finally {
       rmSync(work, { recursive: true, force: true });
     }
   }
+  const dist = join(named(n), 'dist');
   return `${pathToFileURL(dist).href}/`;
 }

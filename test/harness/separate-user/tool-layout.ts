@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const PAGE = join(HERE, '../../../docs/enforce-mode.md');
+export const PAGE = join(HERE, '../../../docs/enforce-mode.md');
 
 /** The page's first `sh` (or `kind`) block after `heading`, which it must hold once. */
 export function pageBlock(heading: string, kind = 'sh'): string {

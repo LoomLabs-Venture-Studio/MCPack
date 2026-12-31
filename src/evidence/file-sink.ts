@@ -599,9 +599,9 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   if (typeof raw !== 'object' || raw === null) {
     throw new Error(`MCPack: fileEvidenceSink needs options { dir, maxFileBytes? }, but they are ${describeValue(raw)}.`);
   }
-  const { dir, maxFileBytes = DEFAULT_MAX_FILE_BYTES } = options;
-  if (typeof dir !== 'string' || !isAbsolute(dir)) {
-    throw new Error(`MCPack: fileEvidenceSink's dir must be an absolute path, but it is ${typeof dir === 'string' ? JSON.stringify(dir) : describeValue(dir)}.`);
+  const { dir: given, maxFileBytes = DEFAULT_MAX_FILE_BYTES } = options;
+  if (typeof given !== 'string' || !isAbsolute(given)) {
+    throw new Error(`MCPack: fileEvidenceSink's dir must be an absolute path, but it is ${typeof given === 'string' ? JSON.stringify(given) : describeValue(given)}.`);
   }
   if (typeof maxFileBytes !== 'number' || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1) {
     throw new Error(`MCPack: fileEvidenceSink's maxFileBytes must be a positive whole number of bytes, but it is ${describeValue(maxFileBytes)}.`);
@@ -609,9 +609,10 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   // What the sink and its checkpoint store name as their destinations (A-32): `file:` and the resolved directory,
   // and `file:` and the resolved path of `checkpoints.jsonl`. Each fits the 512 bytes `destination` allows.
-  const resolvedDir = resolve(dir);
-  const sinkDestination = `file:${resolvedDir}`;
-  const checkpointsDestination = `file:${join(resolvedDir, CHECKPOINTS_FILE)}`;
+  // The one spelling listed and opened: behind a link, a `..` as written leads to another directory than `join` opens.
+  const dir = resolve(given);
+  const sinkDestination = `file:${dir}`;
+  const checkpointsDestination = `file:${join(dir, CHECKPOINTS_FILE)}`;
   if (Buffer.byteLength(checkpointsDestination, 'utf8') > 512) {
     throw new Error("MCPack: fileEvidenceSink's dir is too long: the destination it names, file: and the path of its checkpoints file, must fit in 512 bytes.");
   }
@@ -871,12 +872,12 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       const stored = unread.length === 0 ? new Map<number, readonly string[]>() : await readHeld(unread[0]!.evidenceSeq, unread.at(-1)!.evidenceSeq, plainly, signal, copy);
       if (known !== undefined) stored.set(held, [known]);
       const other = claims.find((claim) => stored.get(claim.evidenceSeq)?.includes(claim.hash) === false);
-      if (other !== undefined) throw new EvidenceNumberError(otherRecordHeld(resolvedDir, other.evidenceSeq));
+      if (other !== undefined) throw new EvidenceNumberError(otherRecordHeld(dir, other.evidenceSeq));
       // Not the number of the record before the batch's first new one: a sink whose files start with that one holds none.
       missing = replayed.find((record) => !stored.has(record.evidenceSeq));
       if (missing === undefined) return;
     }
-    throw new EvidenceNumberError(recordNotHeld(resolvedDir, missing!.evidenceSeq));
+    throw new EvidenceNumberError(recordNotHeld(dir, missing!.evidenceSeq));
   };
 
   /** Throws when the name no longer leads to the file that is open: what is written there isn't in the directory. */
@@ -1276,7 +1277,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   // The reopen is a close in turn with the writes: the next write prepares again (the newest file, its torn tail, `held`).
   REOPEN.set(sink, () => serial(letGo));
-  DIRECTORIES.set(sink, resolvedDir);
+  DIRECTORIES.set(sink, dir);
   STARTUP_CHECKS.set(sink, startupCheck);
   return sink;
 }

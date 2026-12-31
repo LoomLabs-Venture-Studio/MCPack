@@ -37,7 +37,7 @@ import {
 } from './enforce-example.js';
 import type { Ctx } from './enforce-example.js';
 import { LOOKUP } from '../../../examples/e2e/requests.js';
-import { KEYS_DIR, pageBlock, replaceOnce } from './tool-layout.js';
+import { KEYS_DIR, PAGE, pageBlock, replaceOnce } from './tool-layout.js';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 export const KEYS_SERVICE = 'mcpack-keys.service';
@@ -55,15 +55,29 @@ export const CREDENTIALS = ['upstream-token', 'tool-token'] as const;
 /** The one change: the runner has no chip. */
 const withHostKey = (block: string): string => replaceOnce(block, '--with-key=tpm2 --tpm2-pcrs=', '--with-key=host');
 
-export const keyCommands = (): string => withHostKey(pageBlock('**The keys file.**'));
+/** Every `sh` block after `heading` and before the next bold paragraph or list item, the list's indent removed. */
+export function pageBlocks(heading: string): readonly string[] {
+  const after = readFileSync(PAGE, 'utf8').split(heading)[1] ?? '';
+  const part = after.split(/^(?:- )?\*\*/m)[0]!;
+  return [...part.matchAll(/^( *)```sh\n([\s\S]*?)^ *```$/gm)].map(([, indent, block]) => block!.replace(new RegExp(`^${indent!}`, 'gm'), ''));
+}
+
+/** The first making of the keys: both blocks, one after the other. The off-machine copy between them is a person's. */
+export const keyCommands = (): string => withHostKey(pageBlocks('**The keys file.**').join(''));
 export const credentialCommands = (name: string): string => withHostKey(pageBlock('**Each credential.**')).replaceAll('tool-token', name);
 
-/** The page's commands for another chip: each file in memory encrypted again, one line for each. */
+/** The page's commands for another chip: each file in memory read as its owner and encrypted again. */
 export function encryptAgainCommands(): string {
-  const block = pageBlock('**What unlocks them**').replaceAll('--with-key=tpm2 --tpm2-pcrs=', '--with-key=host');
-  const credential = block.split('\n').find((line) => line.includes('tool-token'));
-  if (credential === undefined || /tpm2|keys init/.test(block)) throw new Error("keys-service: the page's commands to encrypt again aren't as expected");
-  return block + CREDENTIALS.filter((name) => name !== 'tool-token').map((name) => `${credential.replaceAll('tool-token', name)}\n`).join('');
+  const block = pageBlocks('**What unlocks them**').join('').replaceAll('--with-key=tpm2 --tpm2-pcrs=', '--with-key=host');
+  const credential = block.split('\n').filter((line) => line.includes('tool-token'));
+  if (credential.length !== 3 || /tpm2|keys init/.test(block)) throw new Error("keys-service: the page's commands to encrypt again aren't as expected");
+  const others = CREDENTIALS.filter((name) => name !== 'tool-token').flatMap((name) => credential.map((line) => `${line.replaceAll('tool-token', name)}\n`));
+  return replaceOnce(block, 'rm -r "$d"\n', `${others.join('')}rm -r "$d"\n`);
+}
+
+/** The page's commands to change MCPack's own keys, both blocks, with `edit` standing for the person at the editor. */
+export function ownKeysCommands(edit: string): string {
+  return withHostKey(replaceOnce(pageBlocks("**MCPack's own keys:**").join(''), 'vim -n -i NONE "$d/keys.json"', edit));
 }
 
 /** The page's unit, with its own rule for another file: one `LoadCredentialEncrypted=` line and one name in `ExecStart=`. */
@@ -78,6 +92,12 @@ export function keysUnit(): string {
 }
 
 // ─── Running things ────────────────────────────────────────────────────────────
+
+/** Runs commands that must fail, as a pasted block in a root shell does. */
+function fails(commands: string): boolean {
+  const run = spawnSync('/bin/bash', ['-c', commands], { encoding: 'utf8', timeout: WAIT_MS, cwd: '/', env: { PATH: '/usr/sbin:/usr/bin:/sbin:/bin' } });
+  return run.status !== null && run.status !== 0;
+}
 
 /** A root shell as the page has one; it must succeed. Gives its output. Values go in on stdin, never in an argument. */
 function shell(commands: string, input = ''): string {
@@ -232,16 +252,46 @@ async function legKeys(ctx: Ctx): Promise<void> {
     systemctl('daemon-reload');
   }
 
+  /** Restarts in a row would reach systemd's start limit. */
+  const resetLimit = (): void => void systemctl('reset-failed', KEYS_SERVICE);
+  const restartKeys = (): void => {
+    resetLimit();
+    systemctl('restart', KEYS_SERVICE);
+  };
+
   // Encrypted again from the files in memory (the page's commands for another chip): the service gives the same bytes.
   const read = (): readonly Buffer[] => FILES.map((name) => readFileSync(join(KEYS_DIR, name)));
   const held = read();
   shell(encryptAgainCommands());
-  systemctl('restart', KEYS_SERVICE);
+  restartKeys();
   check(
     read().every((bytes, i) => bytes.equals(held[i]!)),
     'service',
     `the page's commands encrypt the files in memory again, over the old ones; after a restart ${FILES.join(', ')} hold the same bytes`,
   );
+
+  // The page's commands for MCPack's own keys, with no change made in the editor.
+  resetLimit();
+  shell(ownKeysCommands(':'));
+  check(read().every((bytes, i) => bytes.equals(held[i]!)), 'service', "the page's commands for MCPack's own keys, unedited, leave the same bytes after the restart");
+
+  // A link the gate's user puts where a credential was, to a file only root reads, and then an empty file: the page's
+  // commands fail, and no encrypted file changes. The service's restart puts the real files back.
+  const stored = (): readonly Buffer[] => FILES.map((name) => readFileSync(join(CREDSTORE, `mcpack.${name}`)));
+  for (const [what, plant] of [
+    ['a link to /etc/shadow', 'ln -sf /etc/shadow /run/mcpack-keys/tool-token'],
+    ['an empty file', "sh -c ': > /run/mcpack-keys/tool-token'"],
+  ] as const) {
+    const before = stored();
+    shell(`sudo -u mcpack-gate ${plant}`);
+    const failed = fails(encryptAgainCommands());
+    check(
+      failed && stored().every((bytes, i) => bytes.equals(before[i]!)),
+      'service',
+      `${what} in place of a credential, put there as mcpack-gate: the page's commands to encrypt again fail, and every encrypted file is as it was`,
+    );
+    restartKeys();
+  }
 
   // The gate, after the service was stopped and started again.
   const a = startAgentThroughGrant(ctx, 'agent after the restart');

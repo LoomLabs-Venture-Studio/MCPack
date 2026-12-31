@@ -168,7 +168,7 @@ import { createMCPackProxy, fileKeyProvider } from '@llvs/mcpack';
 
 const priv = '/srv/mcpack-gate/private';
 const keys = '/run/mcpack-keys';  // in memory
-const { serveStdio } = await createMCPackProxy({
+const { handle, serveStdio } = await createMCPackProxy({
   roles: { agent: { tools: ['billing.lookup_invoice', 'billing.issue_refund'] }, finance: { tools: [] } },
   defaultRole: 'agent',
   upstreams: [{
@@ -201,6 +201,14 @@ const { serveStdio } = await createMCPackProxy({
     },
   },
 });
+
+// The agent closing its side ends stdin; a client that stops waiting sends SIGTERM. Either way, shut down once and exit.
+let stopping;
+function stop() {
+  stopping ??= handle.destroy().then(() => process.exit(0));
+}
+process.stdin.once('end', stop);
+process.on('SIGTERM', stop);
 
 await serveStdio();
 ```
@@ -363,16 +371,16 @@ Interrupted, it leaves an empty file: paste again. Without a copy a lost `keys.j
 
 **What it doesn't do.** It doesn't keep a key from root, from the gate's own user (and so from a tool server MCPack starts), or from whoever can read the running machine's memory.
 
-**Swap and core dumps.** Memory can also reach a disk through swap or a core dump. At each start in enforce mode on Linux, MCPack warns on the operator's log when the machine has swap, when the gate's soft core limit isn't 0, or when `/proc/sys/kernel/core_pattern` starts with `|`:
+**Swap and core dumps.** Memory can also reach a disk through swap or a core dump. At each start in enforce mode on Linux, MCPack warns on the operator's log when the machine has swap, when the gate's soft core limit isn't 0, or when `/proc/sys/kernel/core_pattern` starts with `|` (the kernel pipes dumps to a program) or `@` (newer kernels: it sends them to a socket):
 
 `MCPack: warning: keys in memory could reach this machine's disk: it has swap and the gate may leave a core dump. See docs/enforce-mode.md.`
 
-It names only the reason it found, and never refuses: it can't tell encrypted swap from plain. Swap kept in memory (zram) counts as swap too. A container reads its host's swap, so the line can come from the host. Where `/proc` can't be read, nothing is said. The reference [launcher](#the-launcher) sets `ulimit -c 0`, which the servers the gate starts inherit. That stops the kernel from writing a core file. It doesn't stop a collector the kernel pipes dumps to, which gets the memory whatever the limit:
+It names only the reason it found, and never refuses: it can't tell encrypted swap from plain. Swap kept in memory (zram) counts as swap too. A container reads its host's swap, so the line can come from the host. Where `/proc` can't be read, nothing is said. The reference [launcher](#the-launcher) sets `ulimit -c 0`, which the servers the gate starts inherit. That stops the kernel from writing a core file. It doesn't stop a collector the kernel pipes or sends dumps to, which gets the memory whatever the limit:
 
 - **apport** (stock Ubuntu) stores it, limit or not. Turn it off with `sudo systemctl disable --now apport`.
 - **systemd-coredump** stores no memory at limit 0, but still writes the crashed process's environment to the journal, and that is where a server MCPack starts has its credential.
 
-So MCPack warns for any pipe, whatever the program. Not tried on a real host: turning apport off, and systemd-coredump (this rests on its source).
+So MCPack warns for any pipe or socket, whatever reads it. Not tried on a real host: turning apport off, and systemd-coredump (this rests on its source).
 
 **Moving a deployment that has its keys on a disk:** put the files in memory, change the paths, add the statement, raise `deployment.generation` once, and start. With the same keys and credentials nothing that waits for approval ends. Then delete the old files. Old backups still hold them, so change the keys and credentials too, at a time when nothing waits.
 
@@ -386,18 +394,40 @@ On Linux with **systemd 250 or later and a TPM 2.0 chip** (a virtual one counts)
 install -d -m 0700 /etc/credstore.encrypted
 ```
 
-**The keys file.** `keys init` makes it in a directory in memory. Copy it off the machine (to your password manager) before you run the second line: without that copy, a lost chip loses the keys. These commands are for the first time only: run again, `keys init` makes new keys.
+Each block in parentheses stops at its first failure, so a failed step never replaces a good encrypted file.
+
+**The keys file.** `keys init` makes it in a directory in memory. These commands are for the first time only: run again, `keys init` makes new keys.
 
 ```sh
-d=$(mktemp -d -p /dev/shm) && /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js keys init "$d/keys.json"
-systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=keys.json "$d/keys.json" /etc/credstore.encrypted/mcpack.keys.json && rm -r "$d"
+d=$(mktemp -d -p /dev/shm)
+(
+set -eu
+/opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js keys init "${d:?}/keys.json"
+)
 ```
 
-**Each credential.** The same for each credential the gate reads, here the tool server's (`tool-token`): the first line takes what you type or paste, then Enter and Ctrl-D.
+Copy `$d/keys.json` off the machine (to your password manager): without that copy, a lost chip loses the keys. Then encrypt it:
 
 ```sh
-d=$(mktemp -d -p /dev/shm) && (umask 077 && cat > "$d/tool-token")
-systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=tool-token "$d/tool-token" /etc/credstore.encrypted/mcpack.tool-token && rm -r "$d"
+(
+set -eu
+test -s "${d:?}/keys.json"
+systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=keys.json "$d/keys.json" /etc/credstore.encrypted/mcpack.keys.json
+rm -r "$d"
+)
+```
+
+**Each credential.** The same for each credential the gate reads, here the tool server's (`tool-token`). It takes what you type or paste, then Enter and Ctrl-D, so keep your off-machine copy of that.
+
+```sh
+(
+set -eu
+d=$(mktemp -d -p /dev/shm)
+(umask 077 && cat > "$d/tool-token")
+test -s "$d/tool-token"
+systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=tool-token "$d/tool-token" /etc/credstore.encrypted/mcpack.tool-token
+rm -r "$d"
+)
 ```
 
 **Name only `--with-key=tpm2`.** The default, `auto`, can quietly use a key file on the same disk (`/var/lib/systemd/credential.secret`) when it finds no chip, and then whoever takes the disk can open the files. MCPack can't see that. `tpm2` fails instead.
@@ -452,21 +482,44 @@ After=mcpack-keys.service
 **Changing and losing keys.** Keep every change in memory, and keep the off-machine copy up to date:
 
 - **The same values, in another place:** raise `deployment.generation` once. No hold or plan ends.
-- **What unlocks them** (another chip): **don't run `keys init` again, because it makes new keys.** In a root shell, only encrypt again, from the files in memory, which stay. This replaces the old encrypted files. No new generation and no restart of a running gate.
+- **What unlocks them** (another chip): **don't run `keys init` again, because it makes new keys.** In a root shell, only encrypt again, from the files in memory, which stay. This replaces the old encrypted files. No new generation and no restart of a running gate. Each file is read as `mcpack-gate`, never as root, because a tool server MCPack starts could put a link there to a file only root may read.
 
   ```sh
-  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=keys.json /run/mcpack-keys/keys.json /etc/credstore.encrypted/mcpack.keys.json
-  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=tool-token /run/mcpack-keys/tool-token /etc/credstore.encrypted/mcpack.tool-token
+  (
+  set -eu
+  d=$(mktemp -d -p /dev/shm)
+  sudo -u mcpack-gate cat /run/mcpack-keys/keys.json > "$d/keys.json"
+  /opt/mcpack-node/bin/node -e 'if(!JSON.parse(require("fs").readFileSync(0)).principal)process.exit(1)' < "$d/keys.json"
+  sudo -u mcpack-gate cat /run/mcpack-keys/tool-token > "$d/tool-token"
+  test -s "$d/tool-token"
+  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=keys.json "$d/keys.json" /etc/credstore.encrypted/mcpack.keys.json
+  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=tool-token "$d/tool-token" /etc/credstore.encrypted/mcpack.tool-token
+  rm -r "$d"
+  )
   ```
 
 - **A credential:** raise the generation, encrypt the new value, then `sudo systemctl restart mcpack-keys`. It ends what waits for that server, and nothing else. A copy that is already running keeps the old value until it exits.
-- **MCPack's own keys:** raise the generation. In a root shell, copy the file to a private directory in memory and edit it there. Bring your off-machine copy up to date before the old one goes. Then encrypt it and restart the service. The rules of [the journal](journal.md#switching-keys-or-the-hash-method) stay: a new content key closes waiting holds.
+- **MCPack's own keys:** raise the generation. In a root shell, read the file as `mcpack-gate` into a private directory in memory and edit it there. Use `vim -n -i NONE` or `nano`, because a plain `vim` keeps what you copy in `/root/.viminfo`, on the disk. The rules of [the journal](journal.md#switching-keys-or-the-hash-method) stay: a new content key closes waiting holds.
 
   ```sh
-  d=$(mktemp -d -p /dev/shm) && cp /run/mcpack-keys/keys.json "$d/keys.json"
-  # now edit "$d/keys.json" and copy it off the machine
-  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=keys.json "$d/keys.json" /etc/credstore.encrypted/mcpack.keys.json && rm -r "$d"
+  d=$(mktemp -d -p /dev/shm)
+  (
+  set -eu
+  sudo -u mcpack-gate cat /run/mcpack-keys/keys.json > "${d:?}/keys.json"
+  vim -n -i NONE "$d/keys.json"
+  )
+  ```
+
+  Copy the new file off the machine, and keep the old copy until a gate has started on the new keys. Then encrypt it and restart the service:
+
+  ```sh
+  (
+  set -eu
+  /opt/mcpack-node/bin/node -e 'if(!JSON.parse(require("fs").readFileSync(0)).principal)process.exit(1)' < "${d:?}/keys.json"
+  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=keys.json "$d/keys.json" /etc/credstore.encrypted/mcpack.keys.json
+  rm -r "$d"
   systemctl restart mcpack-keys
+  )
   ```
 
 - **Lost:** with a dead chip the encrypted files are useless. The off-machine copy brings everything back. Without it, held requests can't be opened and the journal can't go on: the deployment needs a new one.

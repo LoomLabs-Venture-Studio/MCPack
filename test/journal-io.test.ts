@@ -347,6 +347,19 @@ describe('Filesystem checks (D-19-13, §11.1)', () => {
     });
   });
 
+  it('IO-4: a `..` behind a link: the file system looked at is the one the journal is opened on (the folded path)', async () => {
+    const dir = scratch();
+    mkdirSync(join(dir, 'far', 'in'), { recursive: true });
+    symlinkSync(join(dir, 'far', 'in'), join(dir, 'link'));
+    const asked: string[] = [];
+    const real = createFileOps();
+    const fileOps: FileOps = { ...real, statfs: (path) => (asked.push(path), real.statfs(path)) };
+    mkdirSync(join(dir, 'journal'));
+    mkdirSync(join(dir, 'far', 'journal'));
+    await checkJournalFilesystem(`${dir}/link/../journal`, { fileOps, platform: 'linux', allowTmpfsForTests: true });
+    expect(asked).toEqual([join(dir, 'journal')]);
+  });
+
   it('IO-4: tmpfs passes only with the test flag', async () => {
     const dir = scratch();
     const fileOps = createFileOps(faultFs().statfsType(FS_MAGIC.TMPFS_MAGIC).raw);

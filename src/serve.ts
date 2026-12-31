@@ -89,7 +89,7 @@ import type { HoldEventDelivery, HoldEventSubscriber } from './events/delivery.j
 import { holdWebhookUrl, webhookSubscriber } from './events/webhook.js';
 import { createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { checkJournalFilesystem } from './journal/fs-check.js';
 import { NATIVE_WINDOWS_REFUSAL, prepareJournalDir } from './journal/dir.js';
 import { createFileOps } from './journal/fileops.js';
@@ -2718,10 +2718,10 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
   const freeBytes =
     io.freeBytes === undefined
       ? async (): Promise<number> => {
-          const fs = await fileOps.statfs(journal.config.dir);
+          const fs = await fileOps.statfs(resolve(journal.config.dir));
           return Number(fs.bavail) * Number(fs.bsize);
         }
-      : () => io.freeBytes!(journal.config.dir);
+      : () => io.freeBytes!(resolve(journal.config.dir));
   // 19-12 (review I-5): any reference file sink, the default or a configured one, is reopened before this copy sends.
   // A configured one is the sink itself (readEvidenceConfig returns it as it is; carry 22), so its reopen is on it.
   const reopen = fileSinkReopen(sink);
