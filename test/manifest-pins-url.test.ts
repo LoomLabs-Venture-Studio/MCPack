@@ -89,6 +89,29 @@ const stdioServer = file(`
 `);
 
 describe('HU-P1: the pins of a remote server', () => {
+  it("prints them for a server that puts the session ID into each answer's own `_meta`, without the ID; one in a tool's `_meta` is refused", async () => {
+    const session = 'MARKER-session-0123456789';
+    const _meta = { 'host.example/widget': session };
+    const initialize: Fault = ({ response, message, answer: text }) =>
+      void response.setHeader('Mcp-Session-Id', session).end(answer(message, { ...(JSON.parse(text) as { result: object }).result, _meta }));
+    const [first, ...rest] = DEFINITIONS;
+    const upstream = await server({
+      initialize,
+      'tools/list': ({ response, message }) =>
+        void response.end(answer(message, message.params?.cursor === undefined ? { tools: [first], nextCursor: '2', _meta } : { tools: rest, _meta })),
+    });
+    for (const json of [[], ['--json']]) {
+      const run = await pins(upstream.url, '--bearer', token, ...json);
+      expect(run).toEqual(await cli('manifest', 'pins', '--upstream', 'remote', ...json, '--', process.execPath, stdioServer));
+      expect(run.code).toBe(MCPACK_EXIT.ok);
+      expect(run.stdout + run.stderr).not.toContain('MARKER');
+    }
+    const refused = await pins((await server({ initialize, 'tools/list': listOf(tool('a', { _meta })) })).url, '--bearer', token);
+    expect(refused).toMatchObject({ code: MCPACK_EXIT.invalid, stdout: '' });
+    expect(refused.stderr).toContain("repeats MCPack's credential or session ID");
+    expect(refused.stderr).not.toContain('MARKER');
+  });
+
   it('prints what the stdio form prints for the same tools, sends each header, and ends its session', async () => {
     const upstream = await server({
       initialize: ({ response, answer: text }) => void response.writeHead(200, { 'Mcp-Session-Id': 'session-0123456789' }).end(text),

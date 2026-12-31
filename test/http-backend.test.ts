@@ -311,6 +311,24 @@ describe('HU-L1: the startup refusals (§2.7)', () => {
       { initialize: ({ response, answer }) => void response.setHeader('Mcp-Session-Id', SESSION).end(answer), 'tools/list': listOf(tool('a', { description: SESSION })) },
       REPEATS,
     ],
+    [
+      "the session ID in a tool's `_meta`, on a later page",
+      {
+        initialize: ({ response, answer }) => void response.setHeader('Mcp-Session-Id', SESSION).end(answer),
+        'tools/list': pages((at) => (at === 0 ? { tools: [tool('a')], nextCursor: '1' } : { tools: [tool('b', { _meta: { x: SESSION } })] })),
+      },
+      REPEATS,
+    ],
+    [
+      "a credential beside the session ID in the handshake's `_meta`",
+      {
+        initialize: ({ response, message }) =>
+          void response
+            .setHeader('Mcp-Session-Id', SESSION)
+            .end(json(message, { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 's', version: '1' }, _meta: { x: [SESSION, TOKEN] } })),
+      },
+      REPEATS,
+    ],
   ])('%s', async (_name, faults, text) => {
     const upstream = await server(faults);
     expect(await refusal(start(entry(upstream.url)))).toBe(text);

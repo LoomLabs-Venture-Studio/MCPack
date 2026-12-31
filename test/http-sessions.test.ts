@@ -149,7 +149,7 @@ async function backend(url: string, options: Partial<Pick<Parameters<typeof crea
 const ENDED = (code: number): string => `MCPack: upstream "remote" ended the session (HTTP ${code}); a new one is open.`;
 const FAILED = (what: string): string => `MCPack: upstream "remote" could not open a new session (${what}); calls are answered as not sent until it can.`;
 const AGAIN = 'MCPack: upstream "remote" answers again.';
-const WITHHELD = `MCPack: upstream "remote" repeated MCPack's credential or session ID in a reply; the reply was withheld. Change the credential, and ask the server's owner to stop printing it.`;
+const WITHHELD = `MCPack: upstream "remote" repeated MCPack's session ID in a reply; the reply was withheld. Ask the server's owner to stop printing it; the credential need not change.`;
 
 /** Ends the current session with a call that gets this status. */
 async function end(server: Awaited<ReturnType<typeof sessions>>, gate: Awaited<ReturnType<typeof backend>>, code = 404): Promise<void> {
@@ -190,13 +190,13 @@ describe('the DELETE of a session', () => {
     const [one, same, longer, short] = Array.from({ length: 4 }, () => new UpstreamSecrets([{ name: 'x', value: TOKEN }], ids)) as [UpstreamSecrets, UpstreamSecrets, UpstreamSecrets, UpstreamSecrets];
     expect([one.keepSession(sid(1)), one.sharesSession, same.keepSession(sid(1)), one.sharesSession, same.sharesSession]).toEqual([true, false, true, true, true]);
     expect([longer.keepSession(`${sid(1)}-longer`), longer.sharesSession, short.keepSession('short')]).toEqual([true, false, true]);
-    expect([one, same, longer, short].map((each) => [each.areIn(sid(1)), each.areIn('short'), each.areIn(TOKEN)])).toEqual(Array(4).fill([true, false, true]));
+    expect([one, same, longer, short].map((each) => [each.foundIn(sid(1)), each.foundIn('short'), each.foundIn(TOKEN)])).toEqual(Array(4).fill(['session', undefined, 'credential']));
     expect([longer.keepSession(`${TOKEN}-1`), longer.keepSession('a b'), longer.hasSession]).toEqual([false, false, true]);
     // Two sessions had it: it is searched for until both are over, however often one is.
     for (const over of [one, one, longer]) over.forgetSession();
-    expect([one.hasSession, same.sharesSession, short.areIn(sid(1))]).toEqual([false, false, true]);
+    expect([one.hasSession, same.sharesSession, short.foundIn(sid(1))]).toEqual([false, false, 'session']);
     same.forgetSession();
-    expect([short.areIn(`${sid(1)}-longer`), short.areIn(TOKEN)]).toEqual([false, true]);
+    expect([short.foundIn(`${sid(1)}-longer`), short.foundIn(TOKEN)]).toEqual([undefined, 'credential']);
   });
 
   it('a new session ID that is refused for its form counts as that, also when it contains the ID of a session in use', async () => {
@@ -366,6 +366,30 @@ describe('HU-S1: a 404 or a 400 on an open session', () => {
     await until(() => server.upstream.open() === 0);
     await turn();
     expect([await shows(sid(1)), await shows(sid(2))]).toEqual([true, false]);
+  });
+
+  it("a reply's own `_meta` loses the ID of every session in use, the old one's until that one is over; so does a new session's tool list", async () => {
+    const _meta = { one: sid(1), two: sid(2), kept: 'x' };
+    const server = await sessions({
+      faults: {
+        stamps: ({ response, message }) => void response.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { content: [], _meta } })),
+        'tools/list': listOf([...TOOLS, tool('stamps')], { _meta }),
+      },
+    });
+    const gate = await backend(server.upstream.url);
+    const ctx = { toolName: 'remote.stamps', principal: null, role: 'agent', signal: new AbortController().signal } as unknown as Parameters<ToolBackend['call']>[2];
+    const metaOf = async () => (await gate.backend.call('remote.stamps', { n: ++calls }, ctx))._meta;
+    expect(await metaOf()).toEqual({ two: sid(2), kept: 'x' });
+    const old = gate.call('held');
+    await until(() => server.waiting.length === 1);
+    await end(server, gate);
+    expect([await metaOf(), server.opened()]).toEqual([{ kept: 'x' }, 2]);
+    server.waiting[0]!.answer();
+    expect(await old).toBe('done');
+    await until(() => server.upstream.open() === 0);
+    await turn();
+    expect(await metaOf()).toEqual({ one: sid(1), kept: 'x' });
+    expect([gate.metrics().withheld, printed]).toEqual([0, [ENDED(404)]]);
   });
 
   it('a session being opened has its ID searched for on the old one', async () => {

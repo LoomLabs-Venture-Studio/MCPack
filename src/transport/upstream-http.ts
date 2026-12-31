@@ -18,7 +18,8 @@
  *   opens no other: that is the backend's part (`http-sessions.ts`);
  * - checks every message from the server before the SDK's client sees it
  *   (`upstream-messages.ts`), and withholds one that repeats a credential or
- *   the ID of a session in use (`upstream-secrets.ts`);
+ *   the ID of a session in use; only from the message's own `_meta` are the
+ *   keys with that ID removed instead (`upstream-secrets.ts`);
  * - reports only its own errors: a fixed text with at most Node's error code
  *   or the HTTP status.
  *
@@ -34,7 +35,7 @@ import type { ConnectionOptions, SecureContext, TLSSocket } from 'node:tls';
 import type { JSONRPCMessage, JSONRPCRequest, RequestId, Transport } from '@modelcontextprotocol/server';
 import { bodyReader, forClient, readMessage } from './upstream-messages.js';
 import { SESSION_HEADER, SessionsInUse, UpstreamSecrets, withheldAnswer } from './upstream-secrets.js';
-import type { UpstreamSecretHeader } from './upstream-secrets.js';
+import type { Repeated, UpstreamSecretHeader } from './upstream-secrets.js';
 import { UPSTREAM_MAX_MESSAGE_BYTES } from './upstream-stdio.js';
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
@@ -116,8 +117,8 @@ export interface UpstreamHttpOptions {
    * (`http-login.ts`) by mistake would send to any address.
    */
   readonly allowPeer: ((socket: TLSSocket) => boolean) | undefined;
-  /** Told of each message from the server that repeated a credential or the ID of a session in use, and was withheld. */
-  readonly onWithheld?: () => void;
+  /** Told of each message from the server that was withheld, and what it repeated. */
+  readonly onWithheld?: (repeated: Repeated) => void;
   /** Told of each request as it starts; what it returns is told once how that request ended. */
   readonly onRequest?: (method: string) => (end: RequestEnd) => void;
   /** Default {@link UPSTREAM_CONNECT_TIMEOUT_MS}. */
@@ -351,7 +352,7 @@ class Exchange {
       if (id !== undefined && !secrets.keepSession(id)) {
         // A server that gives the credential back as its session ID repeated it.
         const repeated = secrets.repeatsCredential(String(id));
-        if (repeated) onWithheld?.();
+        if (repeated) onWithheld?.('credential');
         return this.end(new UpstreamUnknownError(undefined, repeated ? 'withheld' : 'bad_session'));
       }
     }
@@ -397,13 +398,17 @@ class Exchange {
 
   private onMessage(question: JSONRPCRequest, bytes: Buffer): void {
     const { deliver, onWithheld, secrets } = this.#settings;
-    const message = readMessage(bytes, question.id);
+    let message = readMessage(bytes, question.id);
     if (message.kind === 'request' && ++this.asked > UPSTREAM_MAX_REQUESTS) return this.fail();
-    const withheld = secrets.areIn(message.raw);
-    if (withheld) onWithheld?.();
+    let repeated = secrets.foundIn(message.raw);
+    if (repeated === 'session') {
+      message = secrets.withoutSession(message);
+      repeated = secrets.foundIn(message.raw);
+    }
+    if (repeated !== undefined) onWithheld?.(repeated);
     if (message.kind !== 'answer') {
-      if (!withheld) deliver(forClient(message));
-    } else if (!withheld) this.end(undefined, forClient(message));
+      if (repeated === undefined) deliver(forClient(message));
+    } else if (repeated === undefined) this.end(undefined, forClient(message));
     else if (question.method === 'tools/call') this.end(undefined, withheldAnswer(question.id, message.raw));
     else this.end(new UpstreamUnknownError(undefined, 'withheld'));
   }

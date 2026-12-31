@@ -196,7 +196,7 @@ export interface MCPackMetrics {
         readonly unknown: number;
         /** HTTP: sessions opened, the first included. Always 0 for stdio. */
         readonly sessions: number;
-        /** HTTP: messages that repeated a credential or the session ID. Always 0 for stdio. */
+        /** HTTP: messages withheld because they repeated a credential or the session ID. Always 0 for stdio. */
         readonly withheld: number;
       }
     >
