@@ -353,15 +353,26 @@ Independent-review fixes (D-20-21), three rounds:
   1. Property tests pass for the four invariants: scores never decrease, floors hold, hard rules dominate, a session's reach never shrinks.
   2. The cross-agent data-flow tests pass: grouped agents are caught, the ungrouped gap is shown and documented.
   3. ADR-004 is final for 2.0.0.
-**Plans**: 13 PRs, `21C-CONTRACTS-DRAFT.md` §11; PRs 1 to 12 are merged (2026-12-30). PR 13, the freeze, waits for Phase 21D's design, which changes what would be frozen
+**Plans**: 13 PRs, `21C-CONTRACTS-DRAFT.md` §11; PRs 1 to 12 are merged (2026-12-30). PR 13, the freeze, follows Phase 21D's live run
 
 ### Phase 21D: Several tool servers behind one gate
 **Goal**: One MCPack is the gateway for any number of MCP servers, local and remote, and for tools the operator writes in code.
 **Depends on**: Phase 21B
 **Requirements**: REQ-v2-several-servers
 **Decision** (the user, 2026-12-30): in 2.0, not in 2.1. Not several MCPacks: every copy of a deployment stays on one machine. Built-in connections to web APIs and databases without an MCP server aren't part of 2.0; the design says how the package leaves room for them.
-**Success Criteria** (what must be TRUE): set with the design, which the user signs before any code.
-**Plans**: TBD
+**Success Criteria** (what must be TRUE): set with the design, which the user approved on 2026-12-30 (`21D-DESIGN.md`).
+**Plans**: the design's build plan, eleven PRs, the last one a live run:
+- [x] 1a: what an ID and a name may be; a strict stdio tool list (#104)
+- [x] 1b: a tool server's tools carry its name (#107)
+- [x] 2a: approvals bound to the tool servers of their own tools (#108)
+- [x] 2b: what a rulebook change blocks; dead letters (#109)
+- [x] 3: a call to a gone stdio server is never sent; metrics for each server (#105)
+- [x] 4a: the operator's confirmation, on the record (#103)
+- [x] 4b: enforce mode's limits for several servers, open refusal lists (#106)
+- [x] 5: several tool servers inside one gate (#111)
+- [x] 6: your own tools beside them; the public entry takes several servers (#112)
+- [x] 7: `'<id>.*'` in roles; an example with three sources (#113)
+- [ ] 8: the live run and its fixes, then the freeze
 
 ### Phase 22: Hardening, docs and the 2.0.0 release
 **Goal**: The release is audited, documented and published.
@@ -414,6 +425,8 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 
 - **One gate in front of many servers** (from v1.2 Phase 11; the v2.1 headline by the board's decision of 2026-12-06): **moved into 2.0 on 2026-12-30**, see Phase 21D
 - **Optional gateway package** (`@llvs/mcpack-gateway`)
+- **Starting without a tool server that is down** (promised by the user, 2026-12-30): first after 2.0. The cluster mode is also recorded as the first item after 2.0 (D-19-44); the order of the two isn't decided
+- **The fuzz job on pushes to `main` too:** it runs on pull requests only, so two PRs that merge one after the other can break its self-test on `main` unseen
 - **Shared state store across machines** (D8's later adapter)
 - **Several companies in one deployment**
 - **Slack approval connector**, after the v2.0 core
@@ -440,8 +453,8 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 | 20. Adapter conformance and end-to-end example | v2.0 | 16/16 | Complete; merged to `main` (PR #9) | 2026-12-12 |
 | 21A. Separate-user enforcement, watch mode and `_meta` | v2.0 | 39/39 | Complete; merged to `main` (PR #12) | 2026-12-23 |
 | 21B. Remote tool servers | v2.0 | 14/14 PRs | Complete; merged to `main` | 2026-12-29 |
-| 21C. Response hook, sessions and cross-tool rules | v2.0 | 12/13 PRs | Sessions are switched on; the freeze waits for 21D | - |
-| 21D. Several tool servers behind one gate | v2.0 | 0/TBD | Design started 2026-12-30 | - |
+| 21C. Response hook, sessions and cross-tool rules | v2.0 | 12/13 PRs | Sessions are switched on; the freeze follows 21D's live run | - |
+| 21D. Several tool servers behind one gate | v2.0 | 10/11 PRs | In `main`; the live run is left | - |
 | 22. Hardening, docs and the 2.0.0 release | v2.0 | 0/TBD | Not started | - |
 
 ## Backlog
