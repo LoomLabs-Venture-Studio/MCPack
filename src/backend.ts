@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { INVALID_PARAMS, InMemoryTransport, isCallToolResult, ProtocolError, SdkError, SdkErrorCode } from '@modelcontextprotocol/server';
+import { INVALID_PARAMS, InMemoryTransport, isCallToolResult, ProtocolError, SdkError, SdkErrorCode, specTypeSchemas } from '@modelcontextprotocol/server';
 import type { CallToolResult, Transport } from '@modelcontextprotocol/server';
 // Types only: erased at run time. The client package is an optional peer,
 // loaded by createWrapBackend's dynamic import and nowhere else.
@@ -439,6 +439,24 @@ export function httpUpstreamFailure(name: string, error: unknown, aborted: boole
   return failure;
 }
 
+/** The invalid-result failures made for an answer that had no plain copy. */
+const UNCOPIED = new WeakSet<CallToolResult>();
+
+/**
+ * True for the invalid-result failure a build-mode backend made for an answer that couldn't be copied (contracts
+ * §3.5): the response hook isn't run on the fixed text, and the answer is marked `response_error`. An invalid result
+ * the schema itself refuses is not one of these.
+ */
+export function isUncopied(result: CallToolResult): boolean {
+  return UNCOPIED.has(result);
+}
+
+function uncopied(name: string): CallToolResult {
+  const failure = invalidResult(name);
+  UNCOPIED.add(failure);
+  return failure;
+}
+
 /**
  * A backend's result as it goes back (contracts draft 3.7, A-15): its `_meta` filtered ({@link filterResultMeta}), the
  * same object when nothing is removed. Provenance first: whether it is a failure a backend made itself
@@ -453,11 +471,13 @@ export function filteredResult(result: CallToolResult): CallToolResult {
   const reason = NOT_SENT.get(result);
   const status = HTTP_STATUS.get(result);
   const withheld = WITHHELD.has(result);
+  const noCopy = UNCOPIED.has(result);
   const filtered = filterResultMeta(result);
   if (noAnswer) NO_ANSWER.add(filtered);
   if (reason !== undefined) NOT_SENT.set(filtered, reason);
   if (status !== undefined) HTTP_STATUS.set(filtered, status);
   if (withheld) WITHHELD.add(filtered);
+  if (noCopy) UNCOPIED.add(filtered);
   return filtered;
 }
 
@@ -483,6 +503,48 @@ function invalidResult(name: string): CallToolResult {
  */
 function checkedResult(name: string, result: unknown): CallToolResult {
   return isCallToolResult(result) ? result : invalidResult(name);
+}
+
+/**
+ * A build-mode handler's result, when it has a `content` array, as one plain copy that was checked. The schema's parse
+ * reads the handler's result, and the copy is the JSON of what that parse gives, not of the handler's own object: that
+ * is what the SDK would send. So a class's getters are read at every depth the schema knows, and members it doesn't
+ * know inside a content part are left out. It is the copy that goes back, so no getter or `toJSON` of the handler's is
+ * read after this.
+ *
+ * A result the schema refuses is the invalid-result failure. So is one with no valid copy (a cycle, a `BigInt`, a
+ * getter or `toJSON` that throws), which the transport couldn't write, so the caller would get no answer; that one
+ * is marked ({@link isUncopied}).
+ */
+function checkedCopy(name: string, result: CallToolResult): CallToolResult {
+  const parsed = specTypeSchemas.CallToolResult['~standard'].validate(result);
+  if (parsed instanceof Promise || parsed.issues !== undefined) return invalidResult(name);
+  const copy: unknown = JSON.parse(JSON.stringify(parsed.value));
+  return isCallToolResult(copy) ? copy : uncopied(name);
+}
+
+/** {@link checkedCopy}, never throwing: what can't be read at all has no copy. For a result that is not JSON yet. */
+function copiedResult(name: string, result: unknown): CallToolResult {
+  try {
+    return checkedCopy(name, result as CallToolResult);
+  } catch {
+    // A cycle, a `BigInt`, a getter or `toJSON` that throws.
+    return uncopied(name);
+  }
+}
+
+/** A handler's return value as the result that goes back. Never throws. */
+function handlerResult(name: string, value: unknown): CallToolResult {
+  try {
+    const result = normalizeResult(value);
+    // From a string or nothing, normalizeResult builds a single text block: a valid tool result by construction.
+    if (typeof value === 'string' || value === null || value === undefined) return result;
+    // Any other object than the value itself is one it built from the value's JSON text.
+    return result === value ? copiedResult(name, result) : checkedResult(name, result);
+  } catch {
+    // Reading the value or writing its text threw.
+    return uncopied(name);
+  }
 }
 
 /**
@@ -550,11 +612,12 @@ function isNeverWritten(error: unknown): boolean {
  *
  * A handler is called with `this` undefined, the arguments copy and the
  * gate's frozen context. Its return value goes through `normalizeResult`,
- * and anything that is then not a valid tool result becomes the fixed
- * invalid-result failure (QA O1); a throw becomes `toolFailure`, marked as
- * no answer ({@link isNoAnswer}) when the handler threw the gate's own abort
- * reason. A string, `null` or `undefined` becomes a single text block, valid
- * by construction, so only other values are checked against the schema.
+ * and anything that is then not a valid tool result, or that JSON can't hold,
+ * becomes the fixed invalid-result failure (QA O1); a throw of the handler
+ * becomes `toolFailure`, marked as no answer ({@link isNoAnswer}) when it
+ * threw the gate's own abort reason. A string, `null` or `undefined` becomes a
+ * single text block, valid by construction. A result with a `content` array
+ * goes back as the plain copy that was checked ({@link checkedCopy}).
  *
  * @since v2.0 (Phase 17)
  */
@@ -587,13 +650,10 @@ export function createBuildBackend(tools: readonly BuildToolDefinition[]): {
       // The gate only forwards names in its snapshot, which comes from these
       // same definitions; reaching this means the two were wired apart.
       if (handler === undefined) throw new Error(`MCPack: no handler for tool ${jsonForDisplay(name)}.`);
+      let value: unknown;
       try {
         // A request that omitted `arguments` (watch mode forwards it so, 21A-17a) still gives a handler `{}`.
-        const value: unknown = await handler(args ?? {}, ctx);
-        const result = normalizeResult(value);
-        // From a string or nothing, normalizeResult builds a single text block:
-        // a valid tool result by construction, so the schema check is skipped.
-        return typeof value === 'string' || value === null || value === undefined ? result : checkedResult(name, result);
+        value = await handler(args ?? {}, ctx);
       } catch (error: unknown) {
         const failure = toolFailure(name, error);
         // The handler threw the gate's own abort reason, that very value: it passed MCPack's abort on and gave no
@@ -601,6 +661,8 @@ export function createBuildBackend(tools: readonly BuildToolDefinition[]): {
         if (ctx.signal.aborted && error === ctx.signal.reason) NO_ANSWER.add(failure);
         return failure;
       }
+      // Past here the tool has run: whatever is wrong with its result is an invalid result, never a throw of its own.
+      return handlerResult(name, value);
     },
   };
   return { backend, toolDefinitions: Object.freeze([...definitions.values()]) };
@@ -879,6 +941,8 @@ export async function connectClientBackend(
     readonly listTools?: (inner: Client) => Promise<ToolDefinition[]>;
     /** The operator log for the line about what the server also offers; default `console.error`. */
     readonly log?: (line: string) => void;
+    /** Wrap mode: results arrive as the server's own objects, not as JSON read off a wire. */
+    readonly byReference?: boolean;
   },
 ): Promise<ClientBackend> {
   try {
@@ -945,7 +1009,7 @@ export async function connectClientBackend(
           if (ctx.signal.aborted || !isUpstreamAnswer(error)) NO_ANSWER.add(failure);
           return failure;
         }
-        return checkedResult(name, result);
+        return opts.byReference === true ? copiedResult(name, result) : checkedResult(name, result);
       },
       close: () => inner.close(),
     };
@@ -995,5 +1059,6 @@ export async function createWrapBackend(
     subject: 'the wrapped server',
     noTools: WRAP_NO_TOOLS,
     defaultServerInfo: WRAP_CLIENT_INFO,
+    byReference: true,
   });
 }

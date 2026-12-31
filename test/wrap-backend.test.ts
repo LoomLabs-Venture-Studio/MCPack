@@ -450,7 +450,7 @@ describe('backends: a result that is not a valid tool result becomes a fixed too
     expect(await backend.call('t', {}, ctx())).toEqual(fixed('t'));
   });
 
-  it('O1 (build): valid results pass as the same object, so their bytes are unchanged', async () => {
+  it('O1 (build): a valid result comes back as a checked copy with the same members', async () => {
     const valid = [
       { content: [{ type: 'text', text: 'shaped' }] },
       { content: [], structuredContent: [1, 2] },
@@ -458,7 +458,7 @@ describe('backends: a result that is not a valid tool result becomes a fixed too
     ];
     for (const value of valid) {
       const { backend } = createBuildBackend([{ name: 't', inputSchema: { type: 'object' }, handler: () => value }]);
-      expect(await backend.call('t', {}, ctx())).toBe(value);
+      expect(await backend.call('t', {}, ctx())).toStrictEqual(value);
     }
     const { backend } = createBuildBackend([{ name: 't', inputSchema: { type: 'object' }, handler: () => 'plain' }]);
     expect(await backend.call('t', {}, ctx())).toEqual({ content: [{ type: 'text', text: 'plain' }] });
