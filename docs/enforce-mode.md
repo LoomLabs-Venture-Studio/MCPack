@@ -330,11 +330,11 @@ A name that starts `NODE_`, `LD_`, `DYLD_`, `npm_` or `BASH_FUNC_`, or is one of
 
 - keys written as fields of `config.keys`, or given through `configKeyProvider`: they are in the configuration;
 - `fileKeyProvider`, a `secretFiles` or a `secretHeaders` file on a disk. A plain file on an encrypted disk counts: while the machine runs, a copy or a backup of it is in plain text;
-- a name in `launcher.env` that looks like a credential, by the rule for a header's name ([proxy mode](proxy.md)): the launcher holds its value in plain text. `PWD` is excepted, because a shell sets it. A harmless name such as `KMS_KEY` is refused too.
+- a name in `launcher.env` that MCPack knows as a credential's, because the launcher holds its value in plain text. That is one of the whole names [proxy mode lists](proxy.md#the-entry), or a name ending in `key`, `token`, `secret`, `password` or `signature` (letter case, a leading `x-` or `x_`, and `-`, `_` and `.` aside). `PWD` is excepted, because a shell sets it. A harmless name such as `KMS_KEY` is refused too. `MYSQL_PWD`, `DB_PASS` and `GITHUB_PAT` pass although they hold a credential: `noSecretReadableFromDisk` covers them.
 
 No setting turns this off. Watch mode keeps plain files: its line only says what enforce mode would refuse.
 
-**What counts as memory:** `tmpfs` and `ramfs`, as Linux reports them. A link is judged at what it leads to, and a file mounted from a disk into a memory directory is on the disk. On a system where MCPack can't tell, macOS included, a file is refused. MCPack asks twice: by path before anything is read or started, and on the open file when its own reader reads it, also when a `KeyProvider` of yours calls `fileKeyProvider`.
+**What counts as memory:** `tmpfs` and `ramfs`, as Linux reports them. A link is judged at what it leads to, and a file mounted from a disk into a memory directory is on the disk. On a system where MCPack can't tell, macOS included, a file is refused. MCPack asks twice: by path before anything is read or started, and on the open file when its own reader reads it while the gate starts, also when a `KeyProvider` of yours calls `fileKeyProvider` then.
 
 **The place: `/run/mcpack-keys`.** `/run` is in memory on Linux distributions with systemd. The directory is the gate user's alone:
 
@@ -350,7 +350,7 @@ sudo -u mcpack-gate mkdir -m 0700 /dev/shm/mcpack-keys
 
 Another user can take that name first. Then this command fails, and a start that uses the name is refused: take another name. Every user can also fill `/dev/shm`. So use `/run/mcpack-keys` for a real deployment.
 
-**`/run/mcpack-keys` is empty after every restart of the machine,** and the gate doesn't start until the directory and its files are back (`<path> isn't there: …`). So keep a copy of `keys.json` and of each credential off the machine, in a password manager for example. To put a file back, make the directory again, then paste the file, press Enter, then Ctrl-D:
+**`/run/mcpack-keys` is empty after every restart of the machine,** and the gate doesn't start until the directory and its files are back (`owner` and `mode` say they can't examine the path, and `secrets` says why: `<path> isn't there: …`). So keep a copy of `keys.json` and of each credential off the machine, in a password manager for example. To put a file back, make the directory again, then paste the file, press Enter, then Ctrl-D:
 
 ```sh
 sudo -u mcpack-gate sh -c 'umask 077 && cat > /run/mcpack-keys/keys.json'
@@ -358,7 +358,7 @@ sudo -u mcpack-gate sh -c 'umask 077 && cat > /run/mcpack-keys/keys.json'
 
 Without a copy a lost `keys.json` can't be made again: what the journal holds sealed stays closed, and the deployment needs a new journal.
 
-**What you state.** MCPack sees that the system reports a memory file system, not where the file came from. So `secrets` is `declared`, never `pass`, and `noSecretReadableFromDisk` is your word for the rest: where you keep the copies on this machine, what a `KeyProvider` or your own code reads, a credential MCPack doesn't recognise (in an upstream's `args`, in a webhook's address, in a variable with a harmless name), and a tool server's own copy of its credential on this machine. A file that is encrypted beside what decrypts it doesn't count as safe.
+**What you state.** MCPack sees that the system reports a memory file system, not where the file came from. So `secrets` is `declared`, never `pass`, and `noSecretReadableFromDisk` is your word for the rest: where you keep the copies on this machine, what a `KeyProvider` or your own code reads (also through `fileKeyProvider`, when that is not seen: a provider that read the file before the start or keeps what it read, one that reads it in a worker thread or outside the start's own calls, and a second installed copy of the package), a credential MCPack doesn't recognise (in an upstream's `args`, in a webhook's address, in a variable whose name MCPack doesn't know), and a tool server's own copy of its credential on this machine. A file that is encrypted beside what decrypts it doesn't count as safe.
 
 **What it doesn't do.** It doesn't keep a key from root, from the gate's own user (and so from a tool server MCPack starts), or from whoever can read the running machine's memory. Memory can also reach a disk through swap or a core dump, which MCPack doesn't check.
 
@@ -795,7 +795,7 @@ The edit was made on a real `macos-15` machine on 2026-12-23, whose stock line r
 
 **Linux** is the platform the `separate-user` CI job runs (Ubuntu, with an unprivileged agent account).
 
-**macOS: enforce mode doesn't start in 2.0** ([issue #13](https://github.com/LoomLabs-Venture-Studio/MCPack/issues/13)). macOS adds a variable, `__CF_USER_TEXT_ENCODING`, to Node's environment even under `env -i`, and the `launcher` check refuses any name `launcher.env` doesn't list. The gate exits without serving anything. Watch mode works. What follows is the layout for when that is fixed.
+**macOS: enforce mode doesn't start in 2.0** ([issue #13](https://github.com/LoomLabs-Venture-Studio/MCPack/issues/13)). macOS adds a variable, `__CF_USER_TEXT_ENCODING`, to Node's environment even under `env -i`, and the `launcher` check refuses any name `launcher.env` doesn't list. The gate exits without serving anything. Watch mode works. The key file is refused on macOS whatever happens to that fault, because MCPack can't tell there whether a file is in memory ([keys at rest](#keys-at-rest)): give `config.keys` a `KeyProvider` of your own. What follows is the layout for when the fault is fixed.
 
 It needs a root-owned Node and a layout outside Homebrew's prefix (Homebrew's belongs to the administrator who installed it, who can write it, so Node fails `owner`). Install Node for the gate from the official release archive, unpacked by root into a root-owned directory (`sudo tar -xzf node-v22.23.3-darwin-arm64.tar.gz -C /opt/mcpack-gate/node --strip-components 1`, then `chown -R root:wheel` and `chmod -R go-w`), so `command[0]` is `/opt/mcpack-gate/node/bin/node`. Put the code there too, the launcher in a root-owned directory such as `/opt/mcpack-gate/bin` (not `/usr/local`, where Homebrew lives), and the private files under a root-owned parent (`/var/mcpack-gate`: `/var` is a root-owned link to `/private/var`, which the path check allows). Fix the stock `sudoers` line above, then run `mcpack enforce check` as the gate's user. On a GitHub-hosted Mac the accounts, the layout, the grant and `mcpack enforce check` passed ([the results](#trying-it-on-your-machine)); nothing after the gate's start is verified on macOS.
 
