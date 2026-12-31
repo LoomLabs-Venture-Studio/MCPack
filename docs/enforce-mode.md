@@ -477,7 +477,7 @@ The repository's `separate-user` CI job runs this service and these commands on 
 
 The service above needs a chip. Each section here says what unlocks the keys on another kind of server, what someone with its disk then gets, the commands, and what is empty after a restart. All of them build on [the reference layout](#the-reference-layout): the accounts, the code, the launcher and the grant stay as they are. Only the way the files get into memory changes. `billing-token` stands for each credential your gate reads.
 
-The `keys-hosts` CI job runs the person's, the Docker and the environment-variable commands, taken from this page, in Linux containers on Ubuntu 24.04. In each it starts a gate in enforce mode, makes a call and approves a held one. A container stands in for the server, so **no real server of any of these kinds has been tried.**
+The `keys-hosts` CI job runs the person's, the Docker and the environment-variable commands, taken from this page, in Linux containers on Ubuntu 24.04. In each it starts a gate in enforce mode, makes a call and approves a held one. That gate is the job's own, which has holds and an approver, not [the example file](#the-gate). A container stands in for the server, so **no real server of any of these kinds has been tried.**
 
 #### A person
 
@@ -587,7 +587,7 @@ docker exec -i -u mcpack-gate mcpack-gate sh -c 'umask 077 && cat > /run/mcpack-
 docker exec -u mcpack-gate mcpack-gate touch /run/mcpack-keys/ready
 ```
 
-**With Compose,** the same two mounts. Use one:
+**With Compose,** the same two mounts. Use one; for the second, set `GATE_UID` and `GATE_GID` to the two numbers above:
 
 ```yaml
 services:
