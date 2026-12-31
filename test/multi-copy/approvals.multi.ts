@@ -11,7 +11,8 @@
  * - RA-1 (cross-copy): copy A spends a plan's last unit while copy B starts an
  *   approved hold's run on it; both batches wait at the write lock (a helper
  *   holds it), so whichever writes second conflicts, reads again and is
- *   refused: B with `over_limits`. The plan is never overspent.
+ *   refused: B with `over_limits`. Both orders run: the copy that is to lose
+ *   is stopped until the other has written. The plan is never overspent.
  * - RD-7 (two copies): two operators re-dispatching one dead letter at once,
  *   through two copies: one new execution.
  * - MC-6 (the Phase 19 form of RA-12): execution 1, dispatched by copy A,
@@ -26,7 +27,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFileOps } from '../../src/journal/fileops.js';
 import type { JournalRecord } from '../../src/journal/format.js';
 import { inspectJournal } from '../../src/journal/recover.js';
-import { copyDeployment, startLockHelper } from '../support/copy-runner.js';
+import { copyDeployment, startLockHelper, stopOutsideWriteLock } from '../support/copy-runner.js';
 import type { CallAnswer, CopyDeployment, CopyProcess } from '../support/copy-runner.js';
 
 const roots: string[] = [];
@@ -160,37 +161,52 @@ describe('approvals, runs and dead letters across copies', () => {
     async () => {
       const d = copyDeployment(root());
       const [a, b] = await copies(d, 2);
-      const lock = await startLockHelper(d.root);
-      procs.push(lock);
-      await lock.request('open', { dir: d.journalDir });
-      let bLost = 0;
-      for (let trial = 0; trial < 10 && bLost === 0; trial += 1) {
-        // One call left on the plan: B's hold waits for it.
-        const handle = await plan(a!, 1);
-        const holdId = await held(b!, handle);
-        await b!.request('catchUp');
-        // Both batches wait at the write lock, each read against the same plan version.
-        await lock.request('hold', { dir: d.journalDir, name: 'write', mode: 'exclusive' });
-        const direct = a!.request<CallAnswer>('call', { tool: 'refund', args: { amount: 5, plan_handle: handle } });
-        const decision = b!.request<Decision>('approve', { holdId, as: 'fin1' });
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        await lock.request('release', { dir: d.journalDir, name: 'write' });
-        const [spent, decided] = await Promise.all([direct, decision]);
-        await Promise.all([a!.request('runsIdle'), b!.request('runsIdle')]);
-        const ran = d.effects('refund').filter((l) => l.holdId === holdId).length;
-        // Exactly one of them spent the plan's one call.
-        if (decided.ok && decided.status === 'executing') {
-          expect(ran).toBe(1);
-          expect(spent.isError).toBe(true);
-          expect(spent.text).toMatch(/^Refused/);
-        } else {
-          expect(decided).toEqual({ ok: true, status: 'refused', refusal: 'over_limits' });
-          expect(ran).toBe(0);
-          expect(spent.isError).toBe(false);
-          bLost += 1;
+      const crossCopy = async (proc: CopyProcess): Promise<number> =>
+        (await proc.request<{ conflicts: { crossCopy: number } }>('journalMetrics')).conflicts.crossCopy;
+      // Each copy loses one race. The order is forced: the loser is stopped with its batch waiting at the write lock,
+      // so the other copy takes the lock alone.
+      for (const loser of [b!, a!]) {
+        const deadline = performance.now() + 45_000;
+        let met = false;
+        while (!met) {
+          // One call left on the plan: B's hold waits for it.
+          const handle = await plan(a!, 1);
+          const holdId = await held(b!, handle);
+          await a!.request('catchUp');
+          await b!.request('catchUp');
+          const before = await crossCopy(loser);
+          const requests: { direct?: Promise<CallAnswer>; decision?: Promise<Decision> } = {};
+          // A helper holds the write lock while both batches are queued, each read against the same plan version,
+          // and until the loser has stopped.
+          await stopOutsideWriteLock(loser, d, async () => {
+            requests.direct = a!.request<CallAnswer>('call', { tool: 'refund', args: { amount: 5, plan_handle: handle } });
+            requests.decision = b!.request<Decision>('approve', { holdId, as: 'fin1' });
+            await new Promise((resolve) => setTimeout(resolve, 300));
+          });
+          try {
+            await (loser === b ? requests.direct : requests.decision);
+          } finally {
+            loser.signal('SIGCONT');
+          }
+          const [spent, decided] = await Promise.all([requests.direct!, requests.decision!]);
+          await Promise.all([a!.request('runsIdle'), b!.request('runsIdle')]);
+          const ran = d.effects('refund').filter((l) => l.holdId === holdId).length;
+          // Exactly one of them spent the plan's one call: the one that wasn't stopped.
+          if (loser === a) {
+            expect(decided).toEqual({ ok: true, status: 'executing' });
+            expect(ran).toBe(1);
+            expect(spent.isError).toBe(true);
+            expect(spent.text).toMatch(/^Refused/);
+          } else {
+            expect(decided).toEqual({ ok: true, status: 'refused', refusal: 'over_limits' });
+            expect(ran).toBe(0);
+            expect(spent.isError).toBe(false);
+          }
+          // The loser's batch was queued before the winner's was written, and was refused under the lock.
+          met = (await crossCopy(loser)) > before;
+          expect(met || performance.now() < deadline, `${loser === a ? 'A' : 'B'}'s batch never met the other's at the write lock`).toBe(true);
         }
       }
-      expect(bLost, 'B never lost the race in 10 trials').toBeGreaterThan(0);
       await journal(d);
     },
     120_000,
