@@ -2,13 +2,14 @@
  * The names of tools (Phase 21D; docs/contracts.md §4.1, §15.2). In proxy mode a server's tool is `<id>.<name>`: its ID
  * from `config.upstreams`, a dot, and the name as the server lists it. An ID has no dot, so the first one always ends it.
  * Everything in MCPack works with that full name. Only the server, and a manifest pin beside its `upstream`, have the
- * server's own. The one place that turns one into the other for a call is `connectClientBackend` (`backend.ts`).
+ * server's own. The one place that turns one into the other for a call is `connectClientBackend` (`backend.ts`). The
+ * operator's own tools beside the servers have no dot, so a name alone says where its tool comes from.
  *
  * @since v2.0 (Phase 21)
  */
 import { hasLoneSurrogate } from './canonical.js';
 import { PERSISTED_LIMITS, RESERVED_TOOLS } from './contracts.js';
-import { hasInvisible } from './display.js';
+import { hasInvisible, jsonForDisplay } from './display.js';
 import { isPrototypeMemberName } from './roles.js';
 
 const q = (value: string): string => JSON.stringify(value);
@@ -28,6 +29,19 @@ export function fullToolName(upstream: string, name: string): string {
 export function serverIdOf(name: string): string | undefined {
   const dot = name.indexOf('.');
   return dot === -1 ? undefined : name.slice(0, dot);
+}
+
+/**
+ * Refuses the first of `names`, an operator's own tools beside tool servers, that has a dot: it would read as a tool of
+ * the server whose ID stands before the dot, and be bound to it and recorded as its.
+ */
+export function assertOwnToolNames(names: Iterable<string>): void {
+  for (const name of names) {
+    if (serverIdOf(name) === undefined) continue;
+    throw new Error(
+      `MCPack: your own tool ${jsonForDisplay(name)} has a dot in its name. In proxy mode only a tool server's tools have one, after the server's ID; rename the tool.`,
+    );
+  }
 }
 
 /**

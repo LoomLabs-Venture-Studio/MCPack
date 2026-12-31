@@ -17,7 +17,7 @@ Every caller record names the rules that decided it, in `rulesFired`, and may ca
 
 ## Rule IDs
 
-Each table gives a family's IDs, the record phases that carry them, and what each means. A word in brackets is the record's `outcome`, where the phase alone doesn't tell it. "With `x`" means the record also names `x`. "A run on approval" is MCPack running a held call after an approver approved it, or after an operator ran a dead letter again; its refusals are final, on a `completed` record (first run) or a `dead_letter` record (run again).
+Each table gives a family's IDs, the record phases that carry them, and what each means. A word in brackets is the record's `outcome`, where the phase alone doesn't tell it. "With `x`" means the record also names `x`. "A run on approval" is MCPack running a held call after an approver approved it, or after an operator ran a dead letter again; its refusals are final, on a `completed` record (first run) or a `dead_letter` record (run again). What is said of a build-mode handler holds for the handler of your own tool in proxy mode too.
 
 ### `raw_scan.*`: the raw-input scan
 
@@ -157,7 +157,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.tool_error` | `uncertain`, `completed` | A run on approval of a tool with side effects returned an error: an error result, a build-mode handler's own throw, or a JSON-RPC error from the wrapped server or upstream. The error is kept for the operator, and the run becomes a dead letter. |
 | `hold.tool_not_available` | `completed`, `dead_letter` (deny) | A run on approval was refused: under the current role mapping, the caller's role no longer sees the tool. With `role.not_visible`. |
 | `hold.uncertain` | `uncertain`, `completed` | A run on approval's outcome is unknown, and it becomes a dead letter. With its cause: `hold.handler_timeout`, `hold.lost_reply`, `hold.copy_died`, `hold.switch` or `hold.tool_error`. On a `completed` record: a tool error after an operator's settlement. |
-| `hold.upstream_changed` | `expired`; `completed`, `dead_letter` (deny) | A held call was still waiting when MCPack started with another `id`, address or credential for its tool server, or for one that its plan names (for a stdio upstream: another command, argument, variable or secret), so it was ended; the agent asks again. On a run on approval or a run-again: refused for the same reason. The record doesn't say what changed. |
+| `hold.upstream_changed` | `expired`; `completed`, `dead_letter` (deny) | A held call was still waiting when MCPack started with another `id`, address or credential for its tool server, or for one that its plan names (for a stdio upstream: another command, argument, variable or secret), or without the tool of your own that it names, so it was ended; the agent asks again. On a run on approval or a run-again: refused for the same reason. The record doesn't say what changed. |
 
 ### `approval.*`: approvers' decisions
 

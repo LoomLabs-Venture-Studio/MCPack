@@ -27,6 +27,27 @@ function isEmptyNonArray(value: unknown): boolean {
   }
 }
 
+/**
+ * `config.tools` as build mode takes it, copied once and checked: at least one tool, each one's shape, no name twice.
+ * Proxy mode reads its own tools with it too (21D).
+ *
+ * @internal
+ * @since v2.0 (Phase 21)
+ */
+export function readConfiguredTools(listed: unknown): BuildToolDefinition[] {
+  if (isEmptyNonArray(listed)) {
+    throw new Error('MCPack: config.tools is empty. Provide at least one tool definition.');
+  }
+  // Each tool's shape, checked on a copy, before its name is used (QA W7-L1, W8-L5).
+  const tools = snapshotToolDefinitions(listed, 'config.tools') as BuildToolDefinition[];
+  if (tools.length === 0) {
+    throw new Error('MCPack: config.tools is empty. Provide at least one tool definition.');
+  }
+  // Refused here, before the build backend would let the last duplicate win.
+  assertUniqueToolNames(tools.map((tool) => tool.name));
+  return tools;
+}
+
 // ─── Entry Point ────────────────────────────────────────────────────────────────
 
 /**
@@ -75,18 +96,8 @@ export async function startBuild(config: MCPackServerConfig, internal: AssembleI
   if (!snapshot.version) {
     throw new Error('MCPack: config.version is required');
   }
-  const listed = snapshot.tools;
-  if (isEmptyNonArray(listed)) {
-    throw new Error('MCPack: config.tools is empty. Provide at least one tool definition.');
-  }
-  // Each tool's shape, checked on a copy, before its name is used (QA W7-L1, W8-L5).
-  const tools = snapshotToolDefinitions(listed, 'config.tools') as BuildToolDefinition[];
-  if (tools.length === 0) {
-    throw new Error('MCPack: config.tools is empty. Provide at least one tool definition.');
-  }
+  const tools = readConfiguredTools(snapshot.tools);
   snapshot.tools = tools;
-  // Refused here, before the build backend would let the last duplicate win.
-  assertUniqueToolNames(tools.map((tool) => tool.name));
 
   const assembled = assemble(snapshot as MCPackConfig, {
     ...internal,

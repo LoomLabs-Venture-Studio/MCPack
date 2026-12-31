@@ -53,7 +53,7 @@ import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider, LoadedKeyRing }
 import type { Digest } from './crypto/digest.js';
 import { normaliseRulebook, policyHash, rulebookUsesSessions } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
-import { fullNameHint, serverIdOf } from './upstream-names.js';
+import { assertOwnToolNames, fullNameHint, fullToolName, isServerId, serverIdOf } from './upstream-names.js';
 import { configFingerprint, upstreamBinding } from './manifest/fingerprint.js';
 import type { EvidenceFingerprint, FingerprintOptions, SecretFileInput, ServerValues, UpstreamBinding } from './manifest/fingerprint.js';
 import {
@@ -448,13 +448,12 @@ export const WRAP_CONFIG_KEYS: readonly string[] = Object.freeze([...CONFIG_KEYS
 
 /**
  * The top-level keys proxy mode accepts: `MCPackConfig`'s, plus `upstreams`
- * (18-18). Name and version come from the upstream, and there is no fallback
- * tool list, so `name`, `version` and `tools` are refused rather than
- * ignored.
+ * (18-18), the operator's own `tools`, and the gate's `name` and `version`,
+ * which a single upstream gives when they are left out (21D).
  *
  * @since v2.0 (Phase 18)
  */
-export const PROXY_CONFIG_KEYS: readonly string[] = Object.freeze([...CONFIG_KEYS, 'upstreams']);
+export const PROXY_CONFIG_KEYS: readonly string[] = Object.freeze([...CONFIG_KEYS, 'upstreams', 'name', 'version', 'tools']);
 
 /**
  * Refuse a top-level key outside `keys` with the text `assemble` gives, so an
@@ -677,9 +676,10 @@ export interface AssembleInput extends AssembleInternals {
   /** The top-level config keys this entry point accepts; default {@link BUILD_CONFIG_KEYS}. */
   readonly configKeys?: readonly string[];
   /**
-   * Proxy mode (18-18): the upstream every tool comes from. Evidence records about its tools name it, and the
+   * Proxy mode (18-18): where the tools come from. Evidence records about a server's tools name it, and the
    * manifest pins them under its ID; its route (command, arguments, variable names) is in the fingerprint (19-06).
-   * Several (21D) are a list, each with its own tools under `listed`; the public entry gives one.
+   * Several (21D) are a list, each with its own tools under `listed`. The operator's own tools are an entry of the
+   * list too: `local`, without a route.
    */
   readonly upstream?: ServerInput | readonly (ServerInput & Required<Pick<AssembleInput, 'listed'>>)[];
   /** Wrap mode (19-06): `'wrap'`, the upstream the manifest pins the wrapped server's tools under. */
@@ -713,7 +713,8 @@ export interface AssembleInput extends AssembleInternals {
  *    `config.keys`;
  * 2. server name and version, a non-empty tool list with unique names, no
  *    reserved names (D-17-08) and no schema declaring a reserved argument,
- *    `plan_handle` or `hold_id` (D-18-17);
+ *    `plan_handle` or `hold_id` (D-18-17); in proxy mode no dot in the name of
+ *    a tool that no server lists (21D);
  * 3. the role snapshot (RR-1 to RR-4), shared by the engine and the gate,
  *    then the rulebook (`config.rulebook` or `manifest.rulebook`) against the
  *    tools and roles (18-06; in enforce mode every tool needs an entry and
@@ -816,11 +817,16 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   assertUniqueToolNames(names);
   assertNoReservedToolNames(names);
   assertNoReservedArguments(input.toolDefinitions);
+  // Proxy mode's sources, one entry for each ID, the operator's own tools under `local`; none in build and wrap mode.
+  const servers = serversOf(input);
+  // Beside tool servers, a tool that none of them lists is the operator's own, whatever its name looks like (21D).
+  if (Array.isArray(input.upstream) && servers.some(({ id }) => isServerId(id))) {
+    const ofServers = new Set(servers.flatMap(({ id, listed }) => (isServerId(id) ? listed.map((tool) => fullToolName(id, tool.name)) : [])));
+    assertOwnToolNames(names.filter((name) => !ofServers.has(name)));
+  }
 
   // The engine's members are read once, here; everything after uses the copy.
   const riskEngine = readRiskEngine(config.riskEngine);
-  // Proxy mode's servers, one entry for each ID; none in build and wrap mode.
-  const servers = serversOf(input);
   // One role snapshot, given to both the engine and the gate.
   const roles = snapshotRoleConfig(config.roles, names, { mode: ADMISSION_MODE, allowAll: config.allowAll === true });
   const rulebook =
@@ -901,7 +907,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   // One store for the gate and the hold-event duty, which reads the outbox the gate writes (18-15).
   const baseStore = input.store ?? journalStore ?? createMemoryStateStore();
   // Proxy and wrap mode (18-18; D-19-39): every evidence record about one of the upstream's tools names the upstream.
-  // Proxy mode: the ID in the tool's name; wrap mode: 'wrap' (D-19-39); build mode: none, though the manifest pins 'local'.
+  // Proxy mode: the ID in the tool's name, none for an own tool; wrap mode: 'wrap' (D-19-39); build mode: none, though the manifest pins 'local'.
   const toolNames: ReadonlySet<string> = new Set(names);
   const upstreamOf = servers.length > 0 ? serverIdOf : (): string | undefined => input.toolUpstream;
   const store =
@@ -2364,13 +2370,13 @@ export function legacyPassLine(report: LegacyReport): string {
 }
 
 /**
- * The operator line when a start ended holds or plans made for another tool server or credential (21B draft §5.5, §7.6)
+ * The operator line when a start ended holds or plans made for another tool server or credential, or for an own tool that is gone (21B draft §5.5, §7.6)
  * **[DOCUMENTED]**: counts only, never what changed.
  *
  * @since v2.0 (Phase 21)
  */
 export function upstreamChangedLine(ended: EndedCounts): string {
-  return `MCPack: ended ${endedCounts(ended)}: a tool server's ID, address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.`;
+  return `MCPack: ended ${endedCounts(ended)}: a tool server's ID, address or credential changed, or a tool of your own is gone (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.`;
 }
 
 /**

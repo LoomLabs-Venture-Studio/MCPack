@@ -75,7 +75,7 @@ MCPack: manifest.deployment.generation must be a positive integer, raised with e
 
 The manifest hash is `sha384:` followed by the lowercase hex SHA-384 of the file's canonical JSON (keys sorted, no whitespace). Reformatting the file or reordering its keys doesn't change it; changing any value does, including the order of `tools`.
 
-The **policy hash** that plans, holds and evidence records carry stays the hash of the rulebook alone, so editing the tool list or the generation doesn't invalidate open plans. **Changing the tool server does:** in proxy mode, waiting approvals and open plans are bound to the upstream's command, arguments, variables and secrets, and end at the first start with another one ([proxy mode](proxy.md#when-the-tool-server-or-its-credential-changes)). Like every digest in MCPack it is `sha384:` and 96 lowercase hex digits; a deployment with a risk engine and no rulebook uses the hash of `null`.
+The **policy hash** that plans, holds and evidence records carry stays the hash of the rulebook alone, so editing the tool list or the generation doesn't invalidate open plans. **Changing the tool server does:** in proxy mode, waiting approvals and open plans are bound to the `id`, command, arguments, variables and secrets of the tool servers whose tools they name, and end at the first start with another one ([proxy mode](proxy.md#when-the-tool-server-or-its-credential-changes)). Like every digest in MCPack it is `sha384:` and 96 lowercase hex digits; a deployment with a risk engine and no rulebook uses the hash of `null`.
 
 ## Tool pins
 
@@ -85,7 +85,8 @@ Each entry pins one tool by name and by where it comes from:
 |---|---|---|
 | Build | `"local"` | `config.tools` |
 | Wrap | `"wrap"` | the wrapped server's `tools/list` at startup |
-| Proxy | the upstream's `id` | the upstream's `tools/list` at startup |
+| Proxy | the upstream's `id`, for each tool server | that upstream's `tools/list` at startup |
+| Proxy, your own tools beside the servers | `"local"` | `config.tools` |
 
 - `name` is the tool's name **as its server lists it**. In proxy mode the rulebook, the roles and everything else use the full name, `<upstream>.<name>` ([tool names](proxy.md#tool-names)): the pin `refund_payment` under `payments` is the tool `payments.refund_payment`. Under `local` and `wrap` the two are the same. `mcpack manifest check` compares the rulebook with the pins by full name.
 - `inputSchema` is the `sha384` of the canonical JSON of the tool's input schema **as its server declares it**, before MCPack adds `plan_handle` to the schema it shows agents. A tool without a schema pins the digest of `null`.
@@ -95,7 +96,7 @@ You don't compute these by hand. Generate them (below), or let the gate print th
 
 ### Generating the pins
 
-**Proxy mode: `mcpack manifest pins`.** Give it the upstream's ID and, after `--`, the command your `config.upstreams[0]` runs:
+**Proxy mode: `mcpack manifest pins`.** Run it once for each tool server, and put all the entries in one `tools` list, with those of your own tools (under `local`, from `manifestToolPins`, below). Give it the upstream's ID and, after `--`, the command that its entry in `config.upstreams` runs:
 
 ```
 $ mcpack manifest pins --upstream payments --env PAYMENTS_TOKEN -- node /srv/payments/server.js
@@ -135,12 +136,12 @@ It reads the URL, the headers and the files by the same rules as the gate, conne
 
 `--url` can't be combined with `--tools`, `--env` or a command after `--`. A bad URL, header or option is a usage error (exit 2): it names the option and its number, never what you typed, and nothing is read or sent. A file that can't be read is refused with its path. Other refusals are startup's (in [proxy mode](proxy.md#a-remote-tool-server)) without the `MCPack: ` prefix, and never have the server's words. A server without tools prints `[]` and exits 0, but a gate refuses to start on it.
 
-**Build and wrap mode: `manifestToolPins`.** The tools are in your code, so compute their pins there:
+**Build and wrap mode, and your own tools in proxy mode: `manifestToolPins`.** The tools are in your code, so compute their pins there:
 
 ```ts
 import { manifestToolPins } from '@llvs/mcpack';
 
-// Build mode: each configured tool's inputSchema, as you pass it to createMCPackServer.
+// Your own tools: each one's inputSchema, as you pass it to createMCPackServer or createMCPackProxy.
 const pins = manifestToolPins(tools, 'local');
 
 // Wrap mode: the wrapped server's tools/list, gathered over every page (the SDK client
@@ -153,7 +154,7 @@ console.log(JSON.stringify(pins, null, 2));
 
 It is the computation startup uses, with the schema as the server declares it (JSON Schema, not a zod definition); the result is sorted by name and frozen, and other members of a tool are ignored. `mcpack manifest pins --tools <file> --upstream <local|wrap|id>` does the same for a JSON array of tools saved from `tools/list` (`{ name, description?, inputSchema? }`).
 
-Both refuse a list a deployment couldn't start with, naming the tool by its position (`tools[3]`), never by its value: a name that is empty, over 128 bytes in UTF-8 (a server's with its ID and the dot in front), holds a lone surrogate or a `*`, is an `Object.prototype` member name (such as `constructor`), or is listed twice; under `local` and `wrap`, one of `search_tools`, `declare_intent` and `call_tool`; under a server's ID, one with an invisible, control or BiDi character; a description that isn't a string; a schema that isn't an object, isn't JSON (NaN or an infinity included) or holds a lone surrogate. `manifestToolPins` throws `MCPack: tools[3].name …`.
+Both refuse a list a deployment couldn't start with, naming the tool by its position (`tools[3]`), never by its value: a name that is empty, over 128 bytes in UTF-8 (a server's with its ID and the dot in front), holds a lone surrogate or a `*`, is an `Object.prototype` member name (such as `constructor`), or is listed twice; under `local` and `wrap`, one of `search_tools`, `declare_intent` and `call_tool`; under a server's ID, one with an invisible, control or BiDi character; a description that isn't a string; a schema that isn't an object, isn't JSON (NaN or an infinity included) or holds a lone surrogate. `manifestToolPins` throws `MCPack: tools[3].name …`. A name with a dot is accepted for a pin under `local`, but a proxy gate refuses to start with such a tool of your own.
 
 **Exit codes** of `manifest pins`:
 

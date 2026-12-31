@@ -273,45 +273,45 @@ describe('PX-1: one stdio upstream works end to end', () => {
     await expectGone(pid);
   }, SPAWN_TIMEOUT);
 
-  it('PX-1: name, version and tools are refused like any unknown key, before anything is started', async () => {
-    for (const key of ['name', 'version', 'tools'] as const) {
+  it('PX-1: an unknown key is refused before anything is started; one server alone may be given a name and a version, both or neither (21D)', async () => {
+    const refused = async (extra: object, text: string): Promise<void> => {
       const up = upstream();
-      await expect(createMCPackProxy({ ...config(up), [key]: key === 'tools' ? [] : 'x' } as MCPackProxyConfig)).rejects.toThrow(
-        `MCPack: config has the unknown key "${key}"`,
-      );
+      await expect(createMCPackProxy({ ...config(up), ...extra } as MCPackProxyConfig)).rejects.toThrow(text);
       expect(existsSync(up.log)).toBe(false);
+    };
+    await refused({ upstream: [] }, 'MCPack: config has the unknown key "upstream"');
+    for (const [extra, key] of [[{ name: 'team' }, 'version'], [{ version: '1' }, 'name'], [{ name: '', version: '1' }, 'name'], [{ name: 'team', version: 1 }, 'version']] as const) {
+      await refused(extra, `MCPack: config.${key} is required, a non-empty string: config.name and config.version go together.`);
     }
+    const named = await connect(await proxy({ ...config(upstream()), name: 'team-tools', version: '3.0.0' }));
+    expect(named.client.getServerVersion()).toMatchObject({ name: 'team-tools', version: '3.0.0' });
   }, SPAWN_TIMEOUT);
-
-  it('PX-1: the proxy key set is MCPackConfig\'s keys plus upstreams', () => {
-    expect(PROXY_CONFIG_KEYS).toContain('upstreams');
-    expect(PROXY_CONFIG_KEYS).not.toContain('tools');
-    expect(PROXY_CONFIG_KEYS).not.toContain('name');
-    expect(Object.isFrozen(PROXY_CONFIG_KEYS)).toBe(true);
-  });
 });
 
 // ─── PX-2 ──────────────────────────────────────────────────────────────────────
 
-describe('PX-2: exactly one upstream', () => {
-  it('PX-2: a second upstream is refused with the v2.x message, and so is an empty array; nothing is started', async () => {
+describe('PX-2: 1 to 64 upstreams', () => {
+  it('PX-2: none and 65 are refused, none with where to go instead, and so are two without a name; nothing is started (21D)', async () => {
     const one = upstream();
     const two = upstream({ id: 'second' });
     await expect(createMCPackProxy({ allowAll: true, upstreams: [one.config, two.config] })).rejects.toThrow(
-      'MCPack: config.upstreams must hold exactly one upstream, but it holds 2; several upstreams arrive in v2.x.',
+      'MCPack: config.name is required, a non-empty string: with several tool servers, or tools of your own, the gate needs a name and a version.',
     );
     await expect(createMCPackProxy({ allowAll: true, upstreams: [] })).rejects.toThrow(
-      'MCPack: config.upstreams must hold exactly one upstream, but it is empty; several upstreams arrive in v2.x.',
+      'MCPack: config.upstreams must hold 1 to 64 upstreams, but it is empty. For your own tools alone, use createMCPackServer.',
+    );
+    await expect(createMCPackProxy({ allowAll: true, upstreams: Array.from({ length: 65 }, () => one.config) })).rejects.toThrow(
+      'MCPack: config.upstreams must hold 1 to 64 upstreams, but it holds 65.',
     );
     expect(existsSync(one.log) || existsSync(two.log)).toBe(false);
   });
 
   it('PX-2: a missing or non-array upstreams is refused', async () => {
     await expect(createMCPackProxy({ allowAll: true } as MCPackProxyConfig)).rejects.toThrow(
-      "MCPack: proxy mode needs config.upstreams, holding exactly one upstream: [{ id, transport: 'stdio', command }].",
+      "MCPack: proxy mode needs config.upstreams, holding 1 to 64 upstreams: [{ id, transport: 'stdio', command }]. For your own tools alone, use createMCPackServer.",
     );
     await expect(createMCPackProxy({ allowAll: true, upstreams: upstream().config } as unknown as MCPackProxyConfig)).rejects.toThrow(
-      'MCPack: config.upstreams must be an array holding exactly one upstream, but it is an object.',
+      'MCPack: config.upstreams must be an array holding 1 to 64 upstreams, but it is an object.',
     );
   });
 });

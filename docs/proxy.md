@@ -1,16 +1,16 @@
 # Proxy mode (v2.0)
 
-Proxy mode puts MCPack in front of an MCP server you start as a command, or one you reach by URL (a [remote tool server](#a-remote-tool-server)): a server written in another language, one you installed from a registry, or any server you don't want to change. A command MCPack starts as a child process, speaking MCP with it over its stdin and stdout; it lists the tools once at startup, and serves them to your agents through the same gate as build and wrap mode: verified callers, roles, `search_tools`, `call_tool` and, with a rulebook, plans and holds.
+Proxy mode puts MCPack in front of MCP servers you start as a command, or reach by URL ([remote tool servers](#a-remote-tool-server)): a server written in another language, one you installed from a registry, or any server you don't want to change. One gate takes up to 64 of them, and [your own tools](#several-tool-servers-and-your-own-tools) beside them. A command MCPack starts as a child process, speaking MCP with it over its stdin and stdout; it lists the tools once at startup, and serves them to your agents through the same gate as build and wrap mode: verified callers, roles, `search_tools`, `call_tool` and, with a rulebook, plans and holds.
 
 | Mode | Entry point | Your tools come from |
 |---|---|---|
 | Build | `createMCPackServer(config)` | Handlers you write in `config.tools` |
 | Wrap | `mcpack(server, config)` | An SDK 2.x `Server` or `McpServer` in your own process |
-| Proxy | `createMCPackProxy(config)` | A server MCPack starts as a command, or one at a URL (`config.upstreams`) |
+| Proxy | `createMCPackProxy(config)` | 1 to 64 servers that MCPack starts as a command or reaches by URL (`config.upstreams`), and handlers you write (`config.tools`) |
 
 Wrap and proxy mode serve only the server's **tools**. Its resources, prompts, completions, logging and instructions are not passed on to your agents. When the server declares any of them (or sends instructions), MCPack says so once at startup, in one line on stderr that names them and repeats nothing the server wrote, for example `MCPack: upstream "tracker" also offers resources and instructions; MCPack serves only its tools.` (`the wrapped server` in wrap mode). No line means it declares none of these.
 
-> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). Proxy mode serves exactly one upstream in this release. A rulebook or a risk engine needs a manifest and a journal (see [With a rulebook](#with-a-rulebook)).
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). A rulebook or a risk engine needs a manifest and a journal (see [With a rulebook](#with-a-rulebook)).
 
 ## Configuration
 
@@ -38,7 +38,8 @@ await serveStdio();
 ```
 
 - Every other `MCPackConfig` key works as in build and wrap mode: `roles`, `allowAll`, `defaultRole`, `identity`, `roleMapping`, `stdio`, `keys`, `manifest`, `journal`, `evidence`, `riskEngine`, `holdEvents` and the rest.
-- `name`, `version` and `tools` are refused: the server's name and version come from the upstream's `initialize`, and its tools from its `tools/list`. There is no fallback tool list.
+- `name` and `version` are what the gate calls itself. With one server and no tools of your own you can leave out both: the gate then has the name and version of that server.
+- `tools` are your own tools, and optional ([below](#several-tool-servers-and-your-own-tools)). A server's tools come from its `tools/list`. There is no fallback list.
 - It returns what the other modes return: `{ handle, serveStdio, createHttpListener, createApproverListener }`.
 
 | Entry key | What it is |
@@ -64,6 +65,110 @@ await serveStdio();
 - **A rulebook that has the name without the ID** refuses the start, and the refusal says which name to write. **A role isn't checked that way:** a role that lists `create_issue` starts and simply doesn't get the tool.
 - **Which names a server's tools may have.** At most 128 bytes in UTF-8 with the ID and the dot in front; no `*`; no invisible, control or BiDi character, and no space but the ordinary one; no lone surrogate; not the name of an `Object.prototype` member, such as `constructor`. One tool that breaks this refuses the start, and `mcpack manifest pins` refuses the same names. `search_tools`, `declare_intent` and `call_tool` are fine: with the ID in front they collide with nothing.
 - **Search** splits a name at its dots, so an agent finds a tool by its server's ID too. If several tools do similar things, tell the agent to name the server.
+
+## Several tool servers, and your own tools
+
+One gate can stand in front of all your tools. Your agents have one place to search and call. One rulebook, one list of approvals and one record cover everything, so a rule can say: after an agent has read customer data in one server, sending mail through another needs a person's OK.
+
+```js
+import { createMCPackProxy } from '@llvs/mcpack';
+
+const { serveStdio } = await createMCPackProxy({
+  name: 'team-tools',   // what the gate calls itself; needed as soon as there is more than one source
+  version: '1.0.0',
+  upstreams: [
+    { id: 'files', transport: 'stdio', command: '/opt/files/server', env: ['FILES_ROOT'] },
+    {
+      id: 'billing',
+      transport: 'http',
+      url: 'https://mcp.example.com/mcp',
+      secretHeaders: { Authorization: { scheme: 'Bearer', file: '/home/me/.config/mcpack/billing-token' } },
+    },
+  ],
+  tools: [{
+    name: 'note',
+    description: 'Keep a note for the team',
+    inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+    handler: async ({ text }, { principal }) => `Noted for ${principal.subject}: ${text}`,
+  }],
+  roles: {
+    agent: { tools: ['files.read', 'billing.lookup_invoice', 'note'] },
+    admin: '*',         // every tool of every server, and every tool of your own
+  },
+  defaultRole: 'agent',
+});
+
+await serveStdio();
+```
+
+- **`upstreams`** holds 1 to 64 servers, local and remote ones in any order, each with an `id` of its own. For your own tools alone, use `createMCPackServer`.
+- **`tools`** are your own, written as for `createMCPackServer`. Their names have **no dot**: a dot refuses the start. So a name alone says where a tool comes from.
+- **`'*'` in a role** means every tool of every server and every tool of your own. It grows with each one you add. To give a role less, list the names.
+- **Two accounts on one server** are two entries with the same address, for example `github-work` and `github-home`. Each has its own credential and its own approvals.
+- **The start.** MCPack checks the configuration and your own tools, reads every credential file, and then starts all servers at the same time. If one can't be used, the gate doesn't start: it stops the others, and names every server that failed and why.
+- **Search.** If several servers do similar things, tell your agents to name the server when they search: `billing refund` puts that server's tool first.
+
+**Your own tools follow the rules of build mode, the servers' tools those of proxy mode,** side by side in one gate:
+
+| | Your own tool | A server's tool |
+|---|---|---|
+| Runs | In the gate's process, trusted like the gate | In the server |
+| Is given | The arguments and [the handler's context](contracts.md#45-the-callers-_meta-public-stable): who calls, the role, `signal`, `meta`, `reportProgress` | The arguments and `_meta`, never who calls |
+| A call without `arguments`, in watch mode | Gets `{}` | Gets none either |
+| An answer after its handler timeout | Still counts | Is dropped; the call stays uncertain |
+| Counts as an answer | What the handler returns, and any error it throws but the gate's own abort (`signal.reason`) | What the server sends, its errors included. A lost connection or a cancelled call is no answer. |
+| In evidence, `upstream` | Absent | The server's `id` |
+| Its pin in the manifest | Under `local` | Under the server's `id` |
+
+**A handler of your own that computes without a pause stops the whole gate.** A server's call can then pass its handler timeout and stay uncertain, though the server answered. Put long computing in a worker, or in a server of its own.
+
+### What ends waiting approvals and plans
+
+**Decide everything that waits before you add a server, also when you go from one server to two.** This surprises people: the approvals you have don't name the new server, and still nobody can use them. Every new tool needs an entry in the rulebook, so the rulebook changes, and nothing that was made under the old one can be used while the new one is in force. An approval that somebody tries to give then is refused for good, and the agent has to ask again.
+
+Otherwise, an approval or a plan belongs to the tool servers of the tools it names:
+
+| You | What waits |
+|---|---|
+| change one server's password, address or command | What names that server ends, at the next start. That includes a plan over several servers, with the calls that wait under it. The rest stays. |
+| add a server, or a tool of your own | Nothing ends, but **with a rulebook nothing that waits can be used while the rulebook is different** (above). |
+| remove or rename a server | What names that server ends. With a rulebook, it has changed too, so the rest can't be used either. |
+| remove a tool of your own | What names that tool ends at the next start. With a rulebook, the rest can't be used while the rulebook is different. |
+| go back to the same rulebook | What still waits can be used again, until it expires. A call that somebody tried to approve in the meantime can't: that approval was refused for good. |
+| change your own code or its account | **Nothing ends:** MCPack can't see which account your code uses. Deny what waits for that tool yourself. |
+
+So decide what is waiting before any change to the list of servers, and settle dead letters before you remove a server or a tool of your own. The start says how many approvals and plans it ended, and how many can't be used while this rulebook is in force. Never give the `id` of an old server to another one: whoever settles the new server's calls could read the old one's. With a journal, each of these changes needs a higher `deployment.generation`.
+
+### When one server stops or breaks
+
+- **It stops while the gate runs:** only its own tools stop. The other servers and your own tools go on. A server that MCPack started comes back only when you restart the gate ([no restart](#no-restart)); a remote one is used again once it can be reached.
+- **It is down when the gate starts:** the gate doesn't start, and says which one it was.
+- **It gives answers that can't be checked,** if you use a [detector](sessions.md): the person's whole session is marked for up to 48 hours, and a rule on `unscreened` then acts on every server's tools. Put `unscreened` in `hold.when` rather than in `denyIf`, so that a person can still let a call through.
+- **Memory.** One message may have up to 10 MiB, and nothing limits the sum. In a test, 19 answers of 9.5 MiB at the same time took the gate to 1,080 MiB. More servers make that more likely, so give the gate room.
+
+### What one server can learn about another
+
+1. **As long as no server that MCPack starts is hostile,** a server learns no other server's credential from MCPack: each credential goes only to its own server.
+2. A server that MCPack starts gets only `PATH`, the variables you name and its own secrets. That protects against accidents, not against a hostile server.
+3. MCPack promises nothing more about a server it starts: it [runs as the gate's own user](#how-the-upstream-runs). Give one that you don't trust like the gate [its own user](enforce-mode.md#the-tool-server-as-its-own-user), or use its HTTPS address.
+
+### With a rulebook, and in enforce mode
+
+- **The rulebook and the roles** use the full names: `files.read`, `billing.lookup_invoice`, `note`. This rulebook part holds a mail once the person's agents have read an invoice, though the two tools are in different places:
+
+  ```js
+  tools: {
+    'billing.lookup_invoice': { needsPlan: false, sideEffects: 'none', dataClasses: ['customer'] },
+    send_mail: {
+      needsPlan: false,
+      effect: 'sends an email',
+      hold: { approverRole: 'finance', when: [{ id: 'after_customer_data', session: 'reached', dataClass: 'customer' }] },
+    },
+  }
+  ```
+
+- **The manifest** pins every tool of every source in one `tools` list: run [`mcpack manifest pins`](manifest.md#generating-the-pins) once for each server, and `manifestToolPins(tools, 'local')` for your own.
+- **`config.enforce`:** `upstreamCode` names the code of every server that MCPack starts, and one `stdioServersTrustedAsGate: true` confirms them all. Each remote server has its own login test. Your own tools are the gate's code, which the launcher check covers.
 
 ## An upstream's credentials: `secretFiles`
 
@@ -103,11 +208,11 @@ In both modes the start is [on the record](evidence.md#who-confirmed-what) when 
 
 - **No shell.** The command starts with `shell: false`, so quoting, globs, `$VARS` and `&&` mean nothing.
 - **stderr is inherited.** The upstream's logs appear wherever MCPack's stderr goes; its stdout carries only MCP. There is no option to change this in this release.
-- **Startup.** MCPack runs the 2025-era `initialize` handshake (no protocol probe first, so servers that exit on an unexpected first request still start), then reads the tool list page by page and freezes it. A list whose pages repeat a cursor, that names one tool twice (also on a later page), or that goes past 1,000 pages, refuses the start. Tools the upstream adds later are refused, and `notifications/tools/list_changed` is ignored, as in wrap mode. An upstream that serves only protocol 2026-07-28 is refused at the handshake. An upstream that never answers `initialize` holds startup for up to 60 s (the SDK's request timeout).
+- **Startup.** With several servers, all start at the same time. MCPack runs the 2025-era `initialize` handshake (no protocol probe first, so servers that exit on an unexpected first request still start), then reads the tool list page by page and freezes it. A list whose pages repeat a cursor, that names one tool twice (also on a later page), or that goes past 1,000 pages, refuses the start. Tools the upstream adds later are refused, and `notifications/tools/list_changed` is ignored, as in wrap mode. An upstream that serves only protocol 2026-07-28 is refused at the handshake. An upstream that never answers `initialize` holds startup for up to 60 s (the SDK's request timeout).
 - **Calls.** The upstream receives the gate's copy of the arguments (the validated canonical form for a tool with a rulebook entry in enforce mode; the arguments as sent in [watch mode](watch-mode.md#what-a-watch-call-forwards)) and never the caller's token. Its `_meta` is the caller's by rule: in enforce mode only a valid `traceparent` and `tracestate` and the keys the tool's rulebook entry allow-lists, in watch mode the caller's keys as sent ([the rules](watch-mode.md#_meta-in-watch)); MCPack's own keys are always stripped from the caller's. Runs MCPack starts itself carry only `mcpack/idempotency-key` and `mcpack/execution-id`.
 - **A handler timeout.** When a call passes its tool's `handlerTimeoutMs`, MCPack cancels the request upstream (`notifications/cancelled`) and ignores any answer that comes after the cancellation, as in wrap mode. The call's outcome stays unknown: it is recorded as uncertain, and a run on approval becomes a dead letter with error class `handler_timeout`, for an operator to settle. A caller's cancellation is passed on the same way: a call cancelled before the upstream answered is recorded as uncertain too (`quota.uncertain_error`), never as completed.
 - **Messages** are newline-delimited JSON-RPC of at most 10 MiB each. A longer one stops the upstream. A line that isn't JSON-RPC is skipped.
-- **Stopping.** A refusal after the upstream started stops it before `createMCPackProxy` rejects. `handle.destroy()` stops it too, as the last step of its shutdown ([Stopping a copy](journal.md#stopping-a-copy)): its stdin is closed, then `SIGTERM` after 2 s, then `SIGKILL` after 2 s more, so the shutdown can take up to `timeoutMs` + 4 s. Only the upstream's own process is signalled: an upstream started through a wrapper that forks (a shell script, some launchers) can leave its child running. Start the server's real program directly.
+- **Stopping.** A refusal after the upstream started stops it before `createMCPackProxy` rejects. `handle.destroy()` stops it too, as the last step of its shutdown ([Stopping a copy](journal.md#stopping-a-copy)): its stdin is closed, then `SIGTERM` after 2 s, then `SIGKILL` after 2 s more, so the shutdown can take up to `timeoutMs` + 4 s, whatever the number of servers. Only the upstream's own process is signalled: an upstream started through a wrapper that forks (a shell script, some launchers) can leave its child running. Start the server's real program directly.
 
 ## No restart
 
@@ -132,7 +237,7 @@ MCPack: upstream "tracker" exited; its 12 tools are answered as not sent until a
 Waiting approvals and open plans are bound to the upstream they were made for. At the first start with another **`id`, command, argument, `cwd`, listed variable (its name or its value, and `PATH`) or secret value**, MCPack ends them before it serves anything, and says how many:
 
 ```
-MCPack: ended 2 call holds, 1 plan: a tool server's ID, address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.
+MCPack: ended 2 call holds, 1 plan: a tool server's ID, address or credential changed, or a tool of your own is gone (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.
 ```
 
 - **What ends nothing:** an unchanged restart, a secret file at another path with the same content, a trailing line break added to one or removed.
@@ -327,9 +432,15 @@ Checked before anything is started:
 
 | Case | Refusal |
 |---|---|
-| No `upstreams` | `MCPack: proxy mode needs config.upstreams, holding exactly one upstream: [{ id, transport: 'stdio', command }].` |
-| Not an array | `MCPack: config.upstreams must be an array holding exactly one upstream, but it is …` |
-| None, or more than one | `MCPack: config.upstreams must hold exactly one upstream, but it is empty; several upstreams arrive in v2.x.` (or `holds N`) |
+| No `upstreams` | `MCPack: proxy mode needs config.upstreams, holding 1 to 64 upstreams: [{ id, transport: 'stdio', command }]. For your own tools alone, use createMCPackServer.` |
+| Not an array | `MCPack: config.upstreams must be an array holding 1 to 64 upstreams, but it is …` |
+| None | `MCPack: config.upstreams must hold 1 to 64 upstreams, but it is empty. For your own tools alone, use createMCPackServer.` |
+| Too many | `MCPack: config.upstreams must hold 1 to 64 upstreams, but it holds 65.` |
+| One `id` twice | `MCPack: config.upstreams[2].id is "…", which config.upstreams[0] has already: each tool server needs an ID of its own.` |
+| No `name` or `version` with several servers, or with `tools` | `MCPack: config.name is required, a non-empty string: with several tool servers, or tools of your own, the gate needs a name and a version.` (or `config.version`) |
+| Only one of the two, with one server | `MCPack: config.version is required, a non-empty string: config.name and config.version go together.` (or `config.name`) |
+| Your own tool has a dot in its name | `MCPack: your own tool "…" has a dot in its name. In proxy mode only a tool server's tools have one, after the server's ID; rename the tool.` |
+| Your own tools are wrong otherwise | Build mode's texts: `config.tools is empty`, a name twice, a reserved name or argument, no handler function. |
 | Another transport | `MCPack: config.upstreams[0].transport must be 'stdio' or 'http', but it is …` |
 | An unknown entry key | `MCPack: config.upstreams[0] has the unknown key "…"; it accepts "id", "transport", "command", "args", "env", "cwd", "secretFiles".` |
 | A bad `id` | `MCPack: config.upstreams[0].id must be a lowercase letter followed by up to 63 lowercase letters, digits, "-" or "_".` |
@@ -339,7 +450,7 @@ Checked before anything is started:
 | A bad `args` entry | `MCPack: config.upstreams[0].args[…] must be a string without NUL characters.` |
 | A bad `env` entry | `MCPack: config.upstreams[0].env[…] is not a variable name: names match [A-Z_][A-Z0-9_]*. List the names of variables to copy from MCPack's environment, never their values.` |
 | A bad `cwd` | `MCPack: config.upstreams[0].cwd must be a non-empty string without NUL characters when given.` |
-| `name`, `version`, `tools` or another unknown key | `MCPack: config has the unknown key "…"; it accepts …` |
+| An unknown key | `MCPack: config has the unknown key "…"; it accepts …` |
 
 After the upstream started (it is stopped before the promise rejects):
 
@@ -355,8 +466,8 @@ After the upstream started (it is stopped before the promise rejects):
 
 ## Not in this release
 
-- Several upstreams behind one MCPack (planned for v2.x).
+- Starting without a tool server that is down, and restarting one server by itself.
 - For a remote server: sign-in with a consent screen (OAuth), certificate pinning and a proxy.
-- Restarting an upstream that exits; signalling its whole process group.
+- Signalling an upstream's whole process group.
 - An explicit startup timeout, an option to separate the upstream's stderr, and upstreams that serve only protocol 2026-07-28.
-- An upstream's answer after a handler timeout: a wrap or proxy call past its tool's handler timeout stays uncertain for an operator to settle, because the SDK cancels the request and drops any late answer.
+- An upstream's answer after a handler timeout: a wrap or proxy call past its tool's handler timeout stays uncertain for an operator to settle, because the SDK cancels the request and drops any late answer. Your own tool's late answer counts.

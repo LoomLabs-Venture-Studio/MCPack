@@ -558,7 +558,7 @@ export type CallerEvidenceRecord = EvidenceBase & {
   readonly planId: string | null;
   readonly holdId: string | null;
   readonly engine?: { readonly name: string; readonly version: string };
-  /** Proxy mode: the upstream's configured ID; wrap mode: `'wrap'`; absent in build mode, and on records about no upstream tool (a plan's `declare_intent`, a hashed name). Added when the record is committed. */
+  /** Proxy mode: the upstream's configured ID; wrap mode: `'wrap'`; absent in build mode, for an operator's own tool, for a server that is no longer configured or for a tool its server no longer lists, and on records about no upstream tool (a plan's `declare_intent`, a hashed name). Added when the record is committed. */
   readonly upstream?: string;
   /** The facts the evidence profile discloses: null under `'minimal'`; the rulebook's declared facts under `'facts'` and `'raw'`, or null on a record with none to give (a refusal before the arguments parsed, a plan). */
   readonly facts: Facts | null;

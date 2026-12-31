@@ -14,10 +14,12 @@
  * - `--tools=<n>`: how many more tools it lists.
  *
  * Its tool `work` answers `<--name> did <n>` after `ms`, and reports progress `n` first when asked to; `crash` exits;
- * `flood` answers with more than the 10 MiB that one message may have.
+ * `flood` answers with more than the 10 MiB that one message may have. The log has the arguments and the `_meta` of a call.
+ * With `how`, `work` answers something else: `refuse` (a JSON-RPC error), `bad` (a result that isn't valid), or `wait`:
+ * `late answer`, once the file `<--log>.go` is there, also after a cancellation; the log then says `answered`.
  */
 import { spawn } from 'node:child_process';
-import { appendFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const option = (name) => process.argv.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
@@ -25,7 +27,7 @@ const flag = (name) => process.argv.includes(`--${name}`);
 const log = (entry) => appendFileSync(option('log'), `${JSON.stringify(entry)}\n`);
 const send = (message, then) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`, then);
 const [fail, barrier] = [option('fail'), option('barrier')];
-const inputSchema = { type: 'object', properties: { n: { type: 'integer' }, ms: { type: 'integer' } } };
+const inputSchema = { type: 'object', properties: { n: { type: 'integer' }, ms: { type: 'integer' }, how: { type: 'string' } } };
 const TOOLS = ['work', 'crash', 'flood', ...Array.from({ length: Number(option('tools') ?? 0) }, (_, i) => `make_thing_${i}`)].map((name) => ({ name, description: `${name} of ${option('name')}`, inputSchema }));
 
 function initialize(id, { protocolVersion }) {
@@ -47,13 +49,22 @@ function list(id, cursor) {
   send({ id, result: { tools, ...(paged ? { nextCursor: 'p2' } : {}) } }, fail === 'leave' ? () => process.exit(0) : undefined);
 }
 
-function call(id, { name, arguments: { n, ms = 0 } = {}, _meta }) {
-  log({ event: 'call', name, n });
+function call(id, { name, arguments: args, _meta }) {
+  const { n, ms = 0, how } = args ?? {};
+  log({ event: 'call', name, n, args, meta: _meta });
   if (name === 'crash') process.exit(5);
   if (name === 'flood') return send({ id, result: { content: [{ type: 'text', text: 'x'.repeat(11 * 1024 * 1024) }] } });
   const { progressToken } = _meta ?? {};
   if (progressToken !== undefined) send({ method: 'notifications/progress', params: { progressToken, progress: n } });
-  setTimeout(() => send({ id, result: { content: [{ type: 'text', text: `${option('name')} did ${n}` }] } }), ms);
+  const text = (words) => ({ id, result: { content: [{ type: 'text', text: words }] } });
+  if (how === 'refuse') return send({ id, error: { code: -32_000, message: 'no funds' } });
+  if (how === 'bad') return send({ id, result: { content: [{ type: 'nonsense' }] } });
+  if (how !== 'wait') return void setTimeout(() => send(text(`${option('name')} did ${n}`)), ms);
+  const waiting = setInterval(() => {
+    if (!existsSync(`${option('log')}.go`)) return;
+    clearInterval(waiting);
+    send(text('late answer'), () => log({ event: 'answered', n }));
+  }, 10);
 }
 
 log({ event: 'start', pid: process.pid, env: process.env });

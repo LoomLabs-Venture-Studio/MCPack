@@ -1,8 +1,9 @@
 /**
  * What stands behind a proxy gate (Phase 21D): one or more tool sources, started, called and stopped as one. A source is
- * a tool server that MCPack starts itself or one it reaches by URL (`proxy.ts` makes both); an operator's own tools are to
- * be the third kind. This seam is MCPack's own and isn't exported: a source's code runs in the gate and is trusted with
- * everything the gate has.
+ * a tool server that MCPack starts itself, one it reaches by URL, or the operator's own tools (`proxy.ts` makes all
+ * three). Each tool follows the rules of its source, not of the gate: what a call is given, what counts as an answer and
+ * what a failure says are the source's `backend`'s. This seam is MCPack's own and isn't exported: a source's code runs in
+ * the gate and is trusted with everything the gate has.
  *
  * @since v2.0 (Phase 21)
  */
@@ -11,7 +12,7 @@ import type { ClientBackend, ToolBackend } from './backend.js';
 import type { UpstreamMetrics } from './http-monitor.js';
 import type { ServerInput } from './serve.js';
 
-/** A configured source. `read`, `start` and `clear` are each called once at most, in that order. */
+/** A configured tool server. `read`, `start` and `clear` are each called once at most, in that order. */
 export interface Source {
   readonly id: string;
   /** Reads its credential files. Nothing has started yet. */
@@ -27,10 +28,10 @@ export interface Source {
 
 /** A source that has started: what it lists, how it is called and how it is closed (`backend`), as `assemble` takes them. */
 export interface RunningSource extends ClientBackend {
-  /** Its ID, its route and the very values it was given: for the pins, the fingerprint and the binding. */
+  /** Its ID, its route and the very values it was given: for the pins, the fingerprint and the binding. Own tools: `local` alone. */
   readonly server: ServerInput;
-  /** Its entry in `handle.metrics().upstreams`. */
-  readonly metrics: () => UpstreamMetrics;
+  /** Its entry in `handle.metrics().upstreams`. None for own tools. */
+  readonly metrics?: () => UpstreamMetrics;
   /** Whether it is known to take no more calls. */
   readonly gone: () => boolean;
   /** Told once, when the gate serves. `stopping` says whether the gate has begun to stop. */

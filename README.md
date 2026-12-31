@@ -36,7 +36,7 @@ Roles decide which tools an agent may call. MCPack 2.0 also decides each call: w
 - **Every decision on record, on disk first.** Plans, quotas, holds and approvals live in a journal on the gate's disk, so a restart or a crash (`kill -9`) loses nothing. Each call's evidence record is flushed before the tool runs, and each refusal's before it is sent. Records are hash-chained, hold keyed hashes instead of arguments (unless you opt in), and go on to an evidence sink you choose (files by default); a slow or failed sink never blocks a call, and when evidence can't be written at all, gated calls are refused rather than run unrecorded.
 - **Several copies, one machine.** Clients such as Claude Desktop start a stdio server twice. Every copy of a deployment on one machine shares its journal: one budget, one hold queue, one approver socket. Copies on several machines are planned after 2.0.
 - **Approvals where your team works.** Signed hold-event webhooks, a small approval-connector interface for chat or ticket tools, and the `mcpack-approve` command for a terminal.
-- **Proxy mode.** `createMCPackProxy` puts the gate in front of an MCP server you start as a command, in any language.
+- **Proxy mode.** `createMCPackProxy` puts one gate in front of up to 64 MCP servers, in any language, that you start as a command or reach by URL, and of your own tools beside them.
 
 ```typescript
 import { createMCPackServer, fileKeyProvider } from '@llvs/mcpack';
@@ -116,7 +116,7 @@ Read more:
 - [Adapter contracts](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/contracts.md) (ADR-004 v1): the interfaces a risk engine, an evidence sink or a checkpoint store implements, what each must do, the stability of every public type, format and message, and the conformance suite (`@llvs/mcpack/conformance`) that checks an adapter.
 - [Enforce mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/enforce-mode.md): the reference layout (accounts, launcher, one `sudo` grant), the eleven startup checks and what each failure says, `mcpack enforce check`, upstream credentials in `secretFiles`, and what the check can't prove.
 - [Watch mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/watch-mode.md): what still blocks, `wouldBe` and `cumulativeSkipped` in the evidence, what isn't predicted, and what the upstream receives (including the caller's `_meta`).
-- [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md): one upstream, started as a command or reached by URL, what it receives, and its limits.
+- [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md): one or several tool servers, started as a command or reached by URL, and your own tools beside them; what each receives, and the limits.
 - [Migrating from 1.1 to 2.0](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/migration-v2.md): each change for a 1.1 user, what you see if you don't make it, and how to go back.
 - The [CHANGELOG](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/CHANGELOG.md) "Upgrade notes (2.0.0 in progress)": every new config key and export, the known limits, and what changes when you upgrade from 1.x.
 
@@ -276,7 +276,7 @@ Every mode returns the same `{ handle, serveStdio, createHttpListener, createApp
 
 ### Proxy Mode
 
-Put MCPack in front of an MCP server you start as a command, or one you reach by an `https://` URL (part of 2.0, not yet published). A command runs as a child process over stdio, with `PATH` plus only the environment variables you name. A remote server is reached over verified TLS, with its credential read from a file. Either way its tools are served through the same gate.
+Put MCPack in front of MCP servers you start as a command, or reach by an `https://` URL (part of 2.0, not yet published). A command runs as a child process over stdio, with `PATH` plus only the environment variables you name. A remote server is reached over verified TLS, with its credential read from a file. Either way its tools are served through the same gate.
 
 ```typescript
 import { createMCPackProxy } from '@llvs/mcpack';
@@ -290,7 +290,7 @@ const { serveStdio } = await createMCPackProxy({
 await serveStdio();
 ```
 
-Each of its tools carries the upstream's `id` in front: `create_issue` is `tracker.create_issue`. One upstream per proxy in this release. See [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md) for the environment rule, [remote servers](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md#a-remote-tool-server), Windows notes and limits.
+Each of its tools carries the upstream's `id` in front: `create_issue` is `tracker.create_issue`. One gate takes up to 64 servers, and your own `tools` beside them, under one rulebook, one list of approvals and one record ([several tool servers](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md#several-tool-servers-and-your-own-tools)). See [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md) for the environment rule, [remote servers](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md#a-remote-tool-server), Windows notes and limits.
 
 All three modes use the same engine. Same RBAC enforcement. Same `search_tools` interface. Same session-aware behavior.
 
@@ -304,7 +304,7 @@ roles: {
 }
 ```
 
-- A role is `'*'` (every tool) or `{ inherits, tools }`: `inherits` names roles whose tools it also gets, and `tools` is a list of tool names or `'*'`. Use `tools: []` for a role that only inherits. Anything else makes setup throw.
+- A role is `'*'` (every tool; in proxy mode those of every tool server and your own, so it grows with each you add) or `{ inherits, tools }`: `inherits` names roles whose tools it also gets, and `tools` is a list of tool names or `'*'`. Use `tools: []` for a role that only inherits. Anything else makes setup throw.
 - The 1.x list format (`reader: ['get_deals', 'list_payments']`, where an entry that names a role inherits it) is still accepted and converted at startup, with a deprecation warning.
 - A name can't be both a role and a tool, and an `inherits` entry must be a role you define. Inheritance cycles, role or tool names such as `constructor` or `__proto__` (names of JavaScript's built-in object properties), role names over 64 bytes, and duplicate tool names make setup throw. Names that differ only in letter case or Unicode form, such as `Billing` and `billing`, are different names. Setup logs a warning when a role name and a tool name differ only in this way; it does not warn about two tool names or two role names.
 - Access is denied by default. Leaving `roles` out, or setting `roles: {}`, makes setup throw unless you set `allowAll: true`, which lets every caller see and call every tool; `allowAll: true` together with roles is refused as ambiguous.
