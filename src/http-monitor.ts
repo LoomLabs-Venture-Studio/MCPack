@@ -20,6 +20,11 @@ const WITHHELD_LINES: Readonly<Record<Repeated, string>> = {
   session: " repeated MCPack's session ID in a reply; the reply was withheld. Ask the server's owner to stop printing it; the credential need not change.",
 };
 
+const nameOf = (id: string): string => `MCPack: upstream ${JSON.stringify(id)}`;
+
+/** The whole line for a withheld message: the monitor's, and `mcpack manifest pins --url` prints it too. */
+export const withheldLine = (id: string, repeated: Repeated): string => `${nameOf(id)}${WITHHELD_LINES[repeated]}`;
+
 /** What the last line about the server said, or what the server does now. */
 type State = 'up' | 'unreachable' | 'untrusted' | 'address' | 'refused' | 'no_session';
 
@@ -52,7 +57,7 @@ export class UpstreamMonitor {
 
   constructor(id: string, log: (line: string) => void, now: () => number, hasSecrets = true) {
     this.#hasSecrets = hasSecrets;
-    this.#name = `MCPack: upstream ${JSON.stringify(id)}`;
+    this.#name = nameOf(id);
     this.#log = log;
     this.#now = now;
   }

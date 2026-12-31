@@ -88,6 +88,10 @@ const stdioServer = file(`
   });
 `);
 
+const REPEATS = "repeats MCPack's credential or session ID";
+const WITHHELD_CREDENTIAL = `MCPack: upstream "remote" repeated MCPack's credential in a reply; the reply was withheld. Change the credential, and ask the server's owner to stop printing it.\n`;
+const WITHHELD_SESSION = `MCPack: upstream "remote" repeated MCPack's session ID in a reply; the reply was withheld. Ask the server's owner to stop printing it; the credential need not change.\n`;
+
 describe('HU-P1: the pins of a remote server', () => {
   it("prints them for a server that puts the session ID into each answer's own `_meta`, without the ID; one in a tool's `_meta` is refused", async () => {
     const session = 'MARKER-session-0123456789';
@@ -109,7 +113,24 @@ describe('HU-P1: the pins of a remote server', () => {
     const refused = await pins((await server({ initialize, 'tools/list': listOf(tool('a', { _meta })) })).url, '--bearer', token);
     expect(refused).toMatchObject({ code: MCPACK_EXIT.invalid, stdout: '' });
     expect(refused.stderr).toContain("repeats MCPack's credential or session ID");
+    // The gate's line, once, so the operator knows the credential need not change.
+    expect(refused.stderr.split(WITHHELD_SESSION)).toHaveLength(2);
+    expect(refused.stderr).not.toContain('Change the credential');
     expect(refused.stderr).not.toContain('MARKER');
+  });
+
+  it('says the line once for two withheld messages of one run', async () => {
+    const note = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info', data: TOKEN } });
+    const upstream = await server({
+      'tools/list': ({ response, message }) =>
+        void response
+          .writeHead(200, { 'Content-Type': 'text/event-stream' })
+          .end(`data: ${note}\n\ndata: ${note}\n\ndata: ${answer(message, { tools: DEFINITIONS })}\n\n`),
+    });
+    const run = await pins(upstream.url, '--bearer', token);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    expect(run.stderr.split(WITHHELD_CREDENTIAL)).toHaveLength(2);
+    expect(run.stdout + run.stderr).not.toContain(TOKEN);
   });
 
   it('prints what the stdio form prints for the same tools, sends each header, and ends its session', async () => {
@@ -295,17 +316,19 @@ describe('HU-P1: exit 3, for an answer that can not be pinned', () => {
     ['a list over its limits', { 'tools/list': listOf(...Array.from({ length: 2_001 }, (_, i) => tool(`t${i}`))) }, "over MCPack's limits"],
     ['a name no manifest can pin', { 'tools/list': listOf(tool('constructor')) }, "the upstream's tools can't be pinned: tools[0].name is an Object.prototype member name"],
     ['a name with a BiDi character', { 'tools/list': listOf(tool('flip\u202ename')) }, "the upstream's tools can't be pinned: tools[0].name has an invisible, control or BiDi character"],
-    ['a repeated credential', { 'tools/list': listOf(tool('a', { description: `I was sent ${TOKEN}` })) }, "repeats MCPack's credential or session ID"],
+    ['a repeated credential', { 'tools/list': listOf(tool('a', { description: `I was sent ${TOKEN}` })) }, REPEATS],
     [
       'a credential repeated in the handshake',
       { initialize: ({ response, message }) => void response.end(answer(message, { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: TOKEN, version: '1' } })) },
-      "repeats MCPack's credential or session ID",
+      REPEATS,
     ],
   ])('%s', async (_case, faults, expected) => {
     const upstream = await server(faults);
     const run = await pins(upstream.url, '--bearer', token);
     expect(run).toMatchObject({ code: MCPACK_EXIT.invalid, stdout: '' });
     expect(run.stderr).toContain(expected);
+    expect(run.stderr.split(WITHHELD_CREDENTIAL)).toHaveLength(expected === REPEATS ? 2 : 1);
+    expect(run.stderr).not.toContain(WITHHELD_SESSION);
     expect(run.stderr).not.toMatch(/\u202e|flip/);
     expect(run.stderr).not.toContain(TOKEN);
     expect(run.stderr).not.toContain('MARKER-server-text');

@@ -651,7 +651,7 @@ async function manifestPins(values: Values, command: readonly string[] | undefin
   const upstream = values.upstream!;
   const timeoutMs = values['timeout-ms'] === undefined ? PINS_DEFAULT_TIMEOUT_MS : Number(values['timeout-ms']);
   const outcome: PinsOutcome = remote
-    ? await pinsFromUrl(remote, timeoutMs)
+    ? await pinsFromUrl(remote, timeoutMs, (line) => ctx.io.stderr.write(`${forTerminal(line)}\n`))
     : command === undefined
       ? pinsFromFile(values.tools!, upstream)
       : await pinsFromUpstream({

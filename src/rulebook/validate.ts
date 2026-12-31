@@ -296,6 +296,8 @@ function hasUnboundedString(node: unknown, depth = 0): boolean {
 interface Ctx {
   readonly roles: RoleConfig | undefined;
   readonly warn: (message: string) => void;
+  /** Holdable tools with a string argument without maxLength: one warning names them all. */
+  readonly unbounded: string[];
   /** The rulebook's own path: `config.rulebook`, or `manifest.rulebook` (19-06). */
   readonly path: string;
   readonly responseHook: boolean;
@@ -713,12 +715,7 @@ function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinit
         h.alsoApprovedBy === undefined ? [] : readRoles(h.alsoApprovedBy, `${hpath}.alsoApprovedBy`, ctx),
       ),
     });
-    if (hasUnboundedString(def.inputSchema)) {
-      ctx.warn(
-        `MCPack: tool ${q(name)} can be held and has a string argument without maxLength; a held call's ` +
-          `canonical request must fit ${PERSISTED_LIMITS.heldRequestBytes} bytes, and a larger one is denied.`,
-      );
-    }
+    if (hasUnboundedString(def.inputSchema)) ctx.unbounded.push(name);
   }
 
   // A role that inherits a forbidden role is forbidden too (R1-A-9): the listed roles, then their inheritors.
@@ -906,6 +903,25 @@ function readAdmission(raw: unknown, path: string, ctx: Ctx): NormalisedRulebook
   return rec({ ...limits, perRole: Object.freeze(perRole) });
 }
 
+/** How many tools the one warning names. */
+const UNBOUNDED_NAMED = 5;
+
+function unboundedWarning(names: readonly string[]): string {
+  const more = names.length - UNBOUNDED_NAMED;
+  const which =
+    names.length === 1
+      ? `tool ${q(names[0])} can be held and has`
+      : `${names.length} tools can be held and have`;
+  const list =
+    names.length === 1
+      ? ''
+      : `: ${names.slice(0, UNBOUNDED_NAMED).map((name) => q(name)).join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
+  return (
+    `MCPack: ${which} a string argument without maxLength${list}; a held call's ` +
+    `canonical request must fit ${PERSISTED_LIMITS.heldRequestBytes} bytes, and a larger one is denied.`
+  );
+}
+
 // ─── Public API ─────────────────────────────────────────────────────────────────
 
 /**
@@ -921,6 +937,7 @@ export function normaliseRulebook(raw: unknown, context: RulebookContext): Norma
   const ctx: Ctx = {
     roles: context.roles,
     warn: context.warn ?? ((message) => console.warn(message)),
+    unbounded: [],
     path,
     responseHook: context.responseHook === true,
     nameHint: (name) => fullNameHint(name, context.upstreams ?? [], defs),
@@ -945,6 +962,7 @@ export function normaliseRulebook(raw: unknown, context: RulebookContext): Norma
   }
   Object.freeze(tools);
   checkDataClasses(tools, path);
+  if (ctx.unbounded.length > 0) ctx.warn(unboundedWarning(ctx.unbounded));
 
   if (context.mode === 'enforce') {
     const missing = context.tools.map((def) => def.name).filter((name) => !Object.hasOwn(tools, name));

@@ -21,7 +21,7 @@ import {
 } from './backend.js';
 import type { ClientBackend } from './backend.js';
 import { LoginGuard } from './http-login.js';
-import { UpstreamMonitor } from './http-monitor.js';
+import { UpstreamMonitor, withheldLine } from './http-monitor.js';
 import type { UpstreamMetrics } from './http-monitor.js';
 import { HttpSessions } from './http-sessions.js';
 import type { HttpUpstream, HttpUpstreamFiles } from './http-upstream.js';
@@ -229,11 +229,18 @@ function pageStatus(error: unknown): 'invalid' | 'io' {
 export async function listHttpTools(
   upstream: HttpUpstream,
   files: HttpUpstreamFiles,
-  opts: { readonly identity: { readonly name: string; readonly version: string }; readonly timeoutMs: number; readonly clientClass: typeof Client },
+  opts: {
+    readonly identity: { readonly name: string; readonly version: string };
+    readonly timeoutMs: number;
+    readonly clientClass: typeof Client;
+    /** Gets the gate's line for a withheld message, which says what was repeated; once for each of the two. */
+    readonly log: (line: string) => void;
+  },
 ): Promise<ToolDefinition[]> {
   const { id } = upstream;
   const { timeoutMs } = opts;
   const secretHeaders = sentHeaders(files);
+  const said = new Set<string>();
   const transport = new UpstreamHttpTransport({
     url: upstream.url,
     headers: upstream.headers,
@@ -241,6 +248,11 @@ export async function listHttpTools(
     shared: new UpstreamShared(files.ca),
     idleTimeoutMs: upstream.idleTimeoutMs,
     allowPeer: undefined,
+    onWithheld: (repeated) => {
+      if (said.has(repeated)) return;
+      said.add(repeated);
+      opts.log(withheldLine(id, repeated));
+    },
   });
   const client = new opts.clientClass({ ...opts.identity }, { supportedProtocolVersions: [...HTTP_PROTOCOL_VERSIONS] });
   const within = timeoutMs % 1_000 === 0 ? `${timeoutMs / 1_000} s` : `${timeoutMs} ms`;

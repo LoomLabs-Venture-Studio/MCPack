@@ -55,7 +55,7 @@ afterEach(() => {
   for (const engine of engines.splice(0)) engine.destroy();
 });
 
-function fixture(): {
+function fixture(rulebook: Rulebook = RULEBOOK): {
   store: MemoryStateStore;
   ran: string[];
   declare(args: unknown, principal?: Principal): Promise<CallToolResult>;
@@ -73,7 +73,7 @@ function fixture(): {
     })),
   );
   const roles = snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false });
-  const rb = normaliseRulebook(RULEBOOK, { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
+  const rb = normaliseRulebook(rulebook, { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
   const engine = new MCPackEngine(toolDefinitions, { roles });
   engines.push(engine);
   const store = createMemoryStateStore();
@@ -189,5 +189,16 @@ describe('plan targets', () => {
       expect(allowed.has(norm(text)), text).toBe(true);
       expect(norm(text).toLowerCase()).not.toContain(invoice.trim().toLowerCase());
     }
+  });
+});
+
+describe('a plan for a tool with no cap that asks for no limit', () => {
+  it('is held for a person, with a limit that stops nothing in practice', async () => {
+    const { declare, store } = fixture({ ...RULEBOOK, planCaps: {} });
+    const reply = bodyOf(await declare({ goal: 'void invoices', tools: ['void_invoice'] }));
+    expect(reply.status).toBe('held');
+    expect((await values<PlanRecord>(store, 'plan/'))[0]!.limits).toEqual({
+      void_invoice: { calls: 1_000_000_000, measure: 1_000_000_000 },
+    });
   });
 });
