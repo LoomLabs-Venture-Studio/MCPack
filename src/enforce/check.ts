@@ -69,6 +69,8 @@ export interface EnforceCheckInput {
   readonly policyRoot?: string;
   /** Trusted code roots beyond the configuration's (`mcpack enforce check --upstream-code`, 21A-15). */
   readonly extraTrusted?: readonly TrustedPath[];
+  /** Credential files beyond the configuration's (`mcpack enforce check --secret`): `owner`, `mode` and `secrets` judge each. */
+  readonly extraSecrets?: readonly string[];
 }
 
 /** One check: its result for the configuration and the seam. It never throws. */
