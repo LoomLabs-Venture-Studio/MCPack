@@ -20,15 +20,20 @@
 # the current user (the launcher rewritten to them, the gate's import shim passing MCPack's check seam) and prints
 # each privileged step instead of running it. Never run it without --dry-run on a workstation.
 #
-# Usage: install-fixture.sh [--node <path>] [--dry-run --root <dir>]
+# `--no-keys` (the image of test/harness/hosts, built with CI=true) stops after the grant: each host's own recipe then
+# makes the keys and brings them into memory.
+#
+# Usage: install-fixture.sh [--node <path>] [--no-keys] [--dry-run --root <dir>]
 set -euo pipefail
 
 dry=0
+nokeys=0
 root=""
 node="$(command -v node || true)"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1 ;;
+    --no-keys) nokeys=1 ;;
     --root)
       [ "$#" -ge 2 ] || { echo "install-fixture: --root needs a directory" >&2; exit 2; }
       root="$2"
@@ -39,7 +44,7 @@ while [ "$#" -gt 0 ]; do
       node="$2"
       shift
       ;;
-    *) echo "usage: install-fixture.sh [--node <path>] [--dry-run --root <dir>]" >&2; exit 2 ;;
+    *) echo "usage: install-fixture.sh [--node <path>] [--no-keys] [--dry-run --root <dir>]" >&2; exit 2 ;;
   esac
   shift
 done
@@ -113,6 +118,10 @@ if [ "$dry" -eq 1 ]; then
   mkdir -p "$root/etc/sudoers.d"
   cp "$secrets/sudoers-grant" "$root/etc/sudoers.d/mcpack-gate"
   echo "install: the grant placed at $root/etc/sudoers.d/mcpack-gate (dry run)"
+fi
+
+if [ "$nokeys" -eq 1 ]; then
+  exit 0
 fi
 
 # 4. The deployment keys and the credentials; the key IDs (not the keys) for the auditor. On a runner the page's own

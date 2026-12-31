@@ -21,6 +21,8 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 - **A path is judged as MCPack opens it.** `owner` and `mode` resolved a `..` in the key file's path, and `mcpack enforce check` one in `--ca`'s, before they judged it. MCPack opens both as written, so behind a link they judged another directory. Both are now judged as written. The journal is opened at its resolved path, so with a `..` in `journal.dir` that path is judged beside the one given.
 - **A key or credential path that isn't a regular file fails `owner`,** as a CA file does (`<path> can't be examined (not a regular file)`), at a start and in `mcpack enforce check` with `--keys` or `--secret`. Before, only the gate's own read refused it.
 - **The service for a server with a security chip.** [`docs/enforce-mode.md`](./docs/enforce-mode.md#a-server-with-a-security-chip) gives a systemd service that opens the encrypted key and credential files into memory at boot (systemd 250 or later, TPM 2.0). `LoadCredentialEncrypted=` works through it. The `separate-user` CI job runs it with a key on the machine's disk, not a chip.
+- **[Recipes for other kinds of server](./docs/enforce-mode.md#other-kinds-of-server):** a person with an encrypted archive, a cloud machine, Docker and Compose, a host with only environment variables, and Kubernetes. CI runs three of them in containers; none was tried on a real server of its kind.
+
 - **To upgrade an enforce deployment:** put the files in memory, change the paths, add the statement and raise `deployment.generation` once. With the same keys and credentials no hold or plan ends ([keys at rest](./docs/enforce-mode.md#keys-at-rest)).
 
 ### Results JSON can't hold

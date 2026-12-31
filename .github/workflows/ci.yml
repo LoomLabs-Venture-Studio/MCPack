@@ -787,6 +787,39 @@ jobs:
           grep -qF "FAIL  disk      no file on any mounted disk file system holds the text of a key or credential the gate reads" "$log"
           grep -qF "      /srv/mcpack-gate/private/planted-key" "$log"
 
+  # docs/enforce-mode.md, "Other kinds of server": the page's commands for a person's archive, Docker and Compose, and a
+  # host with only environment variables, each run in containers, then a gate in enforce mode on the files they made.
+  # The cloud and Kubernetes recipes are run by hand (test/harness/hosts/run.ts cloud, k8s).
+  keys-hosts:
+    name: keys-hosts (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build (the harness's own imports)
+        run: npm run build
+
+      - name: The image (the reference layout, no key in it)
+        run: npx tsx test/harness/hosts/run.ts image
+
+      - name: 'A person: the encrypted archive'
+        run: npx tsx test/harness/hosts/run.ts person
+
+      - name: Docker and Compose
+        run: npx tsx test/harness/hosts/run.ts docker
+
+      - name: A host that only offers environment variables
+        run: npx tsx test/harness/hosts/run.ts env
+
   # The macOS spike (plan 21A-25): whether a macOS runner can create a separate account with sysadminctl and run a
   # process as it. Reported in the 21A-25 summary whatever the outcome; it never gates CI (continue-on-error), and the
   # separate-user job above doesn't depend on it.

@@ -473,6 +473,230 @@ After=mcpack-keys.service
 
 The repository's `separate-user` CI job runs this service and these commands on Ubuntu 24.04, with one change: the runner has no chip, so it uses `--with-key=host`. That protects nothing against someone who has the disk. **A real chip hasn't been tried.**
 
+### Other kinds of server
+
+The service above needs a chip. Each section here says what unlocks the keys on another kind of server, what someone with its disk then gets, the commands, and what is empty after a restart. All of them build on [the reference layout](#the-reference-layout): the accounts, the code, the launcher and the grant stay as they are. Only the way the files get into memory changes. `billing-token` stands for each credential your gate reads.
+
+The `keys-hosts` CI job runs the person's, the Docker and the environment-variable commands, taken from this page, in Linux containers on Ubuntu 24.04. In each it starts a gate in enforce mode, makes a call and approves a held one. A container stands in for the server, so **no real server of any of these kinds has been tried.**
+
+#### A person
+
+For a server with no chip and no secret store. Also Ubuntu 22.04 with a chip: its systemd (249) is too old for the service above.
+
+- **Unlocks:** you, after each restart, with a passphrase that is stored nowhere on the machine.
+- **A stolen disk gives:** an encrypted archive. Without the passphrase it is no use, so make the passphrase long.
+- **After a restart:** `/run/mcpack-keys` is gone. **The gate and every tool behind it are down until you type the commands, also at night.**
+
+**Make the archive once,** in a root shell (`sudo -i`). It asks for the credential (type or paste it, Enter, Ctrl-D), then twice for the passphrase. Copy the archive and the passphrase off the machine, the passphrase into your password manager:
+
+```sh
+d=$(mktemp -d -p /dev/shm) && /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js keys init "$d/keys.json"
+(umask 077 && cat > "$d/billing-token")
+(umask 077 && tar -C "$d" -c keys.json billing-token | gpg -c --cipher-algo AES256 -o /root/mcpack-keys.tar.gpg) && rm -r "$d"
+```
+
+**After each restart,** in a root shell:
+
+```sh
+install -d -o mcpack-gate -g mcpack-gate -m 0700 /run/mcpack-keys
+gpg --no-symkey-cache -d /root/mcpack-keys.tar.gpg | sudo -u mcpack-gate tar -x -C /run/mcpack-keys
+```
+
+#### A machine in a cloud
+
+- **Unlocks:** a secret store that the machine reaches with its own identity (no password in a file).
+- **A stolen disk or snapshot gives:** no key, **if** nothing on the disk opens the store. A store whose token lies in a file on the disk is no protection.
+- **After a restart:** `/run/mcpack-keys` is empty. A script fills it before the gate starts, and nobody has to be there.
+
+Two ways. Your own `KeyProvider` that reads the store is accepted in enforce mode, and then no key file exists at all (a credential in `secretFiles` still needs a file). Or a root script fills the memory directory, run by a service with `Before=` your gate's. `/usr/local/sbin/mcpack-fetch-secret` is yours: given a name, it prints that one secret.
+
+**The script that fills the directory:**
+
+```sh
+#!/bin/sh
+# /usr/local/sbin/mcpack-fill-keys (root:root 0755). Run as root, before the gate starts.
+set -eu
+install -d -o mcpack-gate -g mcpack-gate -m 0700 /run/mcpack-keys
+for name in keys.json billing-token; do
+  value=$(/usr/local/sbin/mcpack-fetch-secret "$name")
+  [ -n "$value" ]
+  printf '%s\n' "$value" | setpriv --reuid=mcpack-gate --regid=mcpack-gate --clear-groups sh -c 'umask 077 && cat > "/run/mcpack-keys/$0"' "$name"
+done
+```
+
+**Close the metadata address to the agent.** Most clouds give the machine's identity to any local process that asks a fixed address. An agent that can ask can read your store. This rule refuses it for the agent's account:
+
+```sh
+sudo iptables -I OUTPUT -d 169.254.169.254 -m owner --uid-owner mcpack-agent -j REJECT
+```
+
+Make one rule for each account an agent runs as, and one with `ip6tables` for your provider's IPv6 address if it has one. **A rule added this way is gone after a restart:** add it from a service or your firewall's own saved rules. It covers processes of this machine's network: an agent in a container on the same machine goes another way, which your cloud may close with a hop limit (not tried).
+
+Tried in one container, with a stand-in for the metadata address and the store: the rule refused `mcpack-agent` and let `mcpack-gate` through, and the script's files started a gate. **No cloud account, real metadata service or secret store was tried,** and neither was an IPv6 rule.
+
+#### Docker and Compose
+
+- **Unlocks:** whatever fills a directory in memory: a person, the host's service above, or your own script.
+- **A stolen disk gives:** what the host's way gives. Images and containers' layers hold no key, **unless you put one there.**
+- **After a container restarts,** a `--tmpfs` directory is empty. The host's own memory directory mounted in keeps its files.
+
+**What MCPack refuses or can't see.** A Compose `file:` secret is the host's file, on its disk, and an `environment:` secret is written into the container's layer: `secrets` refuses both. `docker run -e` puts the value in the container's configuration on the host's disk (`config.v2.json`), and **MCPack can't see that.** Don't pass keys that way.
+
+The gate's image follows the reference layout, with `ENTRYPOINT` unset and `CMD` starting the launcher as `mcpack-gate`: `["setpriv", "--reuid=mcpack-gate", "--regid=mcpack-gate", "--init-groups", "/usr/local/sbin/mcpack-gate-launcher"]`. `mcpack-gate-image` stands for its name.
+
+**Keep the journal on a volume.** A container's own layer is lost when it is replaced, and the journal with it: MCPack warns about that at each start. The volume here is `mcpack-private`, at `/srv/mcpack-gate/private`; Docker fills a new one from the image, the manifest included.
+
+**The host's memory directory mounted in** (the host's `/run` is in memory; fill it as above, or with the service). The directory's owner is a number: the one `mcpack-gate` has inside the image.
+
+```sh
+uid=$(docker run --rm mcpack-gate-image id -u mcpack-gate)
+sudo install -d -o "$uid" -g "$uid" -m 0700 /run/mcpack-keys
+sudo -u "#$uid" sh -c 'umask 077 && cat > /run/mcpack-keys/keys.json' < keys.json
+sudo -u "#$uid" sh -c 'umask 077 && cat > /run/mcpack-keys/billing-token' < billing-token
+```
+
+(`keys.json` and `billing-token` here are copies in a directory in memory on the host; remove them afterwards.)
+
+```sh
+docker run -i --rm -v /run/mcpack-keys:/run/mcpack-keys:ro -v mcpack-private:/srv/mcpack-gate/private mcpack-gate-image
+```
+
+**A directory of the container's own** (`--tmpfs`). It is empty at every start, so the image needs an entry script that waits for the files, or that fetches them. This one waits:
+
+```sh
+#!/bin/sh
+# /usr/local/sbin/mcpack-wait (root:root 0755), the container's entry point, as root.
+set -eu
+until [ -e /run/mcpack-keys/ready ]; do sleep 1; done
+exec "$@"
+```
+
+**Start the container with it:**
+
+```sh
+uid=$(docker run --rm mcpack-gate-image id -u mcpack-gate)
+gid=$(docker run --rm mcpack-gate-image id -g mcpack-gate)
+docker run -d -i --name mcpack-gate --tmpfs "/run/mcpack-keys:mode=0700,uid=$uid,gid=$gid" -v mcpack-private:/srv/mcpack-gate/private --entrypoint /usr/local/sbin/mcpack-wait mcpack-gate-image setpriv --reuid=mcpack-gate --regid=mcpack-gate --init-groups /usr/local/sbin/mcpack-gate-launcher
+```
+
+**Then fill it,** from outside, the `ready` file last:
+
+```sh
+docker exec -i -u mcpack-gate mcpack-gate sh -c 'umask 077 && cat > /run/mcpack-keys/keys.json' < keys.json
+docker exec -i -u mcpack-gate mcpack-gate sh -c 'umask 077 && cat > /run/mcpack-keys/billing-token' < billing-token
+docker exec -u mcpack-gate mcpack-gate touch /run/mcpack-keys/ready
+```
+
+**With Compose,** the same two mounts. Use one:
+
+```yaml
+services:
+  gate:
+    image: mcpack-gate-image
+    stdin_open: true
+    volumes:
+      - /run/mcpack-keys:/run/mcpack-keys:ro
+      - mcpack-private:/srv/mcpack-gate/private
+volumes:
+  mcpack-private:
+    name: mcpack-private
+```
+
+```yaml
+services:
+  gate:
+    image: mcpack-gate-image
+    stdin_open: true
+    tmpfs:
+      - /run/mcpack-keys:mode=0700,uid=${GATE_UID},gid=${GATE_GID}
+    volumes:
+      - mcpack-private:/srv/mcpack-gate/private
+    entrypoint: ["/usr/local/sbin/mcpack-wait"]
+    command: ["setpriv", "--reuid=mcpack-gate", "--regid=mcpack-gate", "--init-groups", "/usr/local/sbin/mcpack-gate-launcher"]
+volumes:
+  mcpack-private:
+    name: mcpack-private
+```
+
+#### A host that only offers environment variables
+
+Some hosts run your container and let you set variables, and nothing else.
+
+- **Unlocks:** the host's own secret setting. It hands the values to your container at each start.
+- **A stolen disk gives:** only the host knows. This rests on its word: you can't see how it keeps them.
+- **After a restart:** the files are gone, and the entry script writes them again.
+
+The entry script writes each variable to a file in memory, `/dev/shm`, and starts the launcher, which clears the environment (`env -i`). Name the files in the gate as `/dev/shm/mcpack-keys/…`. **Whom it stops:** the agent's account, which can't read the files or another user's environment. **Whom not:** the gate's user (and so a stdio tool server), and whoever can open the host's console or a shell as root, who sees the variables.
+
+**The entry script:**
+
+```sh
+#!/bin/sh
+# /usr/local/sbin/mcpack-env-keys (root:root 0755), the container's entry point, as root.
+set -eu
+[ "$(stat -f -c %T /dev/shm)" = tmpfs ]
+d=/dev/shm/mcpack-keys
+rm -rf "$d"
+mkdir -m 0700 "$d"
+(umask 077 && printf '%s\n' "$MCPACK_KEYS_JSON" > "$d/keys.json" && printf '%s\n' "$BILLING_TOKEN" > "$d/billing-token")
+chown -R mcpack-gate:mcpack-gate "$d"
+unset MCPACK_KEYS_JSON BILLING_TOKEN
+exec "$@"
+```
+
+It is the image's `ENTRYPOINT`, with the same `CMD` as above. Give the journal a volume, as for Docker: the host's container layer is usually lost on a new deploy. `MCPACK_KEYS_JSON` holds the whole text of `keys.json`. Not tried: a host that gives no `/dev/shm` of its own, and a host that runs your container as a user other than root.
+
+#### Kubernetes
+
+- **Unlocks:** the cluster, which hands the pod a Secret.
+- **A stolen node disk gives:** no key from the memory volume. **The cluster's own store holds the Secret in plain text unless encryption at rest is on** (k3s's default did): that is your cluster operator's word.
+- **After a restart of the pod:** the memory volume is new and empty, and the init container fills it again.
+
+A Secret volume's files are root's and behind links, which `owner` and `mode` refuse, so an init container copies them into an `emptyDir` with `medium: Memory`. Such a volume is open to every user. On k3s 1.31 it was also sticky, and MCPack accepts that above a key directory; open to every user **without** the sticky bit it is refused, and another cluster may give it that way. So the init container takes others' write access away (`chmod 0755`) and makes a directory of the gate's inside. The gate names the files as `/run/mcpack/keys/…`.
+
+**The pod:**
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mcpack-gate
+spec:
+  volumes:
+    - name: source
+      secret:
+        secretName: mcpack-keys
+    - name: memory
+      emptyDir:
+        medium: Memory
+  initContainers:
+    - name: keys
+      image: mcpack-gate-image
+      command:
+        - /bin/sh
+        - -ec
+        - |
+          chmod 0755 /run/mcpack
+          install -d -o mcpack-gate -g mcpack-gate -m 0700 /run/mcpack/keys
+          for name in keys.json billing-token; do install -o mcpack-gate -g mcpack-gate -m 0600 "/secret/$name" "/run/mcpack/keys/$name"; done
+      volumeMounts:
+        - { name: source, mountPath: /secret, readOnly: true }
+        - { name: memory, mountPath: /run/mcpack }
+  containers:
+    - name: gate
+      image: mcpack-gate-image
+      stdin: true
+      command: ["setpriv", "--reuid=mcpack-gate", "--regid=mcpack-gate", "--init-groups", "/usr/local/sbin/mcpack-gate-launcher"]
+      volumeMounts:
+        - { name: memory, mountPath: /run/mcpack }
+```
+
+**The journal isn't in this pod:** `/srv/mcpack-gate/private` needs a volume that lasts (not tried here).
+
+Make the Secret from files in a directory in memory: `kubectl create secret generic mcpack-keys --from-file=keys.json --from-file=billing-token`.
+
+Tried by hand on k3s 1.31 (one node, in a container): the pod as written started a gate in enforce mode, the volume kept its `0755` for 150 seconds, a held call was approved and run in a pod made the same way, and with the volume opened to everyone without the sticky bit the start was refused. CI doesn't run it. **No real cluster, no managed Kubernetes and no other distribution was tried,** and neither was a Secret update while a pod runs.
+
 ## A proxy upstream's credentials
 
 This is about a tool server MCPack starts itself, which runs as the gate's own user and [can read the gate's files](#a-proxy-upstreams-launch). A remote server's credential goes in [`secretHeaders`](#a-remote-tool-server).
@@ -718,6 +942,16 @@ WantedBy=multi-user.target
 sudo systemctl daemon-reload
 sudo systemctl enable --now mcpack-tool
 ```
+
+**The server's own copy of the credential is on the disk here,** and so is its private key, so `noSecretReadableFromDisk` isn't true of this layout as written. On [a server with a security chip](#a-server-with-a-security-chip), encrypt both (`--name=token` and `--name=key.pem`), delete the plain files, and let the service open them into memory:
+
+```ini
+[Service]
+LoadCredentialEncrypted=token:/etc/credstore.encrypted/mcpack-tool.token
+LoadCredentialEncrypted=key.pem:/etc/credstore.encrypted/mcpack-tool.key.pem
+```
+
+The server then reads them from the directory `$CREDENTIALS_DIRECTORY` names (in `ExecStart`, `%d/token` and `%d/key.pem`), and step 6's lines about its files change with them. **These lines haven't been run:** no one has started the tool server this way.
 
 **5. The gate.** In [the gate's file](#the-gate), replace the upstream and leave `upstreamCode` out:
 
