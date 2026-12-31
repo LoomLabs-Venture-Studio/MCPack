@@ -31,7 +31,8 @@
  *
  * The deployment directory (mode 0700), made by the first copy and shared:
  * - `keys.json` (0600): the five deployment keys, generated once (a
- *   `fileKeyProvider`), so every copy and every restart uses the same keys;
+ *   provider of the harness's own reads it, `keyFileKeys`), so every copy and
+ *   every restart uses the same keys;
  * - `approver.token` (0600): the developer approver's token, generated once;
  * - `manifest.json`: the manifest (deployment `mcpack-rc19`, generation 1, the
  *   rulebook, the tool pins), written by each copy (the same bytes) and
@@ -116,12 +117,12 @@ import { createFileOps } from '../../src/journal/fileops.js';
 import { inspectJournal } from '../../src/journal/recover.js';
 import { runMcpackCli } from '../../src/journal/tool.js';
 import type { JournalVerifyJson } from '../../src/journal/tool.js';
-import { fileKeyProvider } from '../../src/keys/file-provider.js';
 import { KEY_PURPOSES } from '../../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../../src/manifest/manifest.js';
 import type { Rulebook } from '../../src/rulebook/types.js';
 import { servingSurface, startAssembled } from '../../src/serve.js';
 import { assembleEnforcing } from '../support/enforce.js';
+import { keyFileKeys } from '../support/memory-keys.js';
 import { tokenApprover } from '../support/separate-approver.js';
 import type { Assembled } from '../../src/serve.js';
 import { CALLER_PHASES } from '../../src/state/store.js';
@@ -987,7 +988,7 @@ async function serve(root: string): Promise<number> {
     };
     const config: MCPackConfig = {
       roles: { [AGENT_ROLE]: { tools: ['deploy_service', 'send_email', 'restart_service'] }, [APPROVER_ROLE]: { tools: [] } },
-      keys: fileKeyProvider({ path: paths.keys }),
+      keys: keyFileKeys(paths.keys),
       manifest: { file: paths.manifest, hash: manifestHash as `sha384:${string}` },
       journal: { dir: paths.journal },
       ...tokenApprover({ token: readFileSync(paths.token, 'utf8').trim(), subject: APPROVER.subject, role: APPROVER_ROLE, caller: CALLER }),

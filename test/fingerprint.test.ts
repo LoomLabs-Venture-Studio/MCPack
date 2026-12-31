@@ -25,6 +25,7 @@ import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
 import type { Assembled } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig } from '../src/types.js';
+import { inMemory } from './support/memory-keys.js';
 
 /** Over 1.2 s on a developer machine: room for a runner five times slower than that. */
 const SLOW_TEST_TIMEOUT = 30_000;
@@ -125,7 +126,7 @@ const BASE: MCPackConfig = {
 /** Assemble (on the test store) and start; the started assembly carries the fingerprint. */
 async function started(config: MCPackConfig, extra: Partial<Parameters<typeof assemble>[1]> = {}): Promise<Assembled> {
   const assembled = assemble(
-    { ...config, manifest: config.manifest ?? manifest() },
+    { ...config, manifest: config.manifest ?? manifest(), ...(config.enforce === undefined ? {} : { keys: inMemory(config.keys) }) },
     { ...createBuildBackend(TOOLS), serverInfo: { name: 'payments', version: '1.0.0' }, store: createTestMemoryStateStore(), ...extra },
   );
   cleanups.push(() => assembled.handle.destroy());

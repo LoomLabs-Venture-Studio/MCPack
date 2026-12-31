@@ -48,6 +48,7 @@ import { assemble, startAssembled } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
 import type { EnforceConfig, MCPackConfig } from '../src/types.js';
 import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
+import { inMemory } from './support/memory-keys.js';
 
 const GATE = 1001;
 const AGENT = 1002;
@@ -779,7 +780,7 @@ async function start(over: { enforce?: EnforceConfig; developerApprover?: boolea
   const config = {
     roles: { agent: { tools: '*' }, approver: { tools: '*' } },
     defaultRole: 'agent',
-    keys: deploymentKeys(),
+    keys: inMemory(deploymentKeys()),
     manifest: { file, hash: loadManifest(file).hash },
     journal: { dir: join(root, 'journal'), fsyncProbe: 'off' },
     ...(over.enforce === undefined ? {} : { enforce: over.enforce }),

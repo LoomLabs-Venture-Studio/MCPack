@@ -213,10 +213,10 @@ const CALLER = Object.freeze({
 async function runGate(mode: GateMode, dir: string): Promise<void> {
   const paths = rootPaths(dir, mode);
   makeRoot(dir, paths);
-  const [{ startProxy }, { servingSurface }, { fileKeyProvider }, { KEY_PURPOSES }, { loadManifest, manifestToolEntry }] = await Promise.all([
+  const [{ startProxy }, { servingSurface }, { keyFileKeys }, { KEY_PURPOSES }, { loadManifest, manifestToolEntry }] = await Promise.all([
     import('../../src/proxy.js'),
     import('../../src/serve.js'),
-    import('../../src/keys/file-provider.js'),
+    import('../support/memory-keys.js'),
     import('../../src/keys/provider.js'),
     import('../../src/manifest/manifest.js'),
   ]);
@@ -245,7 +245,7 @@ async function runGate(mode: GateMode, dir: string): Promise<void> {
   const upstream = upstreamCommand(paths);
   const base = {
     roles: { [AGENT_ROLE]: { tools: TOOLS.map((tool) => `${UPSTREAM_ID}.${tool.name}`) }, [APPROVER_ROLE]: { tools: [] } },
-    keys: fileKeyProvider({ path: paths.keys }),
+    keys: keyFileKeys(paths.keys),
     manifest: { file: paths.manifest, hash: manifestHash },
     journal: { dir: paths.journal },
     holdPrompt: 'none' as const,

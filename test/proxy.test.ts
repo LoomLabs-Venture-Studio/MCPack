@@ -57,6 +57,7 @@ import type { UpstreamStdioOptions } from '../src/transport/upstream-stdio.js';
 import type { MCPackConfig, MCPackProxyConfig, MCPackServer, ToolDefinition, UpstreamConfig } from '../src/types.js';
 import { testPrincipal } from './support/gate-harness.js';
 import { createStdioPair } from './support/line-transport.js';
+import { memoryKeys } from './support/memory-keys.js';
 
 // The real fingerprint, recorded: one test reads what the proxy hands it (21A-03).
 vi.mock('../src/manifest/fingerprint.js', async (importOriginal) => {
@@ -534,7 +535,7 @@ const RULEBOOK: Rulebook = {
   planCaps: { '*': { tools: {}, maxExpiresInSeconds: 86_400 } },
 };
 
-const keys = (): MCPackConfig['keys'] => ({
+const keys = (): MCPackConfig['keys'] => memoryKeys({
   request: { active: { id: 'req-1', key: randomBytes(32) } },
   requestState: { active: { id: 'rs-1', key: randomBytes(32) } },
   content: { active: { id: 'ct-1', key: randomBytes(32) } },

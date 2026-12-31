@@ -25,7 +25,7 @@ import { describe, expect, it } from 'vitest';
 import { IDENTITY, UPSTREAM_FILES, launcherText, withNodeFlags, layoutOf, packageClosure } from './harness/separate-user/enforce-example.js';
 import { PARSER_ONLY, PROBE_PATH, comparedCases } from './harness/separate-user/policy-vectors.js';
 import { selfCheck } from './harness/separate-user/self-check.js';
-import { PAGE_COMMAND, TOOL_FILES, TOOL_URL, pageChecks, pageProblems, toolLayoutOf, toolUnit } from './harness/separate-user/tool-layout.js';
+import { PAGE_COMMAND, TOOL_FILES, TOOL_URL, inKeysDirCheck, pageChecks, pageProblems, toolLayoutOf, toolUnit } from './harness/separate-user/tool-layout.js';
 import { FAULTS } from './harness/separate-user/tool-user.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -194,6 +194,8 @@ describe("the installer's pieces", () => {
     expect(layout.home).toBe('/srv/mcpack-gate');
     expect(layout.priv).toBe('/srv/mcpack-gate/private');
     expect(layout.socket).toBe('/srv/mcpack-gate/private/journal/approver/approver.sock');
+    // The keys and the credentials the gate reads are in memory, not in the private directory.
+    expect([layout.keysDir, layout.approverDir, toolLayoutOf('').gateToken]).toEqual(['/run/mcpack-keys', '/run/mcpack-approver', '/run/mcpack-keys/tool-token']);
     expect(layout.launcher).toBe('/usr/local/sbin/mcpack-gate-launcher');
     expect(layout.grant).toBe('/etc/sudoers.d/mcpack-gate');
     expect(() => layoutOf('/a b')).toThrow(/must have no space/);
@@ -449,6 +451,16 @@ describe('the tool server as its own user (21B contracts §6.3)', () => {
     for (const { commands, prints } of checks) expect([commands.includes('#>'), prints.length > 0]).toEqual([false, true]);
     expect(page).toContain(`\nExecStart=${PAGE_COMMAND}\n`);
     expect(checks[0]!.prints[0]).toContain(`argv[]=${PAGE_COMMAND} ;`);
+  });
+
+  it("on the job's layout only the gate's copy of the credential moves, and `ls` lines stay in name order", () => {
+    const page = pageChecks();
+    const moved = page.map(inKeysDirCheck);
+    expect(moved[1]!.commands).not.toContain('/private/tool-token');
+    expect(moved[1]!.prints.filter((line) => line.startsWith('-') || line.startsWith('d')).map((line) => line.split(' ').at(-1))).toEqual([
+      '/root', '/run/mcpack-keys/tool-token', '/srv', '/srv/mcpack-gate', '/srv/mcpack-gate/private', '/srv/mcpack-tool', '/srv/mcpack-tool/key.pem', '/srv/mcpack-tool/token',
+    ]);
+    expect([moved[0], moved[2], moved[3], moved[4]]).toEqual([page[0], page[2], page[3], page[4]]);
   });
 
   it('a part of the page that prints something else says which lines, and one that runs too long says so', () => {

@@ -6,17 +6,18 @@
  * Commands:
  * - `stage --root <dir> [--dry-run]`: the installer's file placement (install-fixture.sh runs it, then does what
  *   needs root): Node copied root-owned, the reference launcher, the gate's code with its package closure, the Perl
- *   upstream, Q3's layout (`HOME` root's 0755, the private directory the gate user's 0700: manifests, token table,
- *   the upstream's secret file), the grant, and the secrets the harness's own accounts present (root's only). With
+ *   upstream, Q3's layout (`HOME` root's 0755, the private directory the gate user's 0700: manifests, token table),
+ *   the memory directories (the gate's `/run/mcpack-keys`: its keys and the upstream's secret file; the approver's
+ *   own: its token), the grant, and the two test tokens the harness presents itself (root's only). With
  *   `--dry-run` the paths are under `<dir>`, the launcher is rewritten to them, and the gate's `mcpack.mjs` passes
  *   MCPack's internal check seam (account and policy reads answered as a correctly installed gate's; the path walk
  *   real, with this user's files read as root's, so the layout's own modes are judged).
  * - `run --leg <installed|flow|own-user|service|declared> [--root <dir> --dry-run] [--fault view-differs]`: one leg.
  *   On the runner (CI=true, root) the roles run as their accounts through `setpriv`; in the dry run every role is
  *   this user, the agent starts the launcher directly, and the legs that need real accounts say so and pass nothing.
- * - `--role agent -- <command> [args]` and `--role approver --url <url>`: the puppets the legs start as mcpack-agent
- *   (an MCP client over stdio, driven by JSON lines) and mcpack-approver (an HTTPS client, its tokens and the proxy's
- *   certificate read from its first stdin line, never from its command line).
+ * - `--role agent -- <command> [args]` and `--role approver --url <url> --token-file <file>`: the puppets the legs start as mcpack-agent
+ *   (an MCP client over stdio, driven by JSON lines) and mcpack-approver (an HTTPS client: its own token read from
+ *   `--token-file`, in its memory directory; the test tokens and the proxy's certificate from its first stdin line).
  *
  * Every line any role prints is kept; at the end of a leg none may hold a secret, and no process's command line may.
  */
@@ -51,7 +52,7 @@ import { canonicalise, checkDelivery, checkHoldArgHashes, parseLedger } from '..
 import type { ExpectedDelivery } from '../../../examples/e2e/ledger.js';
 import { LARGE_REFUND, LOOKUP, SMALL_REFUND, UNPLANNED_REFUND, agentOwnKeys } from '../../../examples/e2e/requests.js';
 import { HEALTHY_IO_SOURCE } from '../../support/enforce.js';
-import { TOOL_URL, stageTool, toolLayoutOf } from './tool-layout.js';
+import { TOOL_URL, stageTool, toolLayoutOf, KEYS_DIR } from './tool-layout.js';
 
 // ─── Settings ──────────────────────────────────────────────────────────────────
 
@@ -102,6 +103,10 @@ export interface Layout {
   readonly perlScript: string;
   readonly home: string;
   readonly priv: string;
+  /** The gate's memory directory: the keys and the credentials it reads. */
+  readonly keysDir: string;
+  /** The approver's memory directory: its token. */
+  readonly approverDir: string;
   readonly journal: string;
   readonly socket: string;
   readonly secretsDir: string;
@@ -122,6 +127,8 @@ export function layoutOf(root: string): Layout {
     perlScript: `${root}/opt/mcpack-perl/server.pl`,
     home,
     priv,
+    keysDir: `${root}${KEYS_DIR}`,
+    approverDir: `${root}/run/mcpack-approver`,
     journal: `${priv}/journal`,
     socket: `${priv}/journal/approver/approver.sock`,
     secretsDir: `${root}/root/mcpack-separate-user`,
@@ -161,17 +168,17 @@ export function launcherText(fixture: string, root: string): string {
 /**
  * The dry run's `mcpack.mjs`: the package, with `createMCPackProxy` passing MCPack's internal check seam. The account
  * and policy reads answer as a correctly installed gate's (test/support/enforce.ts); the launch facts and the path walk
- * are read from the system, a file of this user's outside the private directory read as root's.
+ * are read from the system, a file of this user's outside the private directories read as root's.
  */
-export function dryShim(priv: string): string {
+export function dryShim(...privateDirs: readonly string[]): string {
   return `// The separate-user harness's dry run only (enforce-example.ts writes it): never installed on the runner.
 import { startProxy } from './node_modules/@llvs/mcpack/dist/proxy.js';
 import { systemLstat } from './node_modules/@llvs/mcpack/dist/enforce/walk.js';
 export { fileKeyProvider } from '@llvs/mcpack';
 const HEALTHY = ${HEALTHY_IO_SOURCE};
 const ME = process.getuid();
-const PRIVATE = ${JSON.stringify(priv)};
-const isPrivate = (path) => path === PRIVATE || path.startsWith(PRIVATE + '/');
+const PRIVATE = ${JSON.stringify(privateDirs)};
+const isPrivate = (path) => PRIVATE.some((dir) => path === dir || path.startsWith(dir + '/'));
 const { launch: _launch, scriptIsFile: _script, lstat: _lstat, readdir: _readdir, commandHeader: _header, pathFacts: _facts, ...accounts } = HEALTHY;
 const seam = Object.freeze({
   ...accounts,
@@ -241,7 +248,10 @@ function normaliseModes(dir: string): void {
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 const newToken = (): string => randomBytes(32).toString('base64url');
 
-/** The secrets the harness's accounts present: root's only (0600 in a 0700 directory). */
+/** The tokens only the harness presents, which the gate holds as digests: root's only (0600 in a 0700 directory). */
+type TestTokens = Pick<Secrets, 'agentMcp' | 'self'>;
+
+/** Every secret of a run: what no log line may hold. */
 interface Secrets {
   readonly approver: string;
   readonly agentMcp: string;
@@ -304,7 +314,7 @@ function stage(root: string, dry: boolean): void {
   dir(layout.gateDir, 0o755);
   copyFileSync(join(HERE, 'gate.mjs'), join(layout.gateDir, 'gate.mjs'));
   for (const name of UPSTREAM_FILES) copyFileSync(join(REPO, 'examples/e2e', name), join(layout.gateDir, name));
-  writeFileSync(join(layout.gateDir, 'mcpack.mjs'), dry ? dryShim(layout.priv) : "export { createMCPackProxy, fileKeyProvider } from '@llvs/mcpack';\n");
+  writeFileSync(join(layout.gateDir, 'mcpack.mjs'), dry ? dryShim(layout.priv, layout.keysDir) : "export { createMCPackProxy, fileKeyProvider } from '@llvs/mcpack';\n");
   const modules = join(layout.gateDir, 'node_modules');
   const closure = packageClosure(REPO, ['@modelcontextprotocol/server', '@modelcontextprotocol/client']);
   for (const name of closure) cpSync(join(REPO, 'node_modules', name), join(modules, name), { recursive: true, verbatimSymlinks: true });
@@ -349,6 +359,17 @@ function stage(root: string, dry: boolean): void {
     chmodSync(path, 0o600);
     return path;
   };
+  // The memory directories (install-fixture.sh makes them and checks their file system): what an earlier run left is
+  // removed, never the directory, which may be a mount.
+  dir(layout.keysDir, 0o700);
+  dir(layout.approverDir, 0o700);
+  const secretFile = (path: string, value?: string): void => {
+    rmSync(path, { force: true });
+    if (value === undefined) return;
+    writeFileSync(path, `${value}\n`, { mode: 0o600 });
+    chmodSync(path, 0o600);
+  };
+  secretFile(join(layout.keysDir, 'keys.json'));
   const flowManifest = privateFile('manifest-flow.json', readFileSync(join(REPO, 'examples/e2e/manifest.json'), 'utf8'));
   const pins = JSON.parse(mcpackSync(['manifest', 'pins', '--upstream', 'perl', '--json', '--', perlProgram, layout.perlScript])) as { tools: unknown[] };
   const perlManifest = privateFile(
@@ -378,13 +399,15 @@ function stage(root: string, dry: boolean): void {
       2,
     )}\n`,
   );
-  privateFile('upstream-token', `${secrets.upstream}\n`);
-  say(`the private directory: ${layout.priv} (manifest-flow.json, manifest-perl.json, tokens.json: SHA-256 digests only, upstream-token)`);
+  say(`the private directory: ${layout.priv} (manifest-flow.json, manifest-perl.json, tokens.json: SHA-256 digests only)`);
+  secretFile(join(layout.keysDir, 'upstream-token'), secrets.upstream);
+  secretFile(join(layout.approverDir, 'approver.token'), secrets.approver);
+  say(`the memory directories: ${layout.keysDir} (upstream-token), ${layout.approverDir} (approver.token)`);
 
   // The tool server that runs as its own user (21B §6.3), and its deployment's manifest: the same tools and rules.
   const tool = toolLayoutOf(at);
   const toolPackages = packageClosure(REPO, ['@modelcontextprotocol/server', '@modelcontextprotocol/node']);
-  const toolCredential = stageTool(at, { repo: REPO, node: layout.node, packages: toolPackages, normaliseModes });
+  stageTool(at, { repo: REPO, node: layout.node, packages: toolPackages, normaliseModes });
   const example = JSON.parse(readFileSync(flowManifest, 'utf8')) as Record<string, unknown>;
   const toolManifest = privateFile('manifest-tool.json', `${JSON.stringify({ ...example, deployment: { id: 'mcpack-separate-user-tool', generation: 1 } }, null, 2)}\n`);
   say(`the tool server as its own user: ${tool.code} (its code), ${tool.data} (its certificate, key and credential), ${tool.unit}, ${tool.ca}`);
@@ -393,6 +416,7 @@ function stage(root: string, dry: boolean): void {
   const deployment = {
     profile: 'flow',
     private: layout.priv,
+    keys: layout.keysDir,
     identity: IDENTITY,
     launcher: {
       wrapper: layout.launcher,
@@ -407,9 +431,9 @@ function stage(root: string, dry: boolean): void {
   writeFileSync(join(layout.gateDir, 'deployment.json'), `${JSON.stringify(deployment, null, 2)}\n`, { mode: 0o644 });
   say(`deployment.json: profile flow, manifests ${deployment.flow.manifestHash.slice(0, 19)}… and ${deployment.perl.manifestHash.slice(0, 19)}…`);
 
-  // The harness's own secrets, and the grant (§1.3) for install-fixture.sh to check with visudo and install.
+  // The tokens only the harness presents, and the grant (§1.3) for install-fixture.sh to check with visudo and install.
   dir(layout.secretsDir, 0o700);
-  writeFileSync(join(layout.secretsDir, 'secrets.json'), `${JSON.stringify({ ...secrets, tool: toolCredential } satisfies Secrets)}\n`, { mode: 0o600 });
+  writeFileSync(join(layout.secretsDir, 'secrets.json'), `${JSON.stringify({ agentMcp: secrets.agentMcp, self: secrets.self } satisfies TestTokens)}\n`, { mode: 0o600 });
   chmodSync(join(layout.secretsDir, 'secrets.json'), 0o600);
   const grant = [
     "# The separate-user job's one grant (contracts draft §1.3): mcpack-agent runs the launcher as mcpack-gate, with no argument.",
@@ -505,13 +529,15 @@ function httpsJson(base: string, method: string, path: string, body: unknown, be
   });
 }
 
-/** The approver: HTTPS to the proxy. Its first stdin line is `{ ca, tokens }`; then `{ id, method, path, body?, token }` lines. */
-async function approverRole(base: string): Promise<number> {
+/** The approver: HTTPS to the proxy, with its own token from `tokenFile`. Its first stdin line is `{ ca, tokens }`; then `{ id, method, path, body?, token }` lines. */
+async function approverRole(base: string, tokenFile: string): Promise<number> {
+  const own = readFileSync(tokenFile, 'utf8').trim();
   let setup: { ca: string; tokens: Record<string, string> } | undefined;
   for await (const line of createInterface({ input: process.stdin })) {
     const message = JSON.parse(line) as { id: number; method: string; path: string; body?: unknown; token: string } & typeof setup;
     if (setup === undefined) {
-      setup = message as unknown as { ca: string; tokens: Record<string, string> };
+      const given = message as unknown as { ca: string; tokens: Record<string, string> };
+      setup = { ca: given.ca, tokens: { ...given.tokens, approver: own } };
       emit({ event: 'ready' });
       continue;
     }
@@ -830,7 +856,7 @@ async function legInstalled(ctx: Ctx): Promise<void> {
     '--journal',
     layout.journal,
     '--keys',
-    join(layout.priv, 'keys.json'),
+    join(layout.keysDir, 'keys.json'),
     '--manifest',
     join(layout.priv, 'manifest-flow.json'),
     '--wrapper',
@@ -916,9 +942,9 @@ export async function startApproverSide(ctx: Ctx, socket: string): Promise<{ rea
   const listening = await proxy.waitFor('out', (line) => line.startsWith('tls-proxy: listening on 127.0.0.1:'));
   check(listening !== undefined, 'proxy', `the TLS proxy runs as ${ctx.dry ? 'this user' : 'mcpack-gate'}: ${listening ?? 'not listening'}; its backend is the gate's approver socket ${socket}`, proxy.out.join('\n'));
   const url = `https://127.0.0.1:${listening.slice('tls-proxy: listening on 127.0.0.1:'.length)}`;
-  const approver = startProc(ctx, 'approver', 'mcpack-approver', roleArgv(ctx, ['--role', 'approver', '--url', url]), true);
-  approver.writeLine({ ca: cert, tokens: { approver: secrets.approver, agentMcp: secrets.agentMcp, self: secrets.self } });
-  check((await approver.event('ready')) !== undefined, 'approver', `the approver runs as ${ctx.dry ? 'this user' : 'mcpack-approver'}, its tokens and the proxy's certificate on stdin`, approver.err.join('\n'));
+  const approver = startProc(ctx, 'approver', 'mcpack-approver', roleArgv(ctx, ['--role', 'approver', '--url', url, '--token-file', join(ctx.layout.approverDir, 'approver.token')]), true);
+  approver.writeLine({ ca: cert, tokens: { agentMcp: secrets.agentMcp, self: secrets.self } });
+  check((await approver.event('ready')) !== undefined, 'approver', `the approver runs as ${ctx.dry ? 'this user' : 'mcpack-approver'}, its token in its memory directory, the test tokens and the proxy's certificate on stdin`, approver.err.join('\n'));
   const api: ApproverApi = (method, path, token, body) =>
     approver.request({ method, path, token, ...(body === undefined ? {} : { body }) });
   return { proxy, approver, api };
@@ -1439,9 +1465,20 @@ export function contextOf(root: string, dry: boolean, fault?: Fault): Ctx {
     layout,
     dry,
     fault,
-    secrets: JSON.parse(readFileSync(join(layout.secretsDir, 'secrets.json'), 'utf8')) as Secrets,
+    secrets: readSecrets(layout),
     node: dry ? process.execPath : layout.node,
     procs: [],
+  };
+}
+
+/** The test tokens from the harness's file; the others from the memory directory of whoever reads them. */
+function readSecrets(layout: Layout): Secrets {
+  const read = (path: string): string => readFileSync(path, 'utf8').trim();
+  return {
+    ...(JSON.parse(read(join(layout.secretsDir, 'secrets.json'))) as TestTokens),
+    approver: read(join(layout.approverDir, 'approver.token')),
+    upstream: read(join(layout.keysDir, 'upstream-token')),
+    tool: read(toolLayoutOf(layout.root).gateToken),
   };
 }
 
@@ -1483,7 +1520,7 @@ export function optionOf(args: readonly string[], name: string): string | undefi
 async function main(args: readonly string[]): Promise<number> {
   if (args[0] === '--role') {
     if (args[1] === 'agent' && args[2] === '--' && args.length > 3) return agentRole(args[3]!, args.slice(4));
-    if (args[1] === 'approver' && args[2] === '--url' && args[3] !== undefined) return approverRole(args[3]);
+    if (args[1] === 'approver' && args[2] === '--url' && args[3] !== undefined && args[4] === '--token-file' && args[5] !== undefined) return approverRole(args[3], args[5]);
   }
   if (args[0] === 'stage') {
     const dry = args.includes('--dry-run');
@@ -1514,7 +1551,7 @@ async function main(args: readonly string[]): Promise<number> {
     }
     return runLeg(leg as Leg, optionOf(args, '--root') ?? '', dry, fault as Fault | undefined);
   }
-  out('usage: enforce-example.ts stage --root <dir> [--dry-run] | run --leg <leg> [--dry-run --root <dir>] [--fault view-differs] | --role agent -- <command> | --role approver --url <url>');
+  out('usage: enforce-example.ts stage --root <dir> [--dry-run] | run --leg <leg> [--dry-run --root <dir>] [--fault view-differs] | --role agent -- <command> | --role approver --url <url> --token-file <file>');
   return 2;
 }
 

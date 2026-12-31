@@ -30,6 +30,7 @@ import type { Message } from './support/https-upstream.js';
 import { lockTable } from './support/journal-gate.js';
 import { createStdioPair } from './support/line-transport.js';
 import { separateApprover, separateApproverMapping } from './support/separate-approver.js';
+import { memoryKeys } from './support/memory-keys.js';
 
 // Real children and flushes: room for a runner several times slower than the machine this was written on.
 vi.setConfig({ testTimeout: 90_000, hookTimeout: 90_000 });
@@ -143,7 +144,7 @@ function ownTools() {
 // ─── The gate ──────────────────────────────────────────────────────────────────
 
 const key = (id: string) => ({ active: { id, key: randomBytes(32) } });
-const KEYS = { request: key('r1'), requestState: key('s1'), content: key('c1'), webhook: key('w1'), principal: key('p1') };
+const KEYS = memoryKeys({ request: key('r1'), requestState: key('s1'), content: key('c1'), webhook: key('w1'), principal: key('p1') });
 /** A call with an `n` over 100 is held. */
 const RULE = { needsPlan: false, effect: 'write', hold: { when: [{ id: 'over_100', arg: '/n', op: 'gt', value: 100 }], approverRole: 'finance' }, deadLetter: { role: 'finance' }, sideEffects: 'once' };
 const FREE = { needsPlan: false, sideEffects: 'none' };

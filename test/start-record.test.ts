@@ -39,6 +39,7 @@ import { enforceFixture, HEALTHY_IO, PROXY_FIXTURES } from './support/enforce.js
 import { startHttpsUpstream } from './support/https-upstream.js';
 import { digestTag, POLICY_HASH, SETTING, T0 } from './support/journal-builder.js';
 import { journalHome, lockTable, memoryLocks } from './support/journal-gate.js';
+import { inMemory } from './support/memory-keys.js';
 
 // Real children and flushes: room for a runner several times slower than the machine this was written on.
 vi.setConfig({ testTimeout: 90_000, hookTimeout: 90_000 });
@@ -99,7 +100,7 @@ function deployment(tools: readonly ToolDefinition[], source: string) {
   const lines: string[] = [];
   const shared = (generation = 1, keys: object = KEYS) => {
     const manifest = file('manifest.json', JSON.stringify({ mcpackManifest: 1, deployment: { id: 'start-test', generation }, rulebook: null, tools: tools.map((tool) => manifestToolEntry(tool, source)) }));
-    return { allowAll: true, keys, manifest: { file: manifest, hash: loadManifest(manifest).hash }, journal: { dir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 } };
+    return { allowAll: true, keys: inMemory(keys), manifest: { file: manifest, hash: loadManifest(manifest).hash }, journal: { dir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 } };
   };
   const internal = (): AssembleInternals => ({
     enforceIo: HEALTHY_IO,

@@ -76,6 +76,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { HEALTHY_IO_SOURCE } from './enforce.js';
+import { MEMORY_KEYS_SOURCE } from './memory-keys.js';
 import { completeLines } from './complete-lines.js';
 
 /** The repository's built package. */
@@ -513,7 +514,8 @@ try {
       ...(identity === undefined ? { defaultRole: 'agent' } : { identity }),
       roleMapping: (p) => (p.subject.startsWith('fin') ? 'finance' : p.subject.startsWith('op') ? 'ops' : p.subject.startsWith('agent') ? 'agent' : undefined),
       ...(detector === undefined ? {} : { riskEngine: detector }),
-      keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: contentKeys, webhook: keyOf('w1'), principal: principalKeys },
+      // An enforcing copy gives its keys through a provider of the tests' own; the others keep the fields.
+      keys: (enforceOn ? ${MEMORY_KEYS_SOURCE} : (fields) => fields)({ request: keyOf('r1'), requestState: keyOf('s1'), content: contentKeys, webhook: keyOf('w1'), principal: principalKeys }),
       manifest: { file: manifestFile, hash: loadManifest(manifestFile).hash },
       journal: { dir: cfg.journalDir, fsyncProbe: cfg.fsyncProbe, durableWaitTimeoutMs: tweak.durableWaitTimeoutMs ?? cfg.durableWaitTimeoutMs },
       ...(evidenceConfig === undefined ? {} : { evidence: evidenceConfig }),

@@ -35,6 +35,7 @@ import type { EvidenceRecord } from '../../src/state/store.js';
 import { CopyProcess, DIST } from '../support/copy-runner.js';
 import { completeLines } from '../support/complete-lines.js';
 import { HEALTHY_IO_SOURCE } from '../support/enforce.js';
+import { MEMORY_KEYS_SOURCE } from '../support/memory-keys.js';
 
 const roots: string[] = [];
 const children: ChildProcessWithoutNullStreams[] = [];
@@ -123,7 +124,7 @@ try {
       roles: { agent: { tools: '*' }, finance: { tools: '*' } },
       identity,
       roleMapping: [{ when: { issuer: approverIssuer, subject: 'fin-approver' }, role: 'finance' }],
-      keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') },
+      keys: ${MEMORY_KEYS_SOURCE}({ request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') }),
       manifest: { file: manifestFile, hash: loadManifest(manifestFile).hash },
       journal: { dir: cfg.journalDir, fsyncProbe: 'off' },
       evidence: { sink },

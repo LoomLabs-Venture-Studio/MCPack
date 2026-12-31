@@ -6,7 +6,7 @@
  * journal.
  *
  * - **What it serves** is read from `deployment.json` beside it, which the operator writes as root: the private
- *   directory, the launcher's facts as `config.enforce.launcher` states them, and whether the operator vouches for
+ *   directory, the key file's directory (`keys`), the launcher's facts as `config.enforce.launcher` states them, and whether the operator vouches for
  *   WSL's Windows side (`windowsSideTrusted`). The manifest's hash is read from `manifest.sha384` beside it.
  * - **Enforce mode** with no argument: `config.enforce` is the launcher's statement. `--watch` (only a client of the
  *   gate's own user can pass it: the launcher passes none) leaves `config.enforce` out and uses a journal of its own
@@ -53,6 +53,8 @@ await say(`environment names ${Object.keys(process.env).sort().join(',')}`);
 
 const deployment = JSON.parse(readFileSync(join(here, 'deployment.json'), 'utf8'));
 const priv = deployment.private;
+/** Where `keys.json` is: a directory in memory, where the machine has one. */
+const keys = deployment.keys;
 
 const declaration = {
   noAgentRunsAsGateUser: true,
@@ -68,7 +70,7 @@ const config = {
   roles: { agent: { tools: ['counting.lookup_invoice', 'counting.issue_refund'] }, finance: { tools: [] } },
   upstreams: [{ id: 'counting', transport: 'stdio', command: process.execPath, args: [join(here, 'counting-upstream.mjs')] }],
   manifest: { file: join(priv, 'manifest.json'), hash: readFileSync(join(here, 'manifest.sha384'), 'utf8').trim() },
-  keys: fileKeyProvider({ path: join(priv, 'keys.json') }),
+  keys: fileKeyProvider({ path: join(keys, 'keys.json') }),
   journal: { dir: join(priv, watch ? 'watch-journal' : 'journal') },
   identity: { static: { issuer: 'static', subject: 'mcpack-agent', tenant: 'local', userKey: JSON.stringify(['board-run', 'agent']), role: 'agent' } },
   ...(watch ? {} : { enforce: { launcher: deployment.launcher, upstreamCode: [here], declaration } }),

@@ -5,13 +5,15 @@
 # 1. enforce-example.ts `stage` places the files: Node copied to /opt/mcpack-node/bin/node and /usr/bin/node linked
 #    to it; the reference launcher at /usr/local/sbin/mcpack-gate-launcher; the gate's code in /opt/mcpack-gate
 #    (gate.mjs, the counting upstream, @llvs/mcpack and its SDK closure); the Perl upstream in /opt/mcpack-perl;
-#    HOME /srv/mcpack-gate (0755) and its private directory (0700: the manifests, the token table's digests, the
-#    upstream's secret file); the tool server that runs as its own user (21B §6.3: its code in /opt/mcpack-tool, its
+#    HOME /srv/mcpack-gate (0755) and its private directory (0700: the manifests, the token table's digests); the
+#    gate's memory directory /run/mcpack-keys (0700: the upstream's secret file, the gate's copy of the tool server's
+#    credential) and the approver's own, /run/mcpack-approver (0700: its token); the tool server that runs as its own user (21B §6.3: its code in /opt/mcpack-tool, its
 #    data, certificate, key and credential in /srv/mcpack-tool, its service file, and the gate's CA file and copy of
 #    the credential); and, root's only, the harness's own secrets and the grant.
 # 2. Then what needs root: the code and HOME root's, the private directory the gate user's; the grant checked with
-#    visudo and installed as /etc/sudoers.d/mcpack-gate; the deployment keys made by the gate's user
-#    (`mcpack keys init`, its key IDs kept for the auditor).
+#    visudo and installed as /etc/sudoers.d/mcpack-gate; the deployment keys made by the gate's user in its memory
+#    directory (`mcpack keys init`, its key IDs kept for the auditor). Before anything is written there, each memory
+#    directory must be on tmpfs or ramfs.
 #
 # It refuses to run unless CI=true and it runs as root. `--dry-run --root <dir>` places the same files under <dir> as
 # the current user (the launcher rewritten to them, the gate's import shim passing MCPack's check seam) and prints
@@ -57,6 +59,8 @@ here="$(cd "$(dirname "$0")" && pwd -P)"
 repo="$(cd "$here/../../.." && pwd -P)"
 loader="file://$repo/node_modules/tsx/dist/loader.mjs"
 priv="$root/srv/mcpack-gate/private"
+keys="$root/run/mcpack-keys"
+approver="$root/run/mcpack-approver"
 secrets="$root/root/mcpack-separate-user"
 
 privileged() {
@@ -67,6 +71,20 @@ privileged() {
     "$@"
   fi
 }
+
+# The memory directories, checked before a key or a token is written into them.
+if [ "$dry" -eq 1 ]; then
+  echo "install: (dry run, not run) the check that $keys and $approver are on tmpfs or ramfs"
+else
+  for memory in "$keys" "$approver"; do
+    install -d -m 0700 "$memory"
+    fs="$(stat -f -c %T "$memory")"
+    case "$fs" in
+      tmpfs | ramfs) echo "install: $memory is on $fs" ;;
+      *) echo "install-fixture: $memory is on $fs, not on tmpfs or ramfs: keys and tokens must not be written to a disk" >&2; exit 1 ;;
+    esac
+  done
+fi
 
 # 1. The files.
 if [ "$dry" -eq 1 ]; then
@@ -79,7 +97,8 @@ fi
 # already: stage runs the page's commands, by which each user writes its own files.
 privileged chown -R root:root "$root/opt/mcpack-node" "$root/opt/mcpack-gate" "$root/opt/mcpack-perl" "$root/usr/local/sbin/mcpack-gate-launcher"
 privileged chown root:root "$root/srv" "$root/srv/mcpack-gate"
-privileged chown -R mcpack-gate:mcpack-gate "$priv"
+privileged chown -R mcpack-gate:mcpack-gate "$priv" "$keys"
+privileged chown -R mcpack-approver:mcpack-approver "$approver"
 privileged chown -R root:root "$root/opt/mcpack-tool" "$root/etc/systemd/system/mcpack-tool.service"
 
 # 3. The grant (§1.3): checked, then installed.
@@ -91,22 +110,22 @@ if [ "$dry" -eq 1 ]; then
   echo "install: the grant placed at $root/etc/sudoers.d/mcpack-gate (dry run)"
 fi
 
-# 4. The deployment keys, made by the gate's user in its private directory; their IDs (not the keys) for the auditor.
+# 4. The deployment keys, made by the gate's user in its memory directory; their IDs (not the keys) for the auditor.
 if [ "$dry" -eq 1 ]; then
-  "$node" "$repo/dist/bin/mcpack.js" keys init "$priv/keys.json" --json > "$secrets/key-ids.json"
+  "$node" "$repo/dist/bin/mcpack.js" keys init "$keys/keys.json" --json > "$secrets/key-ids.json"
 else
   /usr/bin/setpriv --reuid=mcpack-gate --regid=mcpack-gate --init-groups -- /usr/bin/env -i PATH=/usr/bin:/bin HOME=/ \
-    "$root/opt/mcpack-node/bin/node" "$repo/dist/bin/mcpack.js" keys init "$priv/keys.json" --json > "$secrets/key-ids.json"
+    "$root/opt/mcpack-node/bin/node" "$repo/dist/bin/mcpack.js" keys init "$keys/keys.json" --json > "$secrets/key-ids.json"
 fi
 chmod 0600 "$secrets/key-ids.json"
 if [ "$dry" -eq 1 ]; then who="this user"; else who="mcpack-gate"; fi
-echo "install: mcpack keys init $priv/keys.json (as $who): key IDs kept in $secrets/key-ids.json"
+echo "install: mcpack keys init $keys/keys.json (as $who): key IDs kept in $secrets/key-ids.json"
 
 # 5. What was built, for the log.
 for path in "$root/opt/mcpack-node/bin/node" "$root/usr/bin/node" "$root/usr/local/sbin/mcpack-gate-launcher" "$root/opt/mcpack-gate" \
   "$root/opt/mcpack-gate/gate.mjs" "$root/opt/mcpack-gate/deployment.json" "$root/opt/mcpack-perl/server.pl" "$root/srv/mcpack-gate" "$priv" \
-  "$priv/keys.json" "$priv/manifest-flow.json" "$priv/manifest-perl.json" "$priv/tokens.json" "$priv/upstream-token" \
-  "$priv/tool-token" "$root/opt/mcpack-gate/tool-ca.pem" "$root/opt/mcpack-tool" "$root/etc/systemd/system/mcpack-tool.service" \
+  "$keys" "$approver" "$keys/keys.json" "$priv/manifest-flow.json" "$priv/manifest-perl.json" "$priv/tokens.json" "$keys/upstream-token" \
+  "$keys/tool-token" "$approver/approver.token" "$root/opt/mcpack-gate/tool-ca.pem" "$root/opt/mcpack-tool" "$root/etc/systemd/system/mcpack-tool.service" \
   "$root/srv/mcpack-tool" "$root/srv/mcpack-tool/cert.pem" "$root/srv/mcpack-tool/key.pem" "$root/srv/mcpack-tool/token"; do
   echo "install: $(stat -c '%A %U:%G' "$path") $path"
 done
