@@ -487,6 +487,21 @@ describe('rulebook: enforce mode and schema checks', () => {
     expect(warnings).toContain(
       'MCPack: tool "push" can be held and has a string argument without maxLength; a held call\'s canonical request must fit 8192 bytes, and a larger one is denied.',
     );
+    // More than one holdable tool: one line, with the count and, past five, `and <n> more`.
+    const open = obj({ note: { type: 'string' } });
+    const many = (count: number): string[] => {
+      const names = Array.from({ length: count }, (_, i) => `t${i + 1}`);
+      const rule = { needsPlan: true, effect: 'x', hold: { approvalThreshold: 1, approverRole: 'release-manager' } };
+      const rb = { ...clone(), tools: { ...clone().tools, ...Object.fromEntries(names.map((name) => [name, rule])) } };
+      for (const name of names) rb.tools[name].measure = { arg: '/n', unit: 'units' };
+      const added = names.map((name) => ({ name, inputSchema: obj({ n: { type: 'integer', minimum: 0 }, note: open.properties!.note }) }));
+      return load(rb, { tools: [...TOOLS, ...added] }).warnings.filter((w) => w.includes('without maxLength'));
+    };
+    const rest = 'a string argument without maxLength';
+    const advice = "; a held call's canonical request must fit 8192 bytes, and a larger one is denied.";
+    expect(many(2)).toEqual([`MCPack: 2 tools can be held and have ${rest}: "t1", "t2"${advice}`]);
+    expect(many(5)).toEqual([`MCPack: 5 tools can be held and have ${rest}: "t1", "t2", "t3", "t4", "t5"${advice}`]);
+    expect(many(139)).toEqual([`MCPack: 139 tools can be held and have ${rest}: "t1", "t2", "t3", "t4", "t5" and 134 more${advice}`]);
     // A tool that is never held gets none.
     const quiet = TOOLS.map((t) => (t.name === 'search_docs' ? { ...t, inputSchema: obj({ query: { type: 'string' } }) } : t));
     expect(load(EXAMPLE, { tools: quiet }).warnings.some((w) => w.includes('without maxLength'))).toBe(false);
