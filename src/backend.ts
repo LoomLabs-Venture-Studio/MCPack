@@ -505,34 +505,21 @@ function checkedResult(name: string, result: unknown): CallToolResult {
   return isCallToolResult(result) ? result : invalidResult(name);
 }
 
-/** True for an object literal, or one with no prototype: what JSON reads whole. */
-function isPlainObject(value: unknown): boolean {
-  if (typeof value !== 'object' || value === null) return false;
-  const prototype: unknown = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-}
-
 /**
- * A build-mode handler's result, when it has a `content` array, as one plain copy that was checked: what is sent is
- * what was checked, and no getter or `toJSON` is read after that. The copy is what
- * `JSON.parse(JSON.stringify(result))` gives, as the response hook's is (contracts §3.5).
- *
- * A class can define members as getters, which JSON alone would leave out. For a result or a content part that isn't
- * a plain object, the schema's parse is copied instead: it reads them, as the SDK does before it writes a result.
+ * A build-mode handler's result, when it has a `content` array, as one plain copy that was checked. The schema's parse
+ * reads the handler's result, and the copy is the JSON of what that parse gives, not of the handler's own object: that
+ * is what the SDK would send. So a class's getters are read at every depth the schema knows, and members it doesn't
+ * know inside a content part are left out. It is the copy that goes back, so no getter or `toJSON` of the handler's is
+ * read after this.
  *
  * A result the schema refuses is the invalid-result failure. So is one with no valid copy (a cycle, a `BigInt`, a
  * getter or `toJSON` that throws), which the transport couldn't write, so the caller would get no answer; that one
  * is marked ({@link isUncopied}).
  */
 function checkedCopy(name: string, result: CallToolResult): CallToolResult {
-  if (!isCallToolResult(result)) return invalidResult(name);
-  let source: unknown = result;
-  if (!isPlainObject(result) || !result.content.every(isPlainObject)) {
-    const parsed = specTypeSchemas.CallToolResult['~standard'].validate(result);
-    if (parsed instanceof Promise || parsed.issues !== undefined) return uncopied(name);
-    source = parsed.value;
-  }
-  const copy: unknown = JSON.parse(JSON.stringify(source));
+  const parsed = specTypeSchemas.CallToolResult['~standard'].validate(result);
+  if (parsed instanceof Promise || parsed.issues !== undefined) return invalidResult(name);
+  const copy: unknown = JSON.parse(JSON.stringify(parsed.value));
   return isCallToolResult(copy) ? copy : uncopied(name);
 }
 

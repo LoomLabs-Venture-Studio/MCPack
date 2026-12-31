@@ -12,7 +12,7 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 ### Results JSON can't hold
 
 - **An own handler's or a wrapped server's result that JSON can't hold is answered at once** as `Tool "<name>" failed: the tool returned an invalid result`: a cycle, a `BigInt`, or a getter or `toJSON` that throws. It is recorded and charged as any invalid result is. The tool did run. With a response hook, the hook isn't run on it and the person is marked `response_error`, as for any answer that can't be copied.
-- **The result sent is the one that was checked.** MCPack takes one plain JSON copy of a result with a `content` array, so a getter or `toJSON` isn't read again. In code, the backend no longer returns the handler's or wrapped server's own object. On one Mac the copy took about 25 ms for 10 MiB.
+- **The result sent is the one that was checked.** For a result with a `content` array, MCPack parses it once with the SDK's schema and takes one plain JSON copy of what the parse gives, as the SDK would send it. A getter or `toJSON` isn't read again. Members the schema doesn't know inside a content part are gone before the response hook, the stored result and a check-back see the answer. A `structuredContent` that is a `Map`, `Set`, `Promise` or a class with only getters is sent as `{}`, as JSON gives it. In code, the backend no longer returns the handler's or wrapped server's own object. On one Mac the copy took about 22 ms for a 10 MiB text and 15 ms for 100,000 rows; before, under 0.1 ms.
 
 ### Search over the caller's own tools
 

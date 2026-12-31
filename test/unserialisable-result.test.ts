@@ -63,14 +63,11 @@ describe('build mode: the caller is answered', () => {
     expect(c.lastResultJson()).not.toContain('CANARY');
   });
 
-  it('what is sent is what was checked: a result that answers differently the second time', async () => {
-    // Read once by the check of what the handler gave, once for the copy; the copy is checked again and is what goes.
-    const answering = (later: unknown) => {
-      let reads = 0;
-      return client(() => ({ content: [{ type: 'text', get text() { return (reads += 1) === 1 ? 'first' : later; } }] }));
-    };
-    expect(await (await answering('second')).callTool('t')).toEqual({ content: [said('second')] });
-    expect(await (await answering(1)).callTool('t')).toEqual(invalid('t'));
+  it('what is sent is what was checked: the first answer of a result that answers differently the second time', async () => {
+    let reads = 0;
+    const getter = await client(() => ({ content: [{ type: 'text', get text() { return (reads += 1) === 1 ? 'first' : 1; } }] }));
+    expect(await getter.callTool('t')).toEqual({ content: [said('first')] });
+    expect(reads).toBe(1);
     let turns = 0;
     const json = await client(() => ({ content: [], structuredContent: { toJSON: () => ((turns += 1) === 1 ? { n: 1 } : boom()) } }));
     expect(await json.callTool('t')).toEqual({ content: [], structuredContent: { n: 1 } });
@@ -105,6 +102,44 @@ describe('build mode: the caller is answered', () => {
       await c.callTool('t');
       expect(c.lastResultJson()).toBe(sent);
     }
+  });
+
+  // The handler's own object is never what is copied: the schema's parse of it is. These are the bytes `main` sent.
+  class TextFile {
+    get uri() { return 'file:///a'; }
+    get text() { return 'body'; }
+  }
+  class TypedFile {
+    uri = 'file:///a';
+    text = 'body';
+    get mimeType() { return 'text/plain'; }
+  }
+  class Note {
+    get audience() { return ['assistant']; }
+    get priority() { return 1; }
+  }
+  class Icon {
+    get src() { return 'https://x/i.png'; }
+    get sizes() { return ['48x48']; }
+  }
+  const link = { type: 'resource_link', uri: 'file:///a', name: 'n' };
+  const linked = (icon: string) => `{"content":[{"name":"n","icons":[${icon}],"uri":"file:///a","type":"resource_link"}]}`;
+  const below: [string, () => unknown, string][] = [
+    ['a resource from a class', () => ({ content: [{ type: 'resource', resource: new TextFile() }] }), '{"content":[{"type":"resource","resource":{"uri":"file:///a","text":"body"}}]}'],
+    ['a resource with a getter for an optional member', () => ({ content: [{ type: 'resource', resource: new TypedFile() }] }), '{"content":[{"type":"resource","resource":{"uri":"file:///a","mimeType":"text/plain","text":"body"}}]}'],
+    ['annotations from a class', () => ({ content: [{ ...said('a'), annotations: new Note() }] }), '{"content":[{"type":"text","text":"a","annotations":{"audience":["assistant"],"priority":1}}]}'],
+    ['inherited members in the result\'s _meta', () => ({ content: [], _meta: Object.create({ k: 'v' }) as object }), '{"_meta":{"k":"v"},"content":[]}'],
+    ['inherited members in a part\'s _meta', () => ({ content: [{ ...said('a'), _meta: Object.create({ k: 'v' }) as object }] }), '{"content":[{"type":"text","text":"a","_meta":{}}]}'],
+    ['a resource_link icon from a class', () => ({ content: [{ ...link, icons: [new Icon()] }] }), linked('{"src":"https://x/i.png","sizes":["48x48"]}')],
+    ['a resource_link icon that inherits', () => ({ content: [{ ...link, icons: [Object.create({ src: 'https://x/i.png' }) as object] }] }), linked('{"src":"https://x/i.png"}')],
+    ['a part\'s own toJSON', () => ({ content: [{ ...said('a'), toJSON: () => said('other') }] }), '{"content":[{"type":"text","text":"a"}]}'],
+    ['members the schema does not know: gone inside a part, kept on the result', () => ({ content: [{ ...said('a'), extra: 1 }], extra: 2 }), '{"content":[{"type":"text","text":"a"}],"extra":2}'],
+  ];
+
+  it.each(below)('%s is sent as before, byte for byte', async (_name, value, sent) => {
+    const c = await client(() => value());
+    await c.callTool('t');
+    expect(c.lastResultJson()).toBe(sent);
   });
 });
 

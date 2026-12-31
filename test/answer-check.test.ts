@@ -344,8 +344,7 @@ describe('no detector changes, holds or loses an answer', () => {
     const live = { content: [{ type: 'text' as const, text: 'first' }], structuredContent: { n: 1 } };
     const cyclic: Record<string, unknown> = { ...said('round') };
     cyclic.structuredContent = { self: cyclic };
-    const odd = said('odd');
-    (odd.content[0] as unknown as { toJSON(): unknown }).toJSON = () => 'no part any more';
+    const odd = { ...said('odd'), toJSON: () => 'no result any more' };
     const { engine, seen } = detector((ctx) => ((live.content[0]!.text = 'second'), (live.structuredContent.n = 2), void ctx, FOUND));
     const d = await served(build({ live: () => live, cyclic: () => cyclic, odd: () => odd }), { engine });
     expect(await d.call('live')).toEqual({ content: [{ type: 'text', text: 'first' }], structuredContent: { n: 1 } });
@@ -538,7 +537,7 @@ describe('RH-4: not in use means off', () => {
       const { store, seen } = counting();
       let copies = 0;
       const answer = said('fine');
-      Object.defineProperty(answer, 'toJSON', { value: () => ((copies += 1), said('fine')) });
+      Object.defineProperty(answer, 'toJSON', { enumerable: true, value: () => ((copies += 1), said('fine')) });
       const d = await served(build({ ok: () => answer }), { mode, engine: withoutHook, rulebook: rulebookOf({ ok: { needsPlan: false, effect: 'x', ...label } }), store });
       const before = { ...seen };
       // As the tool gave it.
