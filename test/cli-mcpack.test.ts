@@ -1607,8 +1607,8 @@ describe('BIN-8: manifest pins', () => {
   });
 
   it.each([
-    ['list-error', 'the upstream answered tools/list (page 1) with JSON-RPC error -32603: tools/list refused'],
-    ['list-error-page-2', 'the upstream answered tools/list (page 2) with JSON-RPC error -32603: tools/list refused'],
+    ['list-error', 'upstream "tracker": tools/list page 1 failed (JSON-RPC error -32603).'],
+    ['list-error-page-2', 'upstream "tracker": tools/list page 2 failed (JSON-RPC error -32603).'],
     ['malformed-list', 'the upstream\'s answer to tools/list (page 1) isn\'t a valid tools/list result'],
     [
       'lone-surrogate',
@@ -1624,22 +1624,30 @@ describe('BIN-8: manifest pins', () => {
     expect(await pinsOf(mode, ['--upstream', 'tracker'])).toEqual({ code: MCPACK_EXIT.invalid, stdout: '', stderr: `mcpack: ${message}\n` });
   });
 
-  // The upstream's own message is printed escaped, as every line is, and cut to 256 UTF-8 bytes after escaping, ending with "…".
+  /** A secret the upstream might hold, with characters a terminal would act on. */
+  const CANARY = 'CANARY-pins-password\u001b[2J\u202e';
+
+  function wordsFile(): string {
+    const file = join(UPSTREAM_LOGS, `words-${++upstreamLogs}.txt`);
+    writeFileSync(file, CANARY);
+    return `--message-file=${file}`;
+  }
+
   it.each([
-    ['256 bytes after escaping is printed whole', 'z'.repeat(256), 'z'.repeat(256)],
-    ['257 bytes is cut to 253 and "…" (256 bytes)', 'z'.repeat(257), `${'z'.repeat(253)}…`],
-    ['a very long one is escaped first, and never cut inside a character', `\u001b[2J!${'\u00e9'.repeat(100_000)}tail`, `\\u{1b}[2J!${'\u00e9'.repeat(121)}…`],
-    ['an escape at the limit is left out whole', `${'x'.repeat(250)}\u0007${'y'.repeat(100)}`, `${'x'.repeat(250)}…`],
-  ])('BIN-8: an upstream\'s JSON-RPC error message: %s (exit 3)', CHILD, async (_case, message, shown) => {
-    const file = join(UPSTREAM_LOGS, `message-${++upstreamLogs}.txt`);
-    writeFileSync(file, message);
-    const run = await pinsOf('list-error', ['--upstream', 'tracker'], { fixtureArgs: [`--message-file=${file}`] });
-    expect(run).toEqual({
-      code: MCPACK_EXIT.invalid,
-      stdout: '',
-      stderr: `mcpack: the upstream answered tools/list (page 1) with JSON-RPC error -32603: ${shown}\n`,
-    });
-    expect(Buffer.byteLength(shown)).toBeLessThanOrEqual(256);
+    ['error-on-initialize', MCPACK_EXIT.io, 'the upstream did not complete the MCP initialize handshake: it exited, closed its output or refused'],
+    ['list-error', MCPACK_EXIT.invalid, 'upstream "tracker": tools/list page 1 failed (JSON-RPC error -32603).'],
+    ['list-error-page-2', MCPACK_EXIT.invalid, 'upstream "tracker": tools/list page 2 failed (JSON-RPC error -32603).'],
+    ['malformed-list', MCPACK_EXIT.invalid, 'the upstream\'s answer to tools/list (page 1) isn\'t a valid tools/list result'],
+  ])('BIN-8: the upstream\'s words are printed nowhere: %s', CHILD, async (mode, code, message) => {
+    const run = await pinsOf(mode, ['--upstream', 'tracker'], { fixtureArgs: [wordsFile()] });
+    expect(run).toEqual({ code, stdout: '', stderr: `mcpack: ${message}\n` });
+  });
+
+  it('BIN-8: a tool\'s description and schema are pinned by digest, never printed', CHILD, async () => {
+    const run = await pinsOf('worded-tools', ['--upstream', 'tracker'], { fixtureArgs: [wordsFile()] });
+    expect(run).toMatchObject({ code: MCPACK_EXIT.ok, stderr: '' });
+    expect(run.stdout).not.toContain('CANARY');
+    expect((JSON.parse(run.stdout) as { name: string }[]).map((tool) => tool.name)).toEqual(['plain']);
   });
 
   it.each([

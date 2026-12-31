@@ -9,7 +9,8 @@
  *   connects to it with the same name and handshake, every page of
  *   `tools/list` is read by proxy mode's rules, and the command is stopped
  *   with the same close sequence (stdin end, then `SIGTERM`, then `SIGKILL`).
- *   Unlike startup, a failed page is never taken for an empty list.
+ *   Unlike startup, a failed page is never taken for an empty list. No
+ *   refusal repeats the command's words.
  * - **From a file** ({@link pinsFromFile}), for build and wrap mode: a JSON
  *   array of tools in their `tools/list` wire form.
  *
@@ -34,8 +35,8 @@ import {
   TOO_MANY_PAGES_TEXT,
   TWO_DEFINITIONS_TEXT,
   loadClientClass,
+  toolListPageText,
 } from '../backend.js';
-import { escapeForDisplay } from '../display.js';
 import { upstreamEnv } from '../proxy.js';
 import { UpstreamStartError, UpstreamStdioTransport } from '../transport/upstream-stdio.js';
 import { manifestToolPins, type ManifestToolEntry } from './manifest.js';
@@ -55,14 +56,6 @@ export const PINS_DEFAULT_TIMEOUT_MS = 30_000;
  * @since v2.0 (Phase 20)
  */
 export const PINS_MAX_TIMEOUT_MS = 600_000;
-
-/**
- * The most of an upstream's own JSON-RPC error message a refusal prints, in
- * UTF-8 bytes after escaping: 256, the "…" that ends a cut message included.
- *
- * @since v2.0 (Phase 20)
- */
-export const PINS_UPSTREAM_MESSAGE_MAX_BYTES = 256;
 
 /**
  * What `manifest pins` found: the upstream and its pins, or why there are
@@ -144,37 +137,10 @@ function connectFailure(error: unknown, timeoutMs: number): string {
   return 'the upstream did not complete the MCP initialize handshake: it exited, closed its output or refused';
 }
 
-const ELLIPSIS = '\u2026';
-const ELLIPSIS_BYTES = Buffer.byteLength(ELLIPSIS);
-
-/**
- * An upstream's own error message as a refusal prints it: escaped as the
- * `mcpack` command escapes every line (`forTerminal`: each invisible
- * character as a `\u{…}` escape, backslashes kept, so escaping the line again
- * changes nothing), then, past {@link PINS_UPSTREAM_MESSAGE_MAX_BYTES}, cut
- * and ended with "…". A cut never falls inside a character or an escape, and
- * the reading stops at the limit, however long the message.
- */
-function upstreamText(message: string): string {
-  const budget = PINS_UPSTREAM_MESSAGE_MAX_BYTES - ELLIPSIS_BYTES;
-  let text = '';
-  let kept = '';
-  let bytes = 0;
-  for (const ch of message) {
-    const piece = ch === '\\' ? ch : escapeForDisplay(ch);
-    bytes += Buffer.byteLength(piece);
-    if (bytes > PINS_UPSTREAM_MESSAGE_MAX_BYTES) return `${kept}${ELLIPSIS}`;
-    text += piece;
-    if (bytes <= budget) kept = text;
-  }
-  return text;
-}
-
 /** Why a page failed: an answer that can't be pinned is `invalid`; no answer is `io`. */
-function pageFailure(error: unknown, page: number, timeoutMs: number): Exclude<PinsOutcome, { status: 'ok' }> {
-  if (error instanceof ProtocolError) {
-    return { status: 'invalid', message: `the upstream answered tools/list (page ${page}) with JSON-RPC error ${error.code}: ${upstreamText(error.message)}` };
-  }
+function pageFailure(error: unknown, upstream: string, page: number, timeoutMs: number): Exclude<PinsOutcome, { status: 'ok' }> {
+  // The gate's own words for this: the command's message is never repeated.
+  if (error instanceof ProtocolError) return { status: 'invalid', message: toolListPageText(upstream, page, error) };
   if (error instanceof SdkError && error.code === SdkErrorCode.InvalidResult) {
     // The SDK's validator output quotes the answer; the operator can list the tools to see it.
     return { status: 'invalid', message: `the upstream's answer to tools/list (page ${page}) isn't a valid tools/list result` };
@@ -213,7 +179,7 @@ async function listEveryPage(
       }
       next = result.nextCursor;
     } catch (error: unknown) {
-      return pageFailure(error, page + 1, timeoutMs);
+      return pageFailure(error, upstream, page + 1, timeoutMs);
     }
     if (typeof next !== 'string' || next === '') break;
     if (seenCursors.has(next)) return refuse(REPEATED_CURSOR_TEXT);

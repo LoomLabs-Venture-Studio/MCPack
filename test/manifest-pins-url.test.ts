@@ -228,6 +228,12 @@ describe('HU-P1: exit 4, for files, connections and time', () => {
     ['500', { initialize: status(500) }, [], 'did not complete the MCP initialize handshake (HTTP 500)'],
     ['a status on a page, whatever its body says', { 'tools/list': status(502) }, [], 'tools/list page 1 failed (HTTP 502)'],
     ['a page that is not JSON', { 'tools/list': ({ response }) => void response.end('MARKER-server-text') }, [], 'tools/list page 1 failed (no usable answer)'],
+    [
+      'a JSON-RPC error to initialize',
+      { initialize: ({ response, message }) => void response.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'MARKER-server-text' } })) },
+      [],
+      'did not complete the MCP initialize handshake (no usable answer)',
+    ],
   ])('%s', async (_case, faults, more, expected) => {
     const upstream = await server(faults);
     await refused(await pins(upstream.url, ...more), 4, expected);
@@ -250,6 +256,16 @@ describe('HU-P1: exit 3, for an answer that can not be pinned', () => {
     void response.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'MARKER-server-text' } }));
   it.each<[string, Record<string, Fault>, string]>([
     ['a JSON-RPC error', { 'tools/list': rpcError }, 'tools/list page 1 failed (JSON-RPC error -32000)'],
+    [
+      'a JSON-RPC error on a later page',
+      {
+        'tools/list': (request) =>
+          request.message.params?.cursor === undefined
+            ? void request.response.end(answer(request.message, { tools: [tool('a')], nextCursor: '2' }))
+            : rpcError(request),
+      },
+      'tools/list page 2 failed (JSON-RPC error -32000)',
+    ],
     ['a malformed list', { 'tools/list': ({ response, message }) => void response.end(answer(message, { tools: 'MARKER-server-text' })) }, 'tools/list page 1 failed'],
     ['a repeated cursor', { 'tools/list': ({ response, message }) => void response.end(answer(message, { tools: [tool('a')], nextCursor: 'x' })) }, 'repeats a page cursor'],
     ['two definitions of one name', { 'tools/list': listOf(tool('a'), tool('a', { description: 'other' })) }, 'two different definitions'],

@@ -666,6 +666,15 @@ export const LISTED_TWICE_TEXT = ': tools/list gives one tool name twice.';
 export const TOO_MANY_PAGES_TEXT = `: tools/list has more than ${MAX_TOOL_LIST_PAGES.toLocaleString('en-US')} pages.`;
 
 /**
+ * A page of a server's `tools/list` that failed, as the gate's start and `mcpack manifest pins` tell the operator: the
+ * server, the page and the JSON-RPC error's code. Never the server's words, which can hold anything.
+ */
+export function toolListPageText(upstream: string, page: number, error: unknown): string {
+  const what = ProtocolError.isInstance(error) ? `JSON-RPC error ${Number((error as { code?: unknown }).code)}` : 'no usable answer';
+  return `upstream ${JSON.stringify(upstream)}: tools/list page ${page} failed (${what}).`;
+}
+
+/**
  * A page of `tools/list` after the first that failed. The message repeats the server's words, which wrap mode shows;
  * `page` and `cause` are for a refusal that doesn't (proxy mode's).
  */
