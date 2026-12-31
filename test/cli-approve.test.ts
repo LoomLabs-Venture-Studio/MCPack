@@ -18,7 +18,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
-import { promises as fsp } from 'node:fs';
+import { promises as fsp, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -769,6 +769,20 @@ describe('CLI-5: on Linux, over the socket or a loopback --url, the token file m
     // The open file is judged, by its descriptor.
     expect(asked).toHaveLength(places.length * 2);
     expect(asked.every((at) => typeof at === 'number')).toBe(true);
+  });
+
+  it('the token file is judged before a byte of it is read', async () => {
+    const api = await fakeApi();
+    const file = await tokenFile();
+    const later = randomBytes(32).toString('base64url');
+    SECRETS.push(later);
+    // The judge rewrites the open file, so whatever is read after it is what gets sent.
+    const rewrites: ApproveCliIo['fileSystem'] = () => {
+      writeFileSync(file.path, `${later}\n`);
+      return TMPFS;
+    };
+    expect((await cli(['list', '--socket', api.socketPath, '--token-file', file.path], linux(), rewrites)).code).toBe(APPROVE_EXIT.ok);
+    expect(api.seen).toEqual([`Bearer ${later}`]);
   });
 
   it('a file system MCPack can\'t read is refused too', async () => {
