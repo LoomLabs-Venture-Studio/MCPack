@@ -522,11 +522,11 @@ Write the approver's own token, issued for the approver API's audience (`identit
 ```sh
 # However your identity provider issues it; the file must be mode 600 or stricter.
 # /dev/shm is in memory on Linux. On macOS, which has none, use any private file.
-mkdir -m 700 /dev/shm/mcpack-approver && (umask 077 && my-idp-cli token --audience https://approver.example.com > /dev/shm/mcpack-approver/approver.token)
+rm -rf /dev/shm/mcpack-approver && mkdir -m 700 /dev/shm/mcpack-approver && (umask 077 && my-idp-cli token --audience https://approver.example.com > /dev/shm/mcpack-approver/approver.token)
 mcpack-approve list --status pending --socket /path/to/approver.sock --token-file /dev/shm/mcpack-approver/approver.token
 ```
 
-The token must be one RFC 6750 bearer token (letters, digits, `-._~+/`, then any `=` padding), at most 8,192 characters. An agent's token for the MCP endpoint is refused here (401): one token never serves both. Tokens expire: when the API answers 401, write a fresh one to the file (the part in parentheses, in the directory you made).
+The token must be one RFC 6750 bearer token (letters, digits, `-._~+/`, then any `=` padding), at most 8,192 characters. An agent's token for the MCP endpoint is refused here (401): one token never serves both. Tokens expire: when the API answers 401, run the whole command again for a fresh one. The directory is gone after a restart, and on many systems after your last logout, and then another account can take the name; `rm` or `mkdir` then fails and nothing is written.
 
 ### With the developer approver
 
@@ -534,8 +534,11 @@ Enable the developer approver, start the approver listener on its default socket
 
 ```sh
 # One token of 256 random bits, in a file only you can read (mode 600 from the start).
-mkdir -m 700 /dev/shm/mcpack-approver && (umask 077 && node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))" > /dev/shm/mcpack-approver/approver.token)
+# Run the whole line for the first token and for each fresh one.
+rm -rf /dev/shm/mcpack-approver && mkdir -m 700 /dev/shm/mcpack-approver && (umask 077 && node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))" > /dev/shm/mcpack-approver/approver.token)
 ```
+
+The directory is gone after a restart, and on many systems after your last logout, and then another account can take the name; `rm` or `mkdir` then fails and nothing is written.
 
 ```ts
 const server = await createMCPackServer({
@@ -601,7 +604,7 @@ Every string that comes from the API, including hold IDs, tool names, reasons an
 
 ### The token file and the socket
 
-- **The token file** passes the developer approver's file checks before it is read: a regular file, not a symlink, owned by you, mode `600` or stricter, at most 16 KiB; on Linux, over the socket or a loopback address, in memory (`tmpfs` or `ramfs`, such as `/dev/shm`). There a file on a disk is refused before it is read and before anything is connected: the gate's machine keeps no credential on a disk ([keys at rest](enforce-mode.md#keys-at-rest)). Every account can create names in `/dev/shm`, so a file written straight into it could be someone else's: make your own directory there with `mkdir -m 700`, which fails when the name is taken (write nothing then), and make it again after a restart, which removes it. It must hold one bearer token (RFC 6750 characters, at most 8,192; surrounding whitespace such as the trailing newline is ignored): a verified approver token, or the developer approver's static token (43 to 512 base64url characters). The error texts name "the developer approver's token file" for both kinds. The token is never read from the command line or the environment (both are visible to other processes), and no output or error repeats it.
+- **The token file** passes the developer approver's file checks before it is read: a regular file, not a symlink, owned by you, mode `600` or stricter, at most 16 KiB; on Linux, over the socket or a loopback address, in memory (`tmpfs` or `ramfs`, such as `/dev/shm`). There a file on a disk is refused before it is read and before anything is connected ([keys at rest](enforce-mode.md#keys-at-rest)). MCPack goes by the address as written: the socket, `localhost`, a `127.` address and `[::1]` count as this machine. Another name or address of the same machine (its host name, `0.0.0.0`) is treated as remote, so its token file isn't judged. Every account can create names in `/dev/shm`, so write the token with the [whole command](#with-a-verified-approver-token), for the first token and each fresh one. It must hold one bearer token (RFC 6750 characters, at most 8,192; surrounding whitespace such as the trailing newline is ignored): a verified approver token, or the developer approver's static token (43 to 512 base64url characters). The error texts name "the developer approver's token file" for both kinds. The token is never read from the command line or the environment (both are visible to other processes), and no output or error repeats it.
 - **The socket** is checked before the token file is even read, and again before each request: a socket (not a symlink) owned by you, in a directory that is not a symlink, is owned by you and has mode `700`. Anything else, or no socket at the path (the listener isn't running), exits 1 and nothing is sent.
 
 ### Exit status

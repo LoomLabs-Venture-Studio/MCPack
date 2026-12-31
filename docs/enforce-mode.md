@@ -131,7 +131,7 @@ What it does: `env -i` drops whatever `sudo`, `doas` or a service manager passed
 
 Rules for a launcher of your own (the reference one follows them; the `sudo` check's judgement of your grant relies on them):
 
-- **Drop the caller's environment (`env -i`), set `umask 077`, and `cd` to the gate's working directory.** Set `ulimit -c 0` too, so that no core dump writes the keys to the disk ([keys at rest](#keys-at-rest)). The `sudo` check treats `CWD=*`, `closefrom_override`, `preserve_groups` and `umask=0777` in a grant as neutral because the reference launcher does these three things.
+- **Drop the caller's environment (`env -i`), set `umask 077`, and `cd` to the gate's working directory.** Set `ulimit -c 0` too: it stops the kernel from writing a core file. A collector the system pipes dumps to gets them whatever the limit, and decides for itself ([keys at rest](#keys-at-rest)). The `sudo` check treats `CWD=*`, `closefrom_override`, `preserve_groups` and `umask=0777` in a grant as neutral because the reference launcher does these three things.
 - **Start it directly.** `sudo`, `doas` or the service manager runs it through its `#!/bin/sh` line. **Never as `bash mcpack-gate-launcher`**: bash started that way runs the caller's `BASH_ENV` file before the launcher's `env -i`. A service file's `ExecStart` names the launcher itself.
 - **`config.enforce.launcher.command` must not contain `--`.** Node never reports it, so a command naming it never matches and `launcher` fails at every start. The script's path is absolute, so `--` is never needed.
 - **Write Node's options as `--name=value`.** Node rejects `--max-old-space-size 4096`, `--max-semi-space-size 16` and `--stack-size 900` (`bad option`, exit 9).
@@ -359,7 +359,7 @@ Without a copy a lost `keys.json` can't be made again: what the journal holds se
 
 `MCPack: warning: keys in memory could reach this machine's disk: it has swap and the gate may leave a core dump. See docs/enforce-mode.md.`
 
-It names only the reason it found, and never refuses: it can't tell encrypted swap from plain. A container reads its host's swap, so the line can come from the host. Where `/proc` can't be read, nothing is said. The reference [launcher](#the-launcher) sets `ulimit -c 0`, which the servers the gate starts inherit; a system's own core-dump collector may ignore it.
+It names only the reason it found, and never refuses: it can't tell encrypted swap from plain. Swap kept in memory (zram) counts as swap too. A container reads its host's swap, so the line can come from the host. Where `/proc` can't be read, nothing is said. The reference [launcher](#the-launcher) sets `ulimit -c 0`, which the servers the gate starts inherit. That stops the kernel from writing a core file. A collector the system pipes dumps to gets them whatever the limit, and decides for itself; MCPack doesn't look at such a collector.
 
 **Moving a deployment that has its keys on a disk:** put the files in memory, change the paths, add the statement, raise `deployment.generation` once, and start. With the same keys and credentials nothing that waits for approval ends. Then delete the old files. Old backups still hold them, so change the keys and credentials too, at a time when nothing waits.
 
