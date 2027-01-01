@@ -22,6 +22,7 @@ import { knowsDisableSigusr1, NODE_OPTION_ALLOW_LIST, scanNodeOptions } from '..
 import { enforceFailText } from '../src/enforce/report.js';
 import { LAUNCH_SENSITIVE_NAMES as SUDO_NAMES, LAUNCH_SENSITIVE_PREFIXES as SUDO_PREFIXES } from '../src/enforce/sudo/defaults.js';
 import type { EnforceConfig } from '../src/types.js';
+import { OS_ADDED, childEnv } from './support/child-env.js';
 import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -674,13 +675,15 @@ describe('LA: the reference launcher (§1.3)', () => {
       });
       expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' });
       const seen = JSON.parse(result.stdout) as { env: Record<string, string>; cwd: string; argv: string[]; execArgv: string[] };
-      expect(seen.env).toEqual({ HOME: copy.home, PATH: '/usr/bin:/bin' });
+      expect(seen.env).toEqual(childEnv({ HOME: copy.home, PATH: '/usr/bin:/bin' }));
       expect(seen.cwd).toBe(copy.home);
       expect(seen.execArgv).toEqual([]);
       expect(seen.argv.slice(1)).toEqual([copy.probe]);
       expect(existsSync(copy.marker)).toBe(false);
       // And the check passes on that launch, with the copy's paths as the configuration.
-      const facts: LaunchFacts = { cwd: seen.cwd, execPath: process.execPath, execArgv: seen.execArgv, argv: [process.execPath, ...seen.argv.slice(1)], env: seen.env };
+      // This test judges the launcher script: the check is given the environment without what the system added itself.
+      const launched = Object.fromEntries(Object.entries(seen.env).filter(([name]) => !OS_ADDED.includes(name)));
+      const facts: LaunchFacts = { cwd: seen.cwd, execPath: process.execPath, execArgv: seen.execArgv, argv: [process.execPath, ...seen.argv.slice(1)], env: launched };
       const input = {
         enforce: readEnforceConfig({ ...REFERENCE, launcher: { ...REFERENCE.launcher, cwd: copy.home, command: [process.execPath, copy.probe], env: { PATH: '/usr/bin:/bin', HOME: copy.home } } }),
         developerApprover: undefined,

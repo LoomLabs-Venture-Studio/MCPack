@@ -411,7 +411,9 @@ describe('EN-13b-1: positively identified, never inferred (§1.3)', () => {
 
   it('the second-Node rule: a file named node must have this machine\'s header, a script or another machine\'s is refused', () => {
     const second = withCode(['/opt/mcpack-upstream', '/opt/node20/bin/node']);
-    const wrong = healthy().program('/opt/node20/bin/node', elfWith({ machine: 0xffff }));
+    // Another machine's executable, in this system's own format: a Mach-O for the other cputype on macOS.
+    const other = process.platform === 'darwin' ? thinMachO(process.arch === 'arm64' ? 0x01000007 : 0x0100000c) : elfWith({ machine: 0xffff });
+    const wrong = healthy().program('/opt/node20/bin/node', other);
     expect(judge(wrong, { command: '/opt/node20/bin/node' }, second).upstream).toMatch(/isn't an executable for this machine/);
   });
 });

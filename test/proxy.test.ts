@@ -41,6 +41,7 @@ import {
 import type { ProxyUpstream } from '../src/proxy.js';
 import { runEnforceCheck } from '../src/enforce/check.js';
 import type { KeyProvider, KeyPurpose } from '../src/keys/provider.js';
+import { childEnv, childNames } from './support/child-env.js';
 import { HEALTHY_IO, assembleEnforcing, enforceFixture } from './support/enforce.js';
 import type { EnforceIo } from '../src/enforce/io.js';
 import { sameGenerationRefusal } from '../src/journal/file-store.js';
@@ -330,8 +331,8 @@ describe('PX-3: the upstream gets PATH plus only the listed names (D-18-30)', ()
     setEnv('MCPACK_PX_UNSET', undefined);
     const up = upstream({ env: ['MCPACK_PX_LISTED', 'MCPACK_PX_UNSET', 'MCPACK_PX_LISTED'] });
     const report = await ENV_REPORT(await connect(await proxy(config(up))));
-    expect(report.keys).toEqual(['MCPACK_PX_LISTED', 'PATH']);
-    expect(report.env).toEqual({ MCPACK_PX_LISTED: 'listed-value', PATH: process.env.PATH });
+    expect(report.keys).toEqual(childNames(['MCPACK_PX_LISTED', 'PATH']));
+    expect(report.env).toEqual(childEnv({ MCPACK_PX_LISTED: 'listed-value', PATH: process.env.PATH }));
   }, SPAWN_TIMEOUT);
 
   it('PX-3: HOME, USER, SHELL, TERM and LOGNAME reach the upstream only when listed', async () => {
@@ -340,14 +341,14 @@ describe('PX-3: the upstream gets PATH plus only the listed names (D-18-30)', ()
     setEnv('USER', 'parent-user');
     const up = upstream({ env: ['HOME', 'TERM'] });
     const report = await ENV_REPORT(await connect(await proxy(config(up))));
-    expect(report.keys).toEqual(['HOME', 'PATH', 'TERM']);
+    expect(report.keys).toEqual(childNames(['HOME', 'PATH', 'TERM']));
     expect(report.env).toMatchObject({ HOME: 'parent-home', TERM: 'parent-term' });
   }, SPAWN_TIMEOUT);
 
   it('PX-3: without PATH in MCPack\'s environment, the upstream has none either', async () => {
     setEnv('PATH', undefined);
     const report = await ENV_REPORT(await connect(await proxy(config(upstream()))));
-    expect(report.keys).toEqual([]);
+    expect(report.keys).toEqual(childNames([]));
   }, SPAWN_TIMEOUT);
 
   it.each([
@@ -396,12 +397,12 @@ describe('PX-5: a secret in MCPack\'s environment never reaches the upstream unl
 
     const secretOnly = await ENV_REPORT(await connect(await proxy(config(upstream({ env: ['MCPACK_PX5_SECRET'] })))));
     expect(secretOnly.env.MCPACK_PX5_SECRET).toBe(canary);
-    expect(secretOnly.keys).toEqual(['MCPACK_PX5_SECRET', 'PATH']);
+    expect(secretOnly.keys).toEqual(childNames(['MCPACK_PX5_SECRET', 'PATH']));
     expect(JSON.stringify(secretOnly)).not.toContain(`${canary}-home`);
 
     const homeOnly = await ENV_REPORT(await connect(await proxy(config(upstream({ env: ['HOME'] })))));
     expect(homeOnly.env.HOME).toBe(`${canary}-home`);
-    expect(homeOnly.keys).toEqual(['HOME', 'PATH']);
+    expect(homeOnly.keys).toEqual(childNames(['HOME', 'PATH']));
     expect(homeOnly.env.MCPACK_PX5_SECRET).toBeUndefined();
   }, SPAWN_TIMEOUT);
 
@@ -1302,7 +1303,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
     const path = secretFile(`${value}\n`);
     const surface = await proxy({ ...config(up), upstreams: [withSecrets(up, { UPSTREAM_TOKEN: path }, { env: ['PX_LISTED'] })] });
     const report = await ENV_REPORT(await connect(surface));
-    expect(report.keys).toEqual(['PATH', 'PX_LISTED', 'UPSTREAM_TOKEN']);
+    expect(report.keys).toEqual(childNames(['PATH', 'PX_LISTED', 'UPSTREAM_TOKEN']));
     expect(report.env.UPSTREAM_TOKEN).toBe(value);
     expect(process.env.UPSTREAM_TOKEN).toBeUndefined();
     expect(JSON.stringify(process.env)).not.toContain(value);
@@ -1465,7 +1466,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
     expect(reads.map((read) => [read.name, read.value])).toEqual(Object.entries(values));
     const up = upstream();
     const report = await ENV_REPORT(await connect(await proxy({ ...config(up), upstreams: [withSecrets(up, files)] })));
-    expect(report.keys).toEqual(['PATH', ...Object.keys(values)].sort());
+    expect(report.keys).toEqual(childNames(['PATH', ...Object.keys(values)]));
     for (const [name, value] of Object.entries(values)) expect(report.env[name]).toBe(value);
     const seventeen = { ...files, TOKEN_Q: join(dir, 'never-read') };
     expect(() => readUpstreams([withSecrets(upstream(), seventeen)])).toThrow(

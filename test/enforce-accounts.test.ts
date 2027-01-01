@@ -6,7 +6,7 @@
  * reads' own tests. Fixture accounts are the draft's: the gate user `mcpack-gate` (ID 1001 here), an agent (1002).
  */
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -53,6 +53,10 @@ import { inMemory } from './support/memory-keys.js';
 const GATE = 1001;
 const AGENT = 1002;
 const ZERO = '0000000000000000';
+// macOS has `true` and `false` in /usr/bin only, and no process ID above 99,998: `ps` calls a higher one an error.
+const TRUE = existsSync('/bin/true') ? '/bin/true' : '/usr/bin/true';
+const FALSE = existsSync('/bin/false') ? '/bin/false' : '/usr/bin/false';
+const NO_SUCH_PID = process.platform === 'darwin' ? 99_999 : 2 ** 22 + 7;
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -646,16 +650,16 @@ describe('EN-11h: the operating-system reads are total: text, or one of the seam
     expect(names).not.toBe('unreadable');
     expect((names as string).trim().length).toBeGreaterThan(0);
     expect(systemGroupNames('/nonexistent/mcpack-id')).toBe('unreadable');
-    expect(systemGroupNames('/bin/false')).toBe('unreadable');
+    expect(systemGroupNames(FALSE)).toBe('unreadable');
   });
 
   it('ps: its output; vanished for no such process (exit 1, silent); error otherwise', () => {
     expect(systemPs('pid=', process.pid).trim()).toBe(String(process.pid));
-    expect(systemPs('pid=', 2 ** 22 + 7)).toBe('vanished');
+    expect(systemPs('pid=', NO_SUCH_PID)).toBe('vanished');
     expect(systemPs('mcpack-no-such-field=', process.pid)).toBe('error');
     expect(systemPs('pid=', process.pid, '/nonexistent/mcpack-ps')).toBe('error');
-    expect(systemPs('pid=', process.pid, '/bin/false')).toBe('vanished');
-    expect(systemPs('pid=', process.pid, '/bin/true')).toBe('');
+    expect(systemPs('pid=', process.pid, FALSE)).toBe('vanished');
+    expect(systemPs('pid=', process.pid, TRUE)).toBe('');
   });
 
   it('kill(pid, 0): exists, gone, or can\'t tell', () => {
@@ -665,9 +669,12 @@ describe('EN-11h: the operating-system reads are total: text, or one of the seam
     expect(processExists(Number.NaN)).toBeUndefined();
   });
 
-  it('/proc/<pid>/status: text; hidden is unreadable; gone is vanished; the gate\'s own never vanishes; the rest is error', () => {
+  it.skipIf(process.platform !== 'linux')('/proc/<pid>/status: the real one is read (Linux only: there is no /proc elsewhere)', () => {
     expect(systemProcessStatus('self')).toMatch(/^Uid:\t\d+/m);
     expect(systemProcessStatus(process.pid)).toMatch(/^PPid:\t\d+/m);
+  });
+
+  it('/proc/<pid>/status: text; hidden is unreadable; gone is vanished; the gate\'s own never vanishes; the rest is error', () => {
     const root = scratch();
     // No entry while the process exists: hidden (hidepid=2, "invisible").
     expect(systemProcessStatus(process.pid, root)).toBe('unreadable');
@@ -708,7 +715,9 @@ describe('EN-11h: the operating-system reads are total: text, or one of the seam
     expect(system.userIds()).toEqual(systemUserIds());
     expect(system.parentPid()).toBe(process.ppid);
     expect(system.groupNames()).toBe(systemGroupNames());
-    expect(textOf(system.processStatus('self'))).toMatch(/Uid:/);
+    // Off Linux there is no /proc: the seam's answer is still the system's own.
+    if (process.platform === 'linux') expect(textOf(system.processStatus('self'))).toMatch(/Uid:/);
+    else expect(system.processStatus('self')).toBe(systemProcessStatus('self'));
     expect(system.ps('pid=', process.pid).trim()).toBe(String(process.pid));
     expect(system.kernelText('/proc/version')).toBe(systemKernelText('/proc/version'));
     expect(system.binfmtEntries()).toEqual(systemBinfmtEntries());
