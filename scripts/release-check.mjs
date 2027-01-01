@@ -13,7 +13,8 @@
  *   peers and dependencies (core has no runtime dependency);
  * - installs them in an empty project with the SDK peers at their floor and
  *   at the latest, starts a server, calls a tool through an SDK client, runs
- *   `mcpack` and `mcpack-approve`, and compiles a small TypeScript user. The
+ *   `mcpack` and `mcpack-approve`, and compiles a small TypeScript user, also
+ *   in a project with core's required peer alone. The
  *   files npm installed must be the ones it checked. The embeddings adapter
  *   isn't installed beside a pre-release of core: its peer range takes none.
  *   Once a check of what a package holds or says has failed, nothing is
@@ -658,6 +659,23 @@ function typescriptUser(keys) {
   return `${lines.join('\n')}\n`;
 }
 
+/** What a TypeScript user installs beside the packages. */
+const COMPILER = ['typescript@~5.8.3', '@types/node@22'];
+
+/** Typecheck {@link typescriptUser} in a project, its libraries' declarations included. */
+function compiles(project, keys, what) {
+  writeFileSync(join(project, 'user.ts'), typescriptUser(keys));
+  writeFileSync(
+    join(project, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true, noEmit: true, types: ['node'], skipLibCheck: false },
+      files: ['user.ts'],
+    }),
+  );
+  const tsc = run(join(project, 'node_modules', '.bin', 'tsc'), ['-p', 'tsconfig.json'], { cwd: project });
+  check(tsc.ok, what, tsc.output.slice(-3000));
+}
+
 /** The peers' declared floor, or the newest release of the floor's major version. */
 function sdkVersions(corePkg, which) {
   return Object.entries(corePkg.peerDependencies ?? {}).map(([name, range]) => {
@@ -703,7 +721,7 @@ function smoke(packages, which, work, retryWait) {
   const project = join(work, `project-${which}`);
   const core = packages.find((p) => p.key === 'core');
   const sdk = sdkVersions(core.pkg, which);
-  const specs = [...packages.map((p) => p.tarball), ...sdk.map((s) => `${s.name}@${s.version}`), 'typescript@~5.8.3', '@types/node@22'];
+  const specs = [...packages.map((p) => p.tarball), ...sdk.map((s) => `${s.name}@${s.version}`), ...COMPILER];
   const install = installIn(project, specs, label, retryWait);
   if (!check(install.ok, `${label}: npm install in an empty project`, install.output.slice(-3000))) return true;
 
@@ -756,27 +774,20 @@ function smoke(packages, which, work, retryWait) {
   mkdirSync(bare);
   writeFileSync(join(bare, 'package.json'), JSON.stringify({ name: 'release-check-bare', private: true, type: 'module' }));
   const server = sdk.find((s) => s.name === '@modelcontextprotocol/server');
-  const added = run('npm', ['install', '--no-audit', '--no-fund', core.tarball, `${server.name}@${server.version}`], { cwd: bare });
+  const added = run('npm', ['install', '--no-audit', '--no-fund', core.tarball, `${server.name}@${server.version}`, ...COMPILER], { cwd: bare });
   writeFileSync(join(bare, 'import.mjs'), "import '@llvs/mcpack';\nimport '@llvs/mcpack/conformance';\n");
   const imported = added.ok ? run(process.execPath, ['import.mjs'], { cwd: bare, timeout: 60_000 }) : added;
   const optional = ['client', 'node'].filter((n) => existsSync(join(bare, 'node_modules', '@modelcontextprotocol', n)));
   check(imported.ok && optional.length === 0, `${label}: the core imports with the server peer alone`, `${optional.join(', ')} ${imported.output.slice(-2000)}`);
+  // Nor may a published declaration name one: with `skipLibCheck: false` that user couldn't compile.
+  if (added.ok) compiles(bare, [], `${label}: a TypeScript user with the server peer alone compiles`);
 
   for (const command of Object.keys(PACKAGES.core.bin)) {
     const help = run(join(project, 'node_modules', '.bin', command), ['--help'], { cwd: project, timeout: 60_000 });
     check(help.ok && help.stdout.includes(command), `${label}: ${command} --help runs`, help.output.slice(-1000));
   }
 
-  writeFileSync(join(project, 'user.ts'), typescriptUser(keys));
-  writeFileSync(
-    join(project, 'tsconfig.json'),
-    JSON.stringify({
-      compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true, noEmit: true, types: ['node'], skipLibCheck: false },
-      files: ['user.ts'],
-    }),
-  );
-  const tsc = run(join(project, 'node_modules', '.bin', 'tsc'), ['-p', 'tsconfig.json'], { cwd: project });
-  check(tsc.ok, `${label}: a TypeScript user compiles`, tsc.output.slice(-3000));
+  compiles(project, keys, `${label}: a TypeScript user compiles`);
   return true;
 }
 
