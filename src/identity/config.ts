@@ -15,6 +15,7 @@ import { hasLoneSurrogate } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { IdentityResolver, PersonResolver } from '../contracts.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
+import { isNonArrayObject as isObject, own } from '../plain.js';
 
 // ─── Public types ───
 
@@ -265,16 +266,6 @@ class ReadonlyIssuerMap extends Map<string, FrozenIssuer> {
   override clear(): void {
     throw new TypeError('MCPack: the identity snapshot is read-only.');
   }
-}
-
-/** A non-null object that is not an array. */
-function isObject(value: unknown): value is object {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** An own property, or undefined: inherited (prototype) keys never configure anything. */
-function own(source: object, key: string): unknown {
-  return Object.hasOwn(source, key) ? (source as Record<string, unknown>)[key] : undefined;
 }
 
 /**

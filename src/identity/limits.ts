@@ -21,6 +21,7 @@
 import { hasLoneSurrogate } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { DelegationHop, Principal } from '../contracts.js';
+import { isNonArrayObject as isObject, own } from '../plain.js';
 
 // ─── Internal API ───
 
@@ -129,16 +130,6 @@ const VALUE_BYTES = PERSISTED_LIMITS.subjectBytes;
 const UNUSABLE = Symbol('unusable');
 const OVER_LIMIT = Symbol('over limit');
 type Refusal = typeof UNUSABLE | typeof OVER_LIMIT;
-
-/** A non-null object that is not an array. */
-function isObject(value: unknown): value is object {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** An own property, read once, or undefined: an inherited value is never read. */
-function own(source: object, key: string): unknown {
-  return Object.hasOwn(source, key) ? (source as Record<string, unknown>)[key] : undefined;
-}
 
 function utf8Bytes(value: string): number {
   return Buffer.byteLength(value, 'utf8');

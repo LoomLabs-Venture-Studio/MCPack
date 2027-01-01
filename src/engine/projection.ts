@@ -12,6 +12,7 @@
  */
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import type { ProjectedPart, ResultProjection } from '../contracts.js';
+import { own } from '../plain.js';
 
 /**
  * The projection's numbers [DOCUMENTED] (docs/contracts.md §3.5): 2.x may raise them, never lower them.
@@ -46,9 +47,6 @@ const TYPE_WORD = /^[a-z0-9_-]{1,32}$/;
 type JsonObject = Readonly<Record<string, unknown>>;
 
 const isObject = (value: unknown): value is JsonObject => typeof value === 'object' && value !== null && !Array.isArray(value);
-
-/** An own member, so a name that isn't in the copy is never read from a prototype. A JSON copy holds no `undefined`. */
-const own = (from: JsonObject, name: string): unknown => (Object.hasOwn(from, name) ? from[name] : undefined);
 
 /**
  * The one plain copy of an answer: what `JSON.parse(JSON.stringify(answer))` gives, so no getter, `toJSON`, proxy or

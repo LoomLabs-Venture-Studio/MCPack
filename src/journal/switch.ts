@@ -78,6 +78,7 @@ import type { FileOps } from './fileops.js';
 import { MAX_PAYLOAD_BYTES } from './format.js';
 import type { LockProvider } from './locks.js';
 import { inspectJournal } from './recover.js';
+import { isObject } from '../plain.js';
 
 /** Items one closing batch closes at most (RT-22): far inside the 4 MiB batch with 16 KiB records. @since v2.0 (Phase 19) */
 export const CLOSE_BATCH_ITEMS = 128;
@@ -198,10 +199,6 @@ export interface StartupSwitchOptions {
   readonly deadLetterMs?: (tool: string) => number;
   /** This copy's upstreams (21B draft §5.5); default none: only a `v: 1` item ends with a record. */
   readonly binding?: UpstreamBinding | undefined;
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** Usage windows and rolling caps (buckets, `windowSeconds`) still holding something at `now`. */

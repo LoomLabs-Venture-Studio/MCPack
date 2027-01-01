@@ -27,15 +27,9 @@ import {
   generatePlanFields,
   seeded,
 } from './seeded.js';
+import { deepFreezeUnfrozen as deepFreeze } from '../plain.js';
 
-/** Freeze `value` and everything reachable from it; returns it. */
-export function deepFreeze<T>(value: T): T {
-  if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
-    Object.freeze(value);
-    for (const inner of Object.values(value)) deepFreeze(inner);
-  }
-  return value;
-}
+export { deepFreeze };
 
 /** A structured copy of an object the caller gave, named `where` in a refusal. */
 function copyOf(value: unknown, where: string): Record<string, unknown> {

@@ -19,6 +19,7 @@ import { describeValue, isPrototypeMemberName } from '../roles.js';
 import type { RoleConfig } from '../types.js';
 import type { StaticPrincipalConfig } from './config.js';
 import { admitPrincipal } from './limits.js';
+import { own } from '../plain.js';
 
 // ─── Public API ───
 
@@ -145,10 +146,6 @@ const NAMESPACE_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 
 /** The longest canonical tenant: a 32-byte namespace, "/" and a VALUE_BYTES label. */
 const TENANT_BYTES = 32 + 1 + VALUE_BYTES;
-
-function own(source: object, key: string): unknown {
-  return Object.hasOwn(source, key) ? (source as Record<string, unknown>)[key] : undefined;
-}
 
 /** The refusal of a field with a lone surrogate: it names the field, never the value. */
 function loneSurrogateError(field: string, advice = ''): Error {

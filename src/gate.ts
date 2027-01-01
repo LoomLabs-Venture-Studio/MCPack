@@ -60,6 +60,7 @@ import type { GateClock } from './state/memory-store.js';
 import { buildCallerEvidence, buildClockEvidence, carryEvidenceShape, commitDenied, mapEvidence, toolRefOf, withoutEvidence, withRecords } from './state/records.js';
 import type { CommitBatch, CommitResult, GateEvidenceRecord, StateStore } from './state/store.js';
 import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
+import { deepFreezeOwnKeys as deepFreeze } from './plain.js';
 
 // The gate uses the low-level `Server`, not `McpServer`: McpServer dispatches
 // only tools registered with it and answers any other name with its own error
@@ -67,15 +68,6 @@ import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
 // call_tool parity.
 
 // ─── Standard surface ───────────────────────────────────────────────────────────
-
-/** Freeze `value` and every object inside it. */
-function deepFreeze<T extends object>(value: T): T {
-  for (const key of Reflect.ownKeys(value)) {
-    const child: unknown = (value as Record<PropertyKey, unknown>)[key];
-    if (typeof child === 'object' && child !== null) deepFreeze(child);
-  }
-  return Object.freeze(value);
-}
 
 /**
  * The `call_tool` definition (ADR-002 §1; text from the Phase 16 spike).

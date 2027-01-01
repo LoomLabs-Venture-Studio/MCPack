@@ -55,6 +55,7 @@ import type { HoldStatus } from '../state/store.js';
 import type { HoldView } from './hold-view.js';
 import { POSIX_ONLY_MESSAGE } from './listener.js';
 import { journalSocketFor } from './socket-lookup.js';
+import { isObject } from '../plain.js';
 
 // ─── Public types ───────────────────────────────────────────────────────────────
 
@@ -285,9 +286,6 @@ function queryOf(filter: Readonly<Record<string, unknown>> | undefined, keys: re
   const text = query.toString();
   return text === '' ? '' : `?${text}`;
 }
-
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /**
  * Refuse to send a token to a socket that isn't this user's own: a socket,

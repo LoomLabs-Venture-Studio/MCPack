@@ -20,6 +20,7 @@
  */
 
 import type { GateMode } from './contracts.js';
+import { deepFreezeUnfrozen as deepFreeze } from './plain.js';
 
 /**
  * One frozen snapshot of this copy (19-FORMAT-DRAFT §8). Sections are `null`
@@ -260,14 +261,6 @@ export class SampleWindow {
     const sorted = [...this.#values].sort((a, b) => a - b);
     return sorted[Math.max(0, Math.ceil(0.99 * sorted.length) - 1)]!;
   }
-}
-
-function deepFreeze<T>(value: T): T {
-  if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
-    Object.freeze(value);
-    for (const inner of Object.values(value)) deepFreeze(inner);
-  }
-  return value;
 }
 
 /**

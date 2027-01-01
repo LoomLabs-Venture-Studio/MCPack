@@ -24,6 +24,7 @@ import { escapeForDisplay } from '../display.js';
 import { isClaimPersonSource } from './config.js';
 import type { FrozenIssuer, IdentitySnapshot } from './config.js';
 import { admitPrincipal, scopesWithinLimits } from './limits.js';
+import { isNonArrayObject as isObject, own } from '../plain.js';
 
 // ─── Public API ───
 
@@ -131,16 +132,6 @@ export async function mapVerifiedToken(
 }
 
 // ─── Internal ───
-
-/** A non-null object that is not an array. */
-function isObject(value: unknown): value is object {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** An own property, or undefined: an inherited value is never read as a claim. */
-function own(source: object, key: string): unknown {
-  return Object.hasOwn(source, key) ? (source as Record<string, unknown>)[key] : undefined;
-}
 
 /**
  * A copy of an array whose every slot is an own string, or undefined. A hole

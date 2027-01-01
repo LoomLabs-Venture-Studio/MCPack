@@ -31,6 +31,7 @@ import type { FileFinding } from '../keys/file-provider.js';
 import { describeValue } from '../roles.js';
 import { DEFAULT_MAX_DEPTH, scanRawJson } from '../transport/raw-scan.js';
 import type { ManifestConfig, ToolDefinition } from '../types.js';
+import { isObject } from '../plain.js';
 
 // ─── Constants ──────────────────────────────────────────────────────────────────
 
@@ -209,10 +210,6 @@ export function sha384Hex(text: string): Digest {
 /** `path` plus `key`: `.key` for a plain name, `["key"]` otherwise. */
 function childPath(path: string, key: string): string {
   return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? `${path}.${key}` : `${path}[${q(key)}]`;
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function deepFreeze<T>(value: T): T {

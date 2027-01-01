@@ -26,6 +26,7 @@ import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
 import { fullNameHint, fullToolName } from '../upstream-names.js';
 import { MANIFEST_MAX_BYTES, parseManifest, type Manifest } from './manifest.js';
+import { isObject } from '../plain.js';
 
 /**
  * What a manifest command found: the lines to print (and, for `check`, the
@@ -71,10 +72,6 @@ const RULEBOOK_KEYS: readonly string[] = Object.freeze(['version', 'tools', 'pla
 const PREFIX = 'MCPack: ';
 
 const q = (value: string): string => JSON.stringify(value);
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 /** A refusal's text without the library's prefix. */
 function messageOf(error: unknown): string {

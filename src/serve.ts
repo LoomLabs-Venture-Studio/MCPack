@@ -148,6 +148,7 @@ import type {
   StdioServeOptions,
   ToolDefinition,
 } from './types.js';
+import { own } from './plain.js';
 
 // ─── Contracts ──────────────────────────────────────────────────────────────────
 
@@ -588,10 +589,6 @@ const HTTP_LISTENER_KEYS: readonly string[] = [
   'requestTimeoutMs',
   'headersTimeoutMs',
 ];
-
-function own(source: object, key: string): unknown {
-  return Object.hasOwn(source, key) ? (source as Record<string, unknown>)[key] : undefined;
-}
 
 /** An options object (or undefined) with only `keys`; anything else is refused. */
 function readOptions(value: unknown, keys: readonly string[], label: string): Readonly<Record<string, unknown>> {

@@ -17,6 +17,7 @@ import { UpstreamGoneError } from './transport/upstream-stdio.js';
 import { fullToolName, toolNameProblem } from './upstream-names.js';
 import type { BuildToolDefinition, ClientBackend, GateHandlerContext, ToolBackend, WrappableServer } from './backend-types.js';
 import type { ToolDefinition } from './types.js';
+import { deepFreezeOwnKeys as deepFreeze } from './plain.js';
 
 export type { BuildToolDefinition, ClientBackend, GateHandlerContext, ToolBackend, WrappableServer };
 
@@ -646,15 +647,6 @@ const WRAP_CLIENT_INFO = { name: 'mcpack-wrap', version: '0.0.0' } as const;
  * @since v2.0 (Phase 17)
  */
 export const WRAP_CALL_TIMEOUT_MS = 2_147_483_647;
-
-/** Freeze `value` and every object inside it. */
-function deepFreeze<T extends object>(value: T): T {
-  for (const key of Reflect.ownKeys(value)) {
-    const child: unknown = (value as Record<PropertyKey, unknown>)[key];
-    if (typeof child === 'object' && child !== null) deepFreeze(child);
-  }
-  return Object.freeze(value);
-}
 
 /** A frozen copy of a tool definition. */
 function frozenCopy(tool: ToolDefinition): ToolDefinition {

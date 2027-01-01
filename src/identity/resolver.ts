@@ -29,6 +29,7 @@ import { admitPrincipal, isAdmittedPrincipal, warnOverLimitOnce } from './limits
 import type { PrincipalSource } from './limits.js';
 import { mapVerifiedToken } from './principal.js';
 import { assertStaticAllowed, createStaticPrincipal } from './static.js';
+import { isNonArrayObject as isObject, own } from '../plain.js';
 
 // ─── Public API ───
 
@@ -157,14 +158,6 @@ const INVALID_TOKEN_TEXT = 'The access token is invalid.';
 
 function invalidToken(): OAuthError {
   return new OAuthError(OAuthErrorCode.InvalidToken, INVALID_TOKEN_TEXT);
-}
-
-function isObject(value: unknown): value is object {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function own(source: object, key: string): unknown {
-  return Object.hasOwn(source, key) ? (source as Record<string, unknown>)[key] : undefined;
 }
 
 function isEndpoint(value: unknown): value is 'mcp' | 'approver' {

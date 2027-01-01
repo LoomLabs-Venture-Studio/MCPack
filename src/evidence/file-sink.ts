@@ -141,6 +141,7 @@ import type { FileFinding } from '../keys/file-provider.js';
 import { describeValue } from '../roles.js';
 import { appendVerdict, checkpointProblem, laterCheckpointVersion } from './checkpoint.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from './sink.js';
+import { errorCode } from '../plain.js';
 
 /**
  * Options of {@link fileEvidenceSink} (§6.3).
@@ -433,10 +434,6 @@ function sinkRefusal(path: string, finding: FileFinding, directory: boolean): Er
  */
 export function fileEvidenceSink(options: FileEvidenceSinkOptions): EvidenceSink {
   return createFileEvidenceSink(options, NODE_IO);
-}
-
-function errorCode(error: unknown): unknown {
-  return (error as { code?: unknown } | null)?.code;
 }
 
 /** Fsync a directory, so a file created in it survives a crash. Filesystems that can't (EINVAL) are skipped. */
