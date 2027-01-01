@@ -417,7 +417,7 @@ function stage(root: string, dry: boolean): void {
   stageTool(at, { repo: REPO, node: layout.node, packages: toolPackages, normaliseModes });
   const example = JSON.parse(readFileSync(flowManifest, 'utf8')) as Record<string, unknown>;
   const toolManifest = privateFile('manifest-tool.json', `${JSON.stringify({ ...example, deployment: { id: 'mcpack-separate-user-tool', generation: 1 } }, null, 2)}\n`);
-  say(`the tool server as its own user: ${tool.code} (its code), ${tool.data} (its certificate, key and credential), ${tool.unit}, ${tool.ca}`);
+  say(`the tool server as its own user: ${tool.code} (its code), ${tool.data} (its certificate), ${tool.memory} (its key and credential, in memory), ${tool.unit}, ${tool.ca}`);
 
   const hashOf = (file: string): string => mcpackSync(['manifest', 'hash', file]).trim();
   const deployment = {

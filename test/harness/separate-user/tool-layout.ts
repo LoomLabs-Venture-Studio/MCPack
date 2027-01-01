@@ -6,8 +6,7 @@
  * from it and run, so the page and the job can't part.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -56,6 +55,8 @@ export const TOOL_URL = `https://127.0.0.1:${TOOL_PORT}/mcp`;
 export const TOOL_SERVICE = 'mcpack-tool.service';
 /** The gate's memory directory, the page's: the keys and the credentials it reads, never on a disk. */
 export const KEYS_DIR = '/run/mcpack-keys';
+/** Where the page's commands make each new key and credential: in memory, root's alone. */
+const NEW_DIR = '/run/mcpack-new';
 
 /** The server and the file it imports, from examples/e2e. */
 export const TOOL_FILES = ['https-upstream.mjs', 'counting-tools.mjs'] as const;
@@ -66,9 +67,10 @@ export interface ToolLayout {
   readonly server: string;
   readonly unit: string;
   readonly ca: string;
-  /** mcpack-tool's: its certificate, private key, credential and data. */
+  /** mcpack-tool's: its data and certificate and, in memory, its private key and credential. */
   readonly data: string;
   readonly cert: string;
+  readonly memory: string;
   readonly key: string;
   readonly token: string;
   readonly ledger: string;
@@ -81,6 +83,7 @@ export interface ToolLayout {
 export function toolLayoutOf(root: string): ToolLayout {
   const code = `${root}/opt/mcpack-tool`;
   const data = `${root}/srv/mcpack-tool`;
+  const memory = `${root}/run/mcpack-tool`;
   const priv = `${root}/srv/mcpack-gate/private`;
   return {
     code,
@@ -89,8 +92,9 @@ export function toolLayoutOf(root: string): ToolLayout {
     ca: `${root}/opt/mcpack-gate/tool-ca.pem`,
     data,
     cert: `${data}/cert.pem`,
-    key: `${data}/key.pem`,
-    token: `${data}/token`,
+    memory,
+    key: `${memory}/key.pem`,
+    token: `${memory}/token`,
     ledger: `${data}/ledger.jsonl`,
     gateToken: `${root}${KEYS_DIR}/tool-token`,
     manifest: `${priv}/manifest-tool.json`,
@@ -130,26 +134,31 @@ export function replaceOnce(text: string, from: string, to: string): string {
   return text.replace(from, () => to);
 }
 
-/** Runs the page's `commands` in `cwd`. In the dry run they write under `root`, all as this user. */
-function runPage(commands: string, root: string, cwd: string): void {
-  const text = root === '' ? commands : commands.replaceAll(/sudo -u \S+ | -o root -g root/g, '').replaceAll(/\/(?:srv|opt|run)\/mcpack-/g, (path) => `${root}${path}`);
-  execFileSync('/bin/sh', ['-euc', text], { cwd, stdio: ['ignore', 'ignore', 'pipe'] });
+/** The page's text for `root`. In the dry run its commands write there, all as this user. */
+const under = (root: string, text: string): string =>
+  root === ''
+    ? text
+    : text
+        .replace('; [ "$(stat -f -c %T /run)" = tmpfs ]', '')
+        .replaceAll(/sudo -u \S+ | -o root -g root|-o "\$1" -g "\$1" |setsid -w setpriv .* --clear-groups /g, '')
+        .replaceAll(/\/(?:srv|opt|run|usr\/local\/sbin)\/mcpack-/g, (path) => `${root}${path}`);
+/** One block of the page, as its root shell runs it: it must get to its last word, `done`. */
+function runBlock(root: string, block: string): void {
+  const printed = execFileSync('/bin/bash', ['-c', under(root, block)], { cwd: '/', encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (!/^done$/m.test(printed)) throw new Error('tool-layout: a block of the page stopped before `done`');
 }
 
-/**
- * The page's step 2, for a first certificate or a renewal: `tool-certificates.sh` (after `change`, a self-test's) in a
- * directory of its own, then the page's commands that write the certificate, its key and the CA file, each file by its
- * owner. The rest is removed. `keep`, a self-test's, gets what the script left.
- */
-export function installCertificates(root: string, change: (script: string) => string = (script) => script, keep?: (dir: string) => void): void {
-  const dir = mkdtempSync(join(tmpdir(), 'mcpack-tool-ca-'));
-  try {
-    execFileSync('/bin/sh', ['-c', change(readFileSync(join(HERE, 'tool-certificates.sh'), 'utf8')), 'tool-certificates.sh', dir], { stdio: ['ignore', 'ignore', 'pipe'] });
-    keep?.(dir);
-    runPage(pageBlock('**2. The certificate.**').replace(/^[\s\S]*^rm ca-key\.pem .*\n/m, '(\nset -eu\n'), root, dir);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+/** The page's `mcpack-hand-out`, with `lines` in place of its own `put` lines. */
+export const handOut = (lines: string): string => pageBlock('**The script that hands them out.**').replace(/^put mcpack-gate [\s\S]*$/m, () => lines);
+/** The three lines the tool server's section gives it. */
+export const toolLines = (): string => pageBlock('**3. The credential.**');
+
+/** The page's step 2 (after `change`, a self-test's): a new CA and certificate. The credential stays: it is handed out again, with the new key. */
+export function renewCertificate(change: (block: string) => string): void {
+  runBlock('', change(pageBlock('**2. The certificate.**')));
+  copyFileSync(toolLayoutOf('').gateToken, `${NEW_DIR}/tool-token`);
+  execFileSync('/usr/local/sbin/mcpack-hand-out', { stdio: 'pipe' });
+  rmSync(NEW_DIR, { recursive: true });
 }
 
 /** `stage`'s part: every file of the layout but the gate's, with its mode. Gives the credential, which the page's step 3 made. */
@@ -169,9 +178,15 @@ export function stageTool(root: string, options: { repo: string; node: string; p
   writeFileSync(tool.unit, toolUnit(node, tool));
   chmodSync(tool.unit, 0o644);
   fresh(tool.data, 0o700);
-  // Each user writes its own files, so its directory must be its own first. install-fixture.sh gives the rest its owners.
-  if (root === '') for (const [user, dir] of [['mcpack-tool', tool.data], ['mcpack-gate', dirname(tool.gateToken)]] as const) execFileSync('/usr/bin/chown', [`${user}:${user}`, dir]);
-  installCertificates(root);
-  runPage(pageBlock('**3. The credential.**'), root, '/');
+  // Its user writes the certificate, so the directory must be its own first. install-fixture.sh gives the rest its owners.
+  if (root === '') execFileSync('/usr/bin/chown', ['mcpack-tool:mcpack-tool', tool.data]);
+  // The page's script without its line for keys.json, which the gate gets another way here (keys-service.ts).
+  const script = `${root}/usr/local/sbin/mcpack-hand-out`;
+  mkdirSync(dirname(script), { recursive: true });
+  writeFileSync(script, under(root, handOut(toolLines())));
+  chmodSync(script, 0o755);
+  runBlock(root, pageBlock('**2. The certificate.**'));
+  runBlock(root, pageBlock('**Make the credential**'));
+  rmSync(`${root}${NEW_DIR}`, { recursive: true });
   return readFileSync(tool.gateToken, 'utf8').trim();
 }

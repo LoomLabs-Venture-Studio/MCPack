@@ -14,7 +14,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
-import { appendFileSync, chmodSync, chownSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, chownSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -47,7 +47,7 @@ import {
   until,
 } from './enforce-example.js';
 import type { Account, Ctx, Proc } from './enforce-example.js';
-import { PAGE_COMMAND, TOOL_PORT, TOOL_SERVICE, TOOL_URL, installCertificates, pageChecks, pageProblems, replaceOnce, toolCommand, toolLayoutOf } from './tool-layout.js';
+import { PAGE_COMMAND, TOOL_PORT, TOOL_SERVICE, TOOL_URL, pageChecks, pageProblems, renewCertificate, replaceOnce, toolCommand, toolLayoutOf } from './tool-layout.js';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const PROBE = join(dirname(THIS_FILE), 'tool-probe.mjs');
@@ -77,11 +77,11 @@ interface ToolFault {
 }
 
 const edit = (path: string, change: (text: string) => string): void => writeFileSync(path, change(readFileSync(path, 'utf8')));
-const ownData = (user = 'mcpack-tool'): string => must('/usr/bin/chown', '-R', `${user}:${user}`, TOOL.data);
+const ownData = (user = 'mcpack-tool'): string => must('/usr/bin/chown', '-R', `${user}:${user}`, TOOL.data, TOOL.memory);
 const FAULT_GRANT = '/etc/sudoers.d/mcpack-tool-fault';
 const FAULT_SOCKET = '/run/mcpack-fault-docker.sock';
 const FAULT_COPY = '/srv/mcpack-gate/tool-token.bak';
-/** Where the page makes the CA. */
+/** Where every user can write. */
 const FAULT_CA_KEY = '/dev/shm/ca-key.pem';
 const DROP_IN = `${TOOL.unit}.d`;
 const FAULT_KEYS = '/srv/mcpack-gate/keys-fault.json';
@@ -190,6 +190,11 @@ export const FAULTS: Readonly<Record<string, ToolFault>> = {
     apply: () => void must('/usr/bin/setfacl', '-m', 'u:nobody:r', TOOL.token),
     fails: ['check 2', "The credential and the server's key", `printed: -rw-r-----+ mcpack-tool mcpack-tool ${TOOL.token}`],
   },
+  'tool-files-on-a-disk': {
+    what: "the server's credential and private key are on the disk, behind a link in the memory directory's place",
+    apply: () => void must('/bin/sh', '-ec', `mv ${TOOL.memory} ${TOOL.data}/memory; ln -s ${TOOL.data}/memory ${TOOL.memory}`),
+    fails: ['check 2', "The credential and the server's key", 'not printed: tmpfs'],
+  },
   'code-writable': {
     what: "anyone can write the server's code",
     apply: () => chmodSync(TOOL.server, 0o666),
@@ -222,12 +227,12 @@ export const FAULTS: Readonly<Record<string, ToolFault>> = {
   },
   'certificate-can-sign': {
     what: "the server's certificate can sign others",
-    apply: () => installCertificates('', (script) => replaceOnce(script, 'CA:FALSE', 'CA:TRUE')),
+    apply: () => renewCertificate((block) => replaceOnce(block, 'CA:FALSE', 'CA:TRUE')),
     fails: ['cert', "the server's certificate", 'CA true'],
   },
   'ca-key-kept': {
     what: "the CA's private key was kept",
-    apply: () => installCertificates('', (script) => replaceOnce(script, 'rm ca-key.pem ', 'rm '), (dir) => copyFileSync(join(dir, 'ca-key.pem'), FAULT_CA_KEY)),
+    apply: () => renewCertificate((block) => replaceOnce(block, 'rm ca-key.pem ', `mv ca-key.pem ${FAULT_CA_KEY}\nrm `)),
     undo: () => rmSync(FAULT_CA_KEY, { force: true }),
     fails: ['check 2', "The credential and the server's key", `printed: ${FAULT_CA_KEY}`],
   },
@@ -272,8 +277,8 @@ export const FAULTS: Readonly<Record<string, ToolFault>> = {
     fails: ['TU-1', 'the tool server can do none of', 'read keys.json; '],
   },
   'tool-directory-open': {
-    what: "the server's directory is open to every user",
-    apply: () => void must('/usr/bin/chmod', '-R', 'a+rX', TOOL.data),
+    what: "the server's memory directory is open to every user",
+    apply: () => void must('/usr/bin/chmod', '-R', 'a+rX', TOOL.memory),
     fails: ['files', "no other account can read the server's credential", `${TOOL.token}: ok`],
   },
   'key-file-on-a-disk': {
@@ -303,7 +308,7 @@ export const FAULTS: Readonly<Record<string, ToolFault>> = {
 /** The files a fault may change, copied before it and put back after it, owners and modes included. */
 function snapshot(ctx: Ctx): () => void {
   const kept = join(ctx.layout.secretsDir, 'tool-snapshot');
-  const paths = [TOOL.code, TOOL.data, TOOL.unit, TOOL.ca, join(ctx.layout.gateDir, 'deployment.json')];
+  const paths = [TOOL.code, TOOL.data, TOOL.memory, TOOL.unit, TOOL.ca, join(ctx.layout.gateDir, 'deployment.json')];
   rmSync(kept, { recursive: true, force: true });
   mkdirSync(kept, { mode: 0o700 });
   paths.forEach((path, i) => must('/usr/bin/cp', '-a', path, join(kept, String(i))));
@@ -471,19 +476,19 @@ function checkServer(ctx: Ctx): void {
     `Uid ${field('Uid')}, capabilities ${caps.join(' ')}, NoNewPrivs ${field('NoNewPrivs')}, PPid ${field('PPid')}`,
   );
 
-  const own = [TOOL.token, TOOL.key, TOOL.cert];
+  const files = (account: Account, ...more: readonly string[]) => ({ ...probe(ctx, account, ['files', TOOL.data, TOOL.cert, ...more]), ...probe(ctx, account, ['files', TOOL.memory, TOOL.token, TOOL.key]) });
   const got = OTHERS.flatMap((account) =>
     // The gate's user reads its own copy of the credential, of course.
-    Object.entries(probe(ctx, account, ['files', TOOL.data, ...own, ...(account === 'mcpack-gate' ? [] : [TOOL.gateToken])]))
+    Object.entries(files(account, ...(account === 'mcpack-gate' ? [] : [TOOL.gateToken])))
       .filter(([, result]) => result !== 'EACCES')
       .map(([name, result]) => `${account}: ${name}: ${String(result)}`),
   );
-  const control = probe(ctx, 'mcpack-tool', ['files', TOOL.data, ...own]);
-  rmSync(join(TOOL.data, 'created'), { force: true });
+  const control = files('mcpack-tool');
+  for (const dir of [TOOL.data, TOOL.memory]) rmSync(join(dir, 'created'), { force: true });
   check(
     got.length === 0 && Object.values(control).every((result) => result === 'ok'),
     'files',
-    `no other account can read the server's credential, key or certificate, nor list or write its directory (tried as ${OTHERS.join(', ')}; mcpack-tool can)`,
+    `no other account can read the server's credential, key or certificate, nor list or write its two directories (tried as ${OTHERS.join(', ')}; mcpack-tool can)`,
     [...got, `mcpack-tool: ${JSON.stringify(control)}`].join('\n'),
   );
 }
