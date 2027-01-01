@@ -73,6 +73,7 @@ With protocol sessions removed in 2026-07-28 (ADR-001), there is no connection t
   - **Within the automatic caps** the plan is approved by rule.
   - **Above the caps** the plan is **held** for a person. Its handle is minted at once but works only after approval.
   - **Missing limits** default to the cap, not to unlimited.
+  - **2026-12-31, approved:** where a tool that needs a plan has no cap for the role, there is nothing to default to: a plan that gives no `max_calls` for it is denied (`plan.no_limit`), not held with no limit.
 - **The automatic-approval caps are secret** (board decision 2026-12-05, red team RT-08). The plan result used to echo every limit, so a plan that left its limits out learned the caps, and approved versus held answered a binary search for them (20 probes in the red team's run, which also left 14 pending plan holds behind). Now:
   - `PlanResult` echoes only the limits the agent requested. A limit it left out applies at the cap's value but never appears on the wire, and no response states a cap.
   - Anything above the caps is held, **at most 3 times per user in 24 hours** (configurable; QA NEW-M4). A further above-cap plan request in that window gets the generic "Plan denied", creates no hold, and raises an alert: a metric, and the evidence rule `plan.above_cap_limit`.

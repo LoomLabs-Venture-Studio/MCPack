@@ -192,13 +192,17 @@ describe('plan targets', () => {
   });
 });
 
-describe('a plan for a tool with no cap that asks for no limit', () => {
-  it('is held for a person, with a limit that stops nothing in practice', async () => {
+describe('a plan for a tool with no cap', () => {
+  it('that gives no number of calls is denied (plan.no_limit)', async () => {
     const { declare, store } = fixture({ ...RULEBOOK, planCaps: {} });
-    const reply = bodyOf(await declare({ goal: 'void invoices', tools: ['void_invoice'] }));
+    expect(norm(textOf(await declare({ goal: 'void invoices', tools: ['void_invoice'] })))).toBe('Plan denied. (decision dec_X)');
+    expect(await values<PlanRecord>(store, 'plan/')).toEqual([]);
+  });
+
+  it('that gives max_calls is held, and its unset measure is a limit that stops nothing in practice', async () => {
+    const { declare, store } = fixture({ ...RULEBOOK, planCaps: {} });
+    const reply = bodyOf(await declare({ goal: 'void invoices', tools: ['void_invoice'], limits: { void_invoice: { max_calls: 2 } } }));
     expect(reply.status).toBe('held');
-    expect((await values<PlanRecord>(store, 'plan/'))[0]!.limits).toEqual({
-      void_invoice: { calls: 1_000_000_000, measure: 1_000_000_000 },
-    });
+    expect((await values<PlanRecord>(store, 'plan/'))[0]!.limits).toEqual({ void_invoice: { calls: 2, measure: 1_000_000_000 } });
   });
 });

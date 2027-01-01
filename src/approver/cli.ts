@@ -56,6 +56,7 @@ import { cannotTell, ON_DISK, storageOf } from '../enforce/storage.js';
 import type { FileSystemRead } from '../enforce/storage.js';
 import { showPath } from '../enforce/walk.js';
 import type { KnownHoldRefusal } from '../holds/hold-store.js';
+import { MAX_PLAN_LIMIT } from '../plans/declare.js';
 import type { HoldStatus } from '../state/store.js';
 import { ApproverClientError, checkSocket, createApproverClient, isBearer, isHoldId, isLoopbackUrl, MAX_TOKEN_CHARS } from './client.js';
 import type { ApproverClient } from './client.js';
@@ -273,7 +274,7 @@ function renderView(value: unknown): string[] {
     for (const tool of list(plan.tools)) {
       const name = typeof tool === 'string' ? tool : '';
       const [limit, use] = [record(own(limits, name)), record(own(used, name))];
-      lines.push(`    ${text(tool)}: calls ${text(use.calls)} of ${text(limit.calls)}, measure ${text(use.measure)} of ${text(limit.measure)}`);
+      lines.push(`    ${text(tool)}: calls ${text(use.calls)} of ${limitText(limit.calls)}, measure ${text(use.measure)} of ${limitText(limit.measure)}`);
       const planned = list(own(targets, name));
       if (planned.length > 0) lines.push(`    ${text(tool)} targets: ${planned.map(text).join(', ')}`);
     }
@@ -294,6 +295,9 @@ function renderView(value: unknown): string[] {
   lines.push(field('statement digest', text(view.statementDigest)));
   return lines;
 }
+
+/** A plan's limit; {@link MAX_PLAN_LIMIT} is what a plan holds when none was set. */
+const limitText = (value: unknown): string => (value === MAX_PLAN_LIMIT ? 'no limit' : text(value));
 
 /** One line per hold in a list. */
 function holdRow(value: unknown): string {

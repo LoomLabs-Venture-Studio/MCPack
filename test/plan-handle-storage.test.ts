@@ -175,7 +175,7 @@ describe('TM-13: no raw plan handle is left behind', () => {
     await approve(held.hold_id);
     await vi.waitFor(async () => expect(textOf(await call('refund', { amount: 500, hold_id: held.hold_id, plan_handle: handle }))).toContain('refunded'), { timeout: 10_000, interval: 50 });
 
-    const second = JSON.parse(textOf(await call('declare_intent', { goal: 'wipe it', tools: ['wipe'] }))) as { status: string; plan_handle: string; hold_id: string };
+    const second = JSON.parse(textOf(await call('declare_intent', { goal: 'wipe it', tools: ['wipe'], limits: { wipe: { max_calls: 1 } } }))) as { status: string; plan_handle: string; hold_id: string };
     expect(second.status).toBe('held');
     expect((await call('wipe', { plan_handle: second.plan_handle })).isError).toBe(true);
     await approve(second.hold_id);

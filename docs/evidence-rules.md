@@ -86,7 +86,8 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.invalid_request` | `plan` (deny) | The `declare_intent` arguments aren't a valid plan request. |
 | `plan.legacy` | `expired`, `plan` (deny); `denied` | A plan, or a plan hold, written by an earlier development build of 2.0 (a `v: 1` record or, in proxy mode, one that doesn't say which tool server it was made for) was still live at the first start of a build with this rule, so it was ended (a plan hold expired, a plan closed). A call naming such a plan the start missed is refused with this rule, and the agent declares again. |
 | `plan.no_approver` | `plan` (deny) | The risk engine held the plan, but no approver role is known: the engine named none, and there is no rulebook. |
-| `plan.no_cap` | `plan` (hold) | A tool in the plan needs a plan, but neither the caller's role nor `'*'` has a cap for it. |
+| `plan.no_cap` | `plan` (hold) | A tool in the plan needs a plan, neither the caller's role nor `'*'` has a cap for it, and the request gives `max_calls` for it. |
+| `plan.no_limit` | `plan` (deny) | A tool in the plan needs a plan, neither the caller's role nor `'*'` has a cap for it, and the request gives no `max_calls` for it. Approving it would set no limit. Judged after every tool's own checks, before the engine and the admission limits. |
 | `plan.no_measure` | `plan` (deny) | The plan sets `max_measure` for a tool whose rule has no measure. |
 | `plan.no_measure_cap` | `plan` (hold) | The tool is measured, but its cap sets no measure limit. |
 | `plan.no_target` | `plan` (deny) | The plan names targets for a tool whose rule has no target. |

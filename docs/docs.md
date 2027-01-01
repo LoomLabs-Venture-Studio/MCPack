@@ -94,7 +94,7 @@ The manifest holds the rulebook:
 
 Here a deploy to `prod` waits for a release manager, and so does any email that takes one person past 100 recipients in a day. A staging deploy inside a declared plan runs at once. In enforce mode every tool needs an entry or startup refuses, so no tool escapes the rulebook by being left out. The email's recipients are counted by the gate from the arguments, never reported by the agent.
 
-A plan that names a tool needing one, with no cap for the caller's role, is never approved by rule: a person decides. Where the request also gives no limit for that tool, the plan allows up to 1,000,000,000 calls of it (the same for its measure), so approving it sets no limit in practice.
+A plan that names a tool needing one, with no cap for the caller's role, is never approved by rule: a person decides. The request must then give `max_calls` for that tool; without it the plan is denied, because approving it would set no limit. If the tool is also measured and the request gives no `max_measure`, the plan still goes to a person, and `mcpack-approve show` prints `no limit` for its measure.
 
 `mcpack manifest hash /etc/mcpack/ops/manifest.json` prints the hash to pin. With `"tools": []`, the first start refuses and prints each served tool's pin (digests of its input schema and description) for you to review and paste in; then hash and pin again. Raise `deployment.generation` with every change.
 

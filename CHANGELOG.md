@@ -28,6 +28,11 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 - **[The tool server with its own user](./docs/enforce-mode.md#the-tool-server-as-its-own-user) keeps its credential and private key only in memory,** in `/run/mcpack-tool`. The page had them in `/srv/mcpack-tool`, on the disk. If yours are there, make new ones and delete the old.
 - **To upgrade an enforce deployment:** put the files in memory, change the paths, add the statement and raise `deployment.generation` once. With the same keys and credentials no hold or plan ends ([keys at rest](./docs/enforce-mode.md#keys-at-rest)).
 
+### A plan must say how many calls where no cap does
+
+- **`declare_intent` refuses a plan with no `max_calls` for a tool that needs a plan and has no cap for the caller's role (`plan.no_limit`, breaking).** Before, it was held with a limit of 1,000,000,000 calls, so approving it set no limit in practice. The answer is the usual `Plan denied.`; no hold is made. Watch mode records it as a would-be denial (`plan_caps`). The tool's description now says to give `max_calls` for every tool.
+- **`mcpack-approve show` prints `no limit`** for a plan limit of 1,000,000,000. The approver API still sends the number.
+
 ### Results JSON can't hold
 
 - **An own handler's or a wrapped server's result that JSON can't hold is answered at once** as `Tool "<name>" failed: the tool returned an invalid result`: a cycle, a `BigInt`, or a getter or `toJSON` that throws. It is recorded and charged as any invalid result is. The tool did run. With a response hook, the hook isn't run on it and the person is marked `response_error`, as for any answer that can't be copied.
