@@ -1,6 +1,7 @@
 /**
- * `test/support/prior-build.ts`: a cached build without its `complete` mark (macOS empties old temporary files) is
- * left as it is, and this run uses a build of its own. Over a repository of one file, built with this checkout's `tsc`.
+ * `test/support/prior-build.ts`: a cached build without its `complete` mark (macOS empties old temporary files), or
+ * with a `node_modules` link that leads nowhere (its checkout was deleted), is left as it is, and this run uses a build
+ * of its own. Over a repository of one file, built with this checkout's `tsc`.
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -14,8 +15,8 @@ import { priorBuildDist } from './support/prior-build.js';
 const ROOT = mkdtempSync(join(tmpdir(), 'mcpack-prior-build-test-'));
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 
-function repository(): { repo: string; commit: string } {
-  const repo = join(ROOT, 'repo');
+function repository(name = 'repo'): { repo: string; commit: string } {
+  const repo = join(ROOT, name);
   mkdirSync(repo);
   writeFileSync(join(repo, 'tsconfig.json'), JSON.stringify({ compilerOptions: { outDir: 'dist', rootDir: '.', types: [] }, files: ['one.ts'] }));
   writeFileSync(join(repo, 'one.ts'), 'export const one = 1;\n');
@@ -49,5 +50,22 @@ describe('priorBuildDist', { timeout: 120_000 }, () => {
     const fresh = join(ROOT, 'fresh');
     mkdirSync(fresh);
     expect(fileURLToPath(priorBuildDist({ repo, commit, cache: fresh, env: {} })!)).toBe(join(fresh, `mcpack-prior-build-${commit}`, 'dist/'));
+  });
+
+  it('a kept build whose node_modules link is dead stays, and a working one is returned', () => {
+    const { repo, commit } = repository('dead-link');
+    const cache = join(ROOT, 'dead-link-cache');
+    const stale = join(cache, `mcpack-prior-build-${commit}`);
+    mkdirSync(join(stale, 'dist'), { recursive: true });
+    writeFileSync(join(stale, 'complete'), `${commit}\n`);
+    symlinkSync(join(ROOT, 'deleted-checkout', 'node_modules'), join(stale, 'node_modules'));
+
+    const dist = fileURLToPath(priorBuildDist({ repo, commit, cache, env: {} })!);
+    expect(dist).toBe(join(`${stale}.2`, 'dist/'));
+    expect(existsSync(join(dist, 'one.js'))).toBe(true);
+    expect(readdirSync(stale).sort()).toEqual(['complete', 'dist', 'node_modules']);
+    // The working one is reused by the next run.
+    expect(fileURLToPath(priorBuildDist({ repo, commit, cache, env: {} })!)).toBe(dist);
+    expect(readdirSync(cache).sort()).toEqual([`mcpack-prior-build-${commit}`, `mcpack-prior-build-${commit}.2`]);
   });
 });
