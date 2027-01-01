@@ -194,15 +194,82 @@ it('destroy() is called with the record still queued on the replaced file: it is
   await allFinal(d, other, 1);
 }, 120_000);
 
+/** One call of a flood, as its caller was answered: `amount` is the call's own. */
+interface Answer extends CallAnswer {
+  readonly amount: number;
+}
+
+/** A call's records that tell how it went. */
+const CALL_PHASES: ReadonlySet<string> = new Set(['authorized', 'denied', 'completed', 'uncertain']);
+const SLOW_DISK = 'journal.durable_timeout';
+
+/**
+ * What doesn't fit, one line each; empty when every call is accounted for. An answered call ran once and has one
+ * `completed` record, its only final one. Any other was refused for a durable wait that timed out and never ran: its
+ * reservation may have landed late, and then it stays charged, with one `uncertain` record of the same reason.
+ */
+async function misfits(d: CopyDeployment, copy: CopyProcess, answers: readonly Answer[]): Promise<string[]> {
+  const problems: string[] = [];
+  const records = new Map<string, CallerEvidenceRecord[]>();
+  for (const r of sent(d).filter((record) => CALL_PHASES.has(record.phase))) {
+    records.set(r.decisionId, [...(records.get(r.decisionId) ?? []), r]);
+  }
+  const ran = new Map<number, number>();
+  for (const line of d.effects('tip')) ran.set(line.amount!, (ran.get(line.amount!) ?? 0) + 1);
+  const refused = new Map<string, Answer>();
+  for (const answer of answers) {
+    const times = ran.get(answer.amount) ?? 0;
+    if (times !== (answer.isError ? 0 : 1)) problems.push(`amount ${answer.amount}: ran ${times} times, answered "${answer.text}"`);
+    if (!answer.isError) continue;
+    const id = /\(decision ([^)]+)\)$/.exec(answer.text)?.[1];
+    if (id === undefined) problems.push(`amount ${answer.amount}: refused with no decision ID, "${answer.text}"`);
+    else refused.set(id, answer);
+  }
+  if (d.effects('tip').length !== answers.filter((a) => !a.isError).length) problems.push(`${d.effects('tip').length} effects in all`);
+
+  const of = (id: string): string => (records.get(id) ?? []).map((r) => `${r.phase}(${r.rulesFired.join('+')})`).join(' ') || 'no record';
+  let completed = 0;
+  let uncertain = 0;
+  for (const id of new Set([...records.keys(), ...refused.keys()])) {
+    const mine = records.get(id) ?? [];
+    const count = (phase: string, rule: string): number => mine.filter((r) => r.phase === phase && r.rulesFired.join('+') === rule).length;
+    const finals = mine.filter((r) => r.phase === 'completed' || r.phase === 'uncertain').length;
+    const denied = mine.filter((r) => r.phase === 'denied').length;
+    if (!refused.has(id)) {
+      completed += count('completed', 'quota.completed');
+      if (finals !== 1 || denied !== 0 || count('completed', 'quota.completed') !== 1) problems.push(`${id}: answered, ${of(id)}`);
+      continue;
+    }
+    uncertain += count('uncertain', SLOW_DISK);
+    const reserved = mine.some((r) => r.phase === 'authorized');
+    if (denied !== 1 || count('denied', SLOW_DISK) !== 1 || finals !== count('uncertain', SLOW_DISK) || finals !== (reserved ? 1 : 0)) {
+      problems.push(`${id}: refused, ${of(id)}`);
+    }
+  }
+  const answered = answers.length - answers.filter((a) => a.isError).length;
+  if (completed !== answered) problems.push(`${answered} calls answered, ${completed} completed records`);
+
+  for (const [, op] of await copy.request<[string, OperationRecord][]>('scan', { prefix: 'op/' })) {
+    if (op.status !== 'uncertain' || !refused.has(op.decisionId)) problems.push(`${op.decisionId}: left ${op.status}, ${of(op.decisionId)}`);
+  }
+  const charges = await charged(copy);
+  if (charges !== answered + uncertain) problems.push(`${charges} calls charged, ${answered} answered and ${uncertain} uncertain`);
+  return problems;
+}
+
 it('two processes answer calls while a third compacts, five times: every answered call has its one final record', async () => {
   const d = deployment();
   const [other, ...busy] = [await start(d), await start(d), await start(d)];
-  await Promise.all(busy.map((copy) => copy.request('floodStart', { tool: 'tip', args: { amount: 1 }, concurrency: 4 })));
+  await Promise.all(busy.map((copy, i) => copy.request('floodStart', { tool: 'tip', args: {}, concurrency: 4, from: (i + 1) * 1_000_000 })));
+  const answeredSoFar = async (): Promise<number> =>
+    (await Promise.all(busy.map((copy) => copy.request<number>('floodCount')))).reduce((sum, n) => sum + n, 0);
   for (let i = 0; i < 5; i += 1) {
-    const before = d.effects('tip').length;
-    await vi.waitFor(() => expect(d.effects('tip').length).toBeGreaterThan(before + 20), WAIT);
+    const before = await answeredSoFar();
+    await vi.waitFor(async () => expect(await answeredSoFar()).toBeGreaterThan(before + 20), WAIT);
     await compact(other!);
   }
-  const floods = await Promise.all(busy.map((copy) => copy.request<{ calls: number; refused: number }>('floodStop')));
-  await allFinal(d, other!, floods.reduce((sum, f) => sum + f.calls - f.refused, 0));
-}, 120_000);
+  const floods = await Promise.all(busy.map((copy) => copy.request<{ answers: Answer[] }>('floodStop')));
+  const answers = floods.flatMap((f) => f.answers);
+  await vi.waitFor(async () => expect(await misfits(d, other!, answers)).toEqual([]), WAIT);
+  await verified(d);
+}, 240_000);
