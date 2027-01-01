@@ -1,0 +1,11 @@
+{
+  "name": "mcpack-gateway-live-deps",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.6.0",
+    "@modelcontextprotocol/server-filesystem": "2.6.0"
+  }
+}
