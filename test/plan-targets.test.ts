@@ -78,6 +78,7 @@ function fixture(rulebook: Rulebook = RULEBOOK): {
   engines.push(engine);
   const store = createMemoryStateStore();
   const gate = createGate({
+    mode: 'enforce',
     engine,
     roles,
     roleOf: () => 'agent',

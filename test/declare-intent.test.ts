@@ -148,6 +148,7 @@ function fixture(rulebook: Rulebook = RULEBOOK, extra: { readonly wrap?: (store:
   engines.push(engine);
   const store = spyableStore();
   const gate = createGate({
+    mode: 'enforce',
     engine,
     roles,
     roleOf: (p) => ROLE_BY_SUBJECT.get(p.subject),
@@ -249,6 +250,7 @@ describe('declare_intent: the surface', () => {
     const engine = new MCPackEngine(toolDefinitions, { roles });
     engines.push(engine);
     const gate = createGate({
+      mode: 'enforce',
       engine, roles, roleOf: (p) => ROLE_BY_SUBJECT.get(p.subject), backend, toolNames: new Set(NAMES),
       serverInfo: { name: 'x', version: '0' },
     });
@@ -667,6 +669,7 @@ describe('declare_intent: the configured engine and the store', () => {
     let approverRole: string | undefined;
     const store = createMemoryStateStore();
     const plans = createPlanStore({
+      mode: 'enforce',
       store,
       contentKey: () => ({ active: { id: 'k1', key: new Uint8Array(32), checkValue: 'x' }, retired: [], byId: () => undefined }),
       rulebook: rb,
@@ -717,6 +720,7 @@ describe('declare_intent: the configured engine and the store', () => {
     const build = () => {
       const store = createMemoryStateStore();
       const plans = createPlanStore({
+        mode: 'enforce',
         store,
         contentKey: () => ({ active: { id: 'k1', key: new Uint8Array(32), checkValue: 'x' }, retired: [], byId: () => undefined }),
         rulebook: rb,
@@ -773,6 +777,7 @@ describe('declare_intent: the configured engine and the store', () => {
 
   it('an engine hold without a rulebook has no approver and is denied', async () => {
     const plans = createPlanStore({
+      mode: 'enforce',
       store: createMemoryStateStore(),
       contentKey: () => ({ active: { id: 'k1', key: new Uint8Array(32), checkValue: 'x' }, retired: [], byId: () => undefined }),
       rulebook: undefined,
@@ -812,6 +817,7 @@ describe('declare_intent: the configured engine and the store', () => {
     engines.push(engine);
     const store = createMemoryStateStore();
     const gate = createGate({
+      mode: 'enforce',
       engine, roles, roleOf: (p) => ROLE_BY_SUBJECT.get(p.subject), backend, toolNames: new Set(NAMES),
       serverInfo: { name: 'x', version: '0' }, store, contentKey: () => ring,
     });
@@ -930,6 +936,7 @@ describe('review round 1 (R1-B)', () => {
     const engine = new MCPackEngine(toolDefinitions, { roles });
     engines.push(engine);
     const gate = createGate({
+      mode: 'enforce',
       engine, roles, roleOf: (p) => ROLE_BY_SUBJECT.get(p.subject), backend, toolNames: new Set(NAMES),
       serverInfo: { name: 'clock', version: '0' }, schemas: new Map(Object.entries(SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store,
     });

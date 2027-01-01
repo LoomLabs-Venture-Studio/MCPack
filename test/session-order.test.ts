@@ -488,6 +488,7 @@ describe('SS-10: nobody outside can name an operation, so no answer comes from a
     const reconciled: string[] = [];
     const operations: boolean[] = [];
     const gate = createGate({
+      mode: 'enforce',
       engine, roles, roleOf: () => 'agent', backend: createBuildBackend(tools).backend, toolNames: new Set([TOOL]),
       serverInfo: { name: 'operations', version: '0.0.0' }, schemas: new Map([[TOOL, { type: 'object' }]]), holdSweepMs: 0,
       hooks: {

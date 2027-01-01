@@ -213,8 +213,8 @@ export interface GateOptions {
   /** The normalised rulebook and its policy hash (18-06). */
   readonly rulebook?: NormalisedRulebook | undefined;
   readonly policyHash?: Digest | undefined;
-  /** The gate's mode, from `config.enforce` (21A-09a; draft §0.3): what `CallContext.mode` and `PlanContext.mode` carry. Default `'enforce'` (a gate built directly, in tests). */
-  readonly mode?: GateMode | undefined;
+  /** The gate's mode, from `config.enforce` (21A-09a; draft §0.3): what `CallContext.mode` and `PlanContext.mode` carry. Every caller says it; there is no default. */
+  readonly mode: GateMode;
   /** `config.riskEngine`, run at stage 7 after the rule-only engine. */
   readonly riskEngine?: RiskEngine | undefined;
   /**
@@ -799,7 +799,7 @@ export function createGate(opts: GateOptions): Gate {
 
   // search_tools advertises plan_handle on the tools that need a plan (ADR-003 §6, D-18-17).
   const rulebook = opts.rulebook;
-  const mode: GateMode = opts.mode ?? 'enforce';
+  const mode: GateMode = opts.mode;
   /** A tool's caller `_meta` allow-list, if its rule has one (draft 3.3): what enforce forwards besides the trace keys. */
   const metaRuleOf = (tool: string): MetaRuleView | undefined =>
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
@@ -1027,7 +1027,7 @@ export function createGate(opts: GateOptions): Gate {
     evidenceProfile: profile,
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
-    mode: opts.mode ?? 'enforce',
+    mode,
     riskEngine: opts.riskEngine,
     engineOptions,
     isVisible,
@@ -1286,12 +1286,12 @@ export function createGate(opts: GateOptions): Gate {
     // The gate clock: every stage reads the call's time from it, once per call (R1-A-14, R1-C-7).
     now,
     // A watch call is never refused for the alarm: it reads the alarm without counting a refusal (draft 2.6).
-    clockRefuses: (opts.mode ?? 'enforce') === 'watch' ? () => clockState.active : clockRefuses,
+    clockRefuses: mode === 'watch' ? () => clockState.active : clockRefuses,
     schemas: opts.schemas ?? new Map(),
     isVisible,
     rulebook,
     policyHash: opts.policyHash,
-    mode: opts.mode ?? 'enforce',
+    mode,
     riskEngine: opts.riskEngine,
     engineOptions,
     plans: opts.plans ?? planStore,
@@ -1350,7 +1350,7 @@ export function createGate(opts: GateOptions): Gate {
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
     binding,
-    mode: opts.mode ?? 'enforce',
+    mode,
     riskEngine: opts.riskEngine,
     engineOptions,
     isVisible,

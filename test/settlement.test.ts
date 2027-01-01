@@ -212,6 +212,7 @@ async function startCopy(at = home(), options: CopyOptions = {}) {
   await store.open();
   const engine = new MCPackEngine(definitions, { roles });
   const gate = createGate({
+    mode: 'enforce',
     engine,
     roles,
     roleOf: (p) => (p.subject === 'person-a' ? 'agent' : 'finance'),

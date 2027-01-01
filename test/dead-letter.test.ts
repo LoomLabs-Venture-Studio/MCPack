@@ -287,6 +287,7 @@ function fixture(input: FixtureInput = {}) {
   };
   const { memory, content, keys, roleMap, clientRoles } = shared;
   const options: GateOptions = {
+    mode: 'enforce',
     engine,
     roles,
     roleOf: (p) => clientRoles[p.clientId ?? ''] ?? roleMap[p.subject],

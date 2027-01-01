@@ -177,6 +177,7 @@ async function runSearchSweep(engine: MCPackEngine, iterations: number): Promise
  */
 function listGate(engine: MCPackEngine, toolNames: readonly string[]): Gate {
   return createGate({
+    mode: 'enforce',
     engine,
     roles: undefined,
     roleOf: () => undefined,

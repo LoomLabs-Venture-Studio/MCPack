@@ -750,6 +750,7 @@ describe('holds through the gate, and the hold sweep', () => {
     const content = testRing();
     const timersBefore = vi.getTimerCount();
     const gate = createGate({
+      mode: 'enforce',
       engine,
       roles,
       roleOf: () => 'agent',

@@ -80,6 +80,7 @@ const HELD: CallToolResult = { content: [{ type: 'text', text: '{"status":"held"
 
 function pipeline(engine: RiskEngine, plans: PlanLookup = PLANS) {
   const run = createPipeline({
+    mode: 'enforce',
     schemas: SCHEMAS,
     isVisible: (tool, role) => role !== undefined && (VISIBLE[role] ?? []).includes(tool),
     rulebook: RB,

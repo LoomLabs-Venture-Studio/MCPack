@@ -278,6 +278,7 @@ function gateFixture() {
   const request = testRing();
   const roleMap: Record<string, string> = { 'person-a': 'agent', 'person-e': 'agent', 'person-b': 'finance' };
   const gate = createGate({
+    mode: 'enforce',
     engine,
     roles,
     roleOf: (p) => roleMap[p.subject],

@@ -67,6 +67,7 @@ const built = createBuildBackend([{ name: 'ping', description: 'Ping', inputSche
 const roles = snapshotRoleConfig({ agent: { tools: '*' } }, ['ping'], { mode: 'enforce', allowAll: false });
 const engine = new MCPackEngine(built.toolDefinitions, { roles });
 const gate = createGate({
+  mode: 'enforce',
   engine,
   roles,
   roleOf: () => 'agent',

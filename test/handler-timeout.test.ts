@@ -313,6 +313,7 @@ function fixture(upstream: Upstream, rules: Readonly<Record<string, Partial<Tool
   const principal = testRing();
   const request = testRing();
   const gate: Gate = createGate({
+    mode: 'enforce',
     engine,
     roles,
     roleOf: (p) => ROLE_OF[p.subject],

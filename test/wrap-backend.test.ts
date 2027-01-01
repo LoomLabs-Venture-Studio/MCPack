@@ -690,6 +690,7 @@ describe('review round 1 (R1-C)', () => {
     const engine = new MCPackEngine(toolDefinitions, { roles });
     closers.push(() => engine.destroy());
     const gate = createGate({
+      mode: 'enforce',
       engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
       serverInfo: { name: 'idk', version: '0.0.0' },
       schemas: new Map(names.map((n) => [n, { type: 'object', properties: {} } as StrictSchema])), rulebook: rb, policyHash: policyHash(rb),

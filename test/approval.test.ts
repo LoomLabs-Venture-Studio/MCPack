@@ -173,6 +173,7 @@ function fixture(input: FixtureInput = {}) {
   const principal = testRing();
   const roleMap: Record<string, string> = { 'person-a': 'agent', 'person-b': 'finance', 'person-c': 'lead', 'person-d': 'controller' };
   const options: GateOptions = {
+    mode: 'enforce',
     engine,
     roles,
     roleOf: input.roleOf ?? ((p) => roleMap[p.subject]),
@@ -1239,7 +1240,7 @@ describe('decision edge cases', () => {
     const store = createMemoryStateStore();
     const content = testRing();
     const base = {
-      store, contentKey: () => content, rulebook: rb, policyHash: policyHash(rb),
+      mode: 'enforce' as const, store, contentKey: () => content, rulebook: rb, policyHash: policyHash(rb),
       isVisible: () => true, toolNames: new Set(NAMES),
     };
     const failing = createPlanStore({ ...base, holds: { sealRequest: () => Promise.reject(new Error('no seals')) } });
@@ -1389,6 +1390,7 @@ describe('plan holds are cleaned up (review round 1)', () => {
     const store = createMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
     const content = testRing();
     const plans = createPlanStore({
+      mode: 'enforce',
       store, contentKey: () => content, rulebook: rb, policyHash: policyHash(rb), isVisible: () => true, toolNames: new Set(NAMES), now: () => t,
     });
     const args = { goal: 'g', tools: ['issue_refund'], limits: { issue_refund: { max_calls: 25 } }, expires_in_seconds: 60 };

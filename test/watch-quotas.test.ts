@@ -111,7 +111,7 @@ function fixture(engine?: RiskEngine) {
   const rulebook = normaliseRulebook(RULEBOOK, { tools, roles, mode: 'enforce', keys: true, warn: () => undefined });
   const policy = policyHash(rulebook);
   const isVisible = (tool: string, role: string | undefined): boolean => isToolAllowed(tool, role, roles);
-  const plans = createPlanStore({ store, contentKey: () => ring, rulebook, policyHash: policy, isVisible, toolNames: new Set(names), now: () => clock.now() });
+  const plans = createPlanStore({ mode: 'enforce', store, contentKey: () => ring, rulebook, policyHash: policy, isVisible, toolNames: new Set(names), now: () => clock.now() });
   const quotas = createQuotas({ store, contentKey: () => ring, rulebook, policyHash: policy, now: () => clock.now() });
   const dispatched: string[] = [];
   const pipelineOf = (mode: GateMode) =>

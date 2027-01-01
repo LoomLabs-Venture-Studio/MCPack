@@ -134,6 +134,7 @@ function side(recordsEvidence: boolean, store: MemoryStateStore = createMemorySt
   const roles = snapshotRoleConfig(ROLES, TOOLS, { mode: 'enforce', allowAll: false });
   const engine = new MCPackEngine(toolDefinitions, { roles });
   const gate = createGate({
+    mode: 'enforce',
     engine,
     roles,
     roleOf: (principal) => ROLE_BY_SUBJECT.get(principal.subject),
@@ -475,6 +476,7 @@ describe('ND-5: the P1-5 fast path without evidence; the gate refuses it with a 
       const reserve = vi.fn(() => true as const);
       const dispatched: StagedCall[] = [];
       const run = createPipeline({
+        mode: 'enforce',
         schemas: new Map([['free', {}]]),
         isVisible: () => true,
         hooks: { reserve },
@@ -521,8 +523,8 @@ describe('ND-5: the P1-5 fast path without evidence; the gate refuses it with a 
     const base = { engine, roles: undefined, roleOf: () => undefined, backend, toolNames: new Set(['echo']), serverInfo: { name: 'nd5', version: '0' } };
     const risk: RiskEngine = { name: 'r', version: '1', evaluateCall: () => { throw new Error('unused'); } };
     const refusal = 'MCPack: internal: a gate with a rulebook or a risk engine keeps evidence (D-19-04).';
-    expect(() => createGate({ ...base, rulebook: { tools: {} } as unknown as NormalisedRulebook, recordsEvidence: false })).toThrow(refusal);
-    expect(() => createGate({ ...base, riskEngine: risk, recordsEvidence: false })).toThrow(refusal);
+    expect(() => createGate({ mode: 'enforce', ...base, rulebook: { tools: {} } as unknown as NormalisedRulebook, recordsEvidence: false })).toThrow(refusal);
+    expect(() => createGate({ mode: 'enforce', ...base, riskEngine: risk, recordsEvidence: false })).toThrow(refusal);
   });
 });
 

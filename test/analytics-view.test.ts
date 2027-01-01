@@ -403,6 +403,7 @@ function memorySide(): MemorySide {
   const engine = new MCPackEngine(toolDefinitions, { roles });
   const store = createMemoryStateStore();
   const gate = createGate({
+    mode: 'enforce',
     engine,
     roles,
     roleOf: (principal) => ROLE_BY_SUBJECT.get(principal.subject),

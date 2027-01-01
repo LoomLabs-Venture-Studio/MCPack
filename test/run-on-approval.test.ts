@@ -229,6 +229,7 @@ function fixture(input: FixtureInput = {}) {
   const principal = testRing();
   const roleMap: Record<string, string> = { 'person-a': 'agent', 'person-b': 'finance', 'person-c': 'lead' };
   const options: GateOptions = {
+    mode: 'enforce',
     engine,
     roles,
     roleOf: (p) => roleMap[p.subject],
@@ -1118,11 +1119,13 @@ describe('FU-11', () => {
     // The runner in its re-dispatch form (18-12 calls it so): the uncertain hold starts a second execution.
     const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, principalKey: () => f.principal, requestKey: () => f.request, now: () => f.now() });
     const plans = createPlanStore({
+      mode: 'enforce',
       store: f.memory, contentKey: () => f.content, principalKey: () => f.principal, rulebook: f.rulebook, policyHash: policyHash(f.rulebook),
       isVisible: (tool, role) => isToolAllowed(tool, role, roles), toolNames: new Set(NAMES), now: () => f.now(),
     });
     const dispatched: string[] = [];
     const runner = createRunner({
+      mode: 'enforce',
       holds, quotas: createQuotas({ store: f.memory, contentKey: () => f.content, rulebook: f.rulebook, policyHash: policyHash(f.rulebook), now: () => f.now(), requestKey: () => f.request }),
       plans, rulebook: f.rulebook, policyHash: policyHash(f.rulebook), isVisible: (tool, role) => isToolAllowed(tool, role, roles),
       roleOf: (p) => f.roleMap[p.subject], queue: createReservationQueue(), now: () => f.now(),

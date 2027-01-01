@@ -410,6 +410,7 @@ describe('a call\'s `authorized` commit conflict maps to its rule, on both paths
     const quotas = createQuotas({ store, contentKey: () => testRing(), rulebook: undefined, policyHash: POLICY });
     const dispatched: string[] = [];
     const pipeline = createPipeline({
+      mode: 'enforce',
       schemas: new Map(), isVisible: () => true, hooks: quotas.hooks,
       dispatch: async (call) => (dispatched.push(call.tool), { content: [{ type: 'text', text: 'ok' }] } as CallToolResult),
     });
@@ -444,6 +445,7 @@ describe('a call\'s `authorized` commit conflict maps to its rule, on both paths
     const quotas = createQuotas({ store, contentKey: () => testRing(), rulebook: undefined, policyHash: POLICY });
     const dispatched: string[] = [];
     const pipeline = createPipeline({
+      mode: 'enforce',
       schemas: new Map(), isVisible: () => true, hooks: quotas.hooks,
       dispatch: async (call) => (dispatched.push(call.tool), { content: [{ type: 'text', text: 'ok' }] } as CallToolResult),
     });
@@ -768,6 +770,7 @@ describe('the pipeline asks the journal once, before stage 8 or stage 9', () => 
       reserve: () => true,
     };
     const run = createPipeline({
+      mode: 'enforce',
       schemas: new Map([['t', {}]]), isVisible: () => true, riskEngine, hooks,
       dispatch: async (call) => (ran.push(call.tool), { content: [{ type: 'text', text: 'ran' }] }),
     });
