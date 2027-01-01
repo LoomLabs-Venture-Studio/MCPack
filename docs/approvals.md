@@ -182,7 +182,7 @@ The same goes for a dead-letter action, its repeat and its views. `settle_done` 
 | `request`, `requestSalt` | The same request, exact, for recomputing `statement.requestDigest`. **Never render it.** |
 | `requester` | Who asked, as verified when the hold was created, its strings escaped. **Render this.** |
 | `requesterExact`, `requesterSalt` | The exact identity, present only when escaping changed it, for recomputing `statement.requesterDigest`. **Never render it.** |
-| `plan` | The plan's limits and usage, its targets escaped; null without a plan |
+| `plan` | The plan's limits and usage, its targets escaped; null without a plan. A limit of 1,000,000,000 means none was set: show it as such (`mcpack-approve` prints `no limit`) |
 | `agentStatement` | The agent's own description of its goal, escaped |
 | `selfApproval` | True when this approver would be refused as approving their own call |
 
