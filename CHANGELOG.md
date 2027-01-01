@@ -23,6 +23,7 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 - **The core dump warning also covers a `core_pattern` that starts with `@`** (newer kernels: a socket), as it does one that starts with `|`.
 - **MCPack looks where it opens.** With a `..` behind a link, the journal's file-system check and free-space reading looked at another directory than the journal's, and the file sink and `readFileSinkRecords` listed another directory than the one they opened files in. All now use the resolved path.
 - **A key or credential path that isn't a regular file fails `owner`,** as a CA file does (`<path> can't be examined (not a regular file)`), at a start and in `mcpack enforce check` with `--keys` or `--secret`. Before, only the gate's own read refused it.
+- **The service for a server with a security chip.** [`docs/enforce-mode.md`](./docs/enforce-mode.md#a-server-with-a-security-chip) gives a systemd service that opens the encrypted key and credential files into memory at boot (systemd 250 or later, TPM 2.0). `LoadCredentialEncrypted=` works through it. The `separate-user` CI job runs it with a key on the machine's disk, not a chip.
 - **To upgrade an enforce deployment:** put the files in memory, change the paths, add the statement and raise `deployment.generation` once. With the same keys and credentials no hold or plan ends ([keys at rest](./docs/enforce-mode.md#keys-at-rest)).
 
 ### Results JSON can't hold

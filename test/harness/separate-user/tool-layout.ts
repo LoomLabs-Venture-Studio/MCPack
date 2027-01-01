@@ -12,12 +12,12 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const PAGE = join(HERE, '../../../docs/enforce-mode.md');
+export const PAGE = join(HERE, '../../../docs/enforce-mode.md');
 
-/** The page's first `sh` block after `heading`, which it must hold once. */
-function pageBlock(heading: string): string {
+/** The page's first `sh` (or `kind`) block after `heading`, which it must hold once. */
+export function pageBlock(heading: string, kind = 'sh'): string {
   const [, after, ...more] = readFileSync(PAGE, 'utf8').split(heading);
-  const block = /```sh\n([\s\S]*?)```/.exec(after ?? '')?.[1];
+  const block = new RegExp(`\`\`\`${kind}\\n([\\s\\S]*?)\`\`\``).exec(after ?? '')?.[1];
   if (block === undefined || more.length > 0) throw new Error(`tool-layout: docs/enforce-mode.md must hold ${heading} once, with a block after it`);
   return block;
 }
@@ -146,7 +146,7 @@ export function installCertificates(root: string, change: (script: string) => st
   try {
     execFileSync('/bin/sh', ['-c', change(readFileSync(join(HERE, 'tool-certificates.sh'), 'utf8')), 'tool-certificates.sh', dir], { stdio: ['ignore', 'ignore', 'pipe'] });
     keep?.(dir);
-    runPage(pageBlock('**2. The certificate.**').replace(/^[\s\S]*^rm ca-key\.pem .*\n/m, ''), root, dir);
+    runPage(pageBlock('**2. The certificate.**').replace(/^[\s\S]*^rm ca-key\.pem .*\n/m, '(\nset -eu\n'), root, dir);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

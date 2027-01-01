@@ -11,9 +11,10 @@
 #    data, certificate, key and credential in /srv/mcpack-tool, its service file, and the gate's CA file and copy of
 #    the credential); and, root's only, the harness's own secrets and the grant.
 # 2. Then what needs root: the code and HOME root's, the private directory the gate user's; the grant checked with
-#    visudo and installed as /etc/sudoers.d/mcpack-gate; the deployment keys made by the gate's user in its memory
-#    directory (`mcpack keys init`, its key IDs kept for the auditor). Before anything is written there, each memory
-#    directory must be on tmpfs or ramfs.
+#    visudo and installed as /etc/sudoers.d/mcpack-gate; then keys-service.ts, which encrypts new deployment keys and
+#    the staged credentials and starts the page's mcpack-keys.service, the only way they then reach the gate's memory
+#    directory (the key IDs kept for the auditor). Before anything is written there, each memory directory must be on
+#    tmpfs or ramfs.
 #
 # It refuses to run unless CI=true and it runs as root. `--dry-run --root <dir>` places the same files under <dir> as
 # the current user (the launcher rewritten to them, the gate's import shim passing MCPack's check seam) and prints
@@ -86,7 +87,11 @@ else
   done
 fi
 
-# 1. The files.
+# 1. The files. Before any key or credential exists, a mark: the keys leg searches the disks for them in every file
+# changed after it (keys-service.ts).
+if [ "$dry" -eq 0 ]; then
+  touch /run/mcpack-before-secrets
+fi
 if [ "$dry" -eq 1 ]; then
   "$node" --import "$loader" "$here/enforce-example.ts" stage --root "$root" --dry-run
 else
@@ -110,16 +115,16 @@ if [ "$dry" -eq 1 ]; then
   echo "install: the grant placed at $root/etc/sudoers.d/mcpack-gate (dry run)"
 fi
 
-# 4. The deployment keys, made by the gate's user in its memory directory; their IDs (not the keys) for the auditor.
+# 4. The deployment keys and the credentials; the key IDs (not the keys) for the auditor. On a runner the page's own
+# service brings them into the memory directory (keys-service.ts); the dry run makes the keys there directly.
 if [ "$dry" -eq 1 ]; then
   "$node" "$repo/dist/bin/mcpack.js" keys init "$keys/keys.json" --json > "$secrets/key-ids.json"
+  echo "install: mcpack keys init $keys/keys.json (as this user): key IDs kept in $secrets/key-ids.json"
+  echo "install: (dry run, not run) the page's systemd-creds commands and mcpack-keys.service"
 else
-  /usr/bin/setpriv --reuid=mcpack-gate --regid=mcpack-gate --init-groups -- /usr/bin/env -i PATH=/usr/bin:/bin HOME=/ \
-    "$root/opt/mcpack-node/bin/node" "$repo/dist/bin/mcpack.js" keys init "$keys/keys.json" --json > "$secrets/key-ids.json"
+  "$node" --import "$loader" "$here/keys-service.ts" install
 fi
 chmod 0600 "$secrets/key-ids.json"
-if [ "$dry" -eq 1 ]; then who="this user"; else who="mcpack-gate"; fi
-echo "install: mcpack keys init $keys/keys.json (as $who): key IDs kept in $secrets/key-ids.json"
 
 # 5. What was built, for the log.
 for path in "$root/opt/mcpack-node/bin/node" "$root/usr/bin/node" "$root/usr/local/sbin/mcpack-gate-launcher" "$root/opt/mcpack-gate" \

@@ -384,6 +384,148 @@ So MCPack warns for any pipe or socket, whatever reads it. Not tried on a real h
 
 **Moving a deployment that has its keys on a disk:** put the files in memory, change the paths, add the statement, raise `deployment.generation` once, and start. With the same keys and credentials nothing that waits for approval ends. Then delete the old files. Old backups still hold them, so change the keys and credentials too, at a time when nothing waits.
 
+### A server with a security chip
+
+On Linux with **systemd 250 or later and a TPM 2.0 chip** (a virtual one counts) the machine can keep your keys encrypted on the disk and open them into memory at each boot. Only that chip opens them. A small service does it, before the gate starts.
+
+**Make each file once, in a root shell** (`sudo -i`). The chip's libraries must be installed: `libtss2` (`esys`, `mu`, `rc` and `tcti-device`), which a stock image may not have. `/etc/credstore.encrypted` holds the encrypted files:
+
+```sh
+install -d -m 0700 /etc/credstore.encrypted
+```
+
+Each block in parentheses stops at its first failure, so a failed step never replaces a good encrypted file.
+
+**The keys file.** `keys init` makes it in a directory in memory. These commands are for the first time only: run again, `keys init` makes new keys.
+
+```sh
+d=$(mktemp -d -p /dev/shm)
+(
+set -eu
+/opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js keys init "${d:?}/keys.json"
+)
+```
+
+Copy `$d/keys.json` off the machine (to your password manager): without that copy, a lost chip loses the keys. Then encrypt it:
+
+```sh
+(
+set -eu
+test -s "${d:?}/keys.json"
+systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=keys.json "$d/keys.json" /etc/credstore.encrypted/mcpack.keys.json
+rm -r "$d"
+)
+```
+
+**Each credential.** The same for each credential the gate reads, here the tool server's (`tool-token`). It takes what you type or paste, then Enter and Ctrl-D, so keep your off-machine copy of that.
+
+```sh
+(
+set -eu
+d=$(mktemp -d -p /dev/shm)
+(umask 077 && cat > "$d/tool-token")
+test -s "$d/tool-token"
+systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=tool-token "$d/tool-token" /etc/credstore.encrypted/mcpack.tool-token
+rm -r "$d"
+)
+```
+
+**Name only `--with-key=tpm2`.** The default, `auto`, can quietly use a key file on the same disk (`/var/lib/systemd/credential.secret`) when it finds no chip, and then whoever takes the disk can open the files. MCPack can't see that. `tpm2` fails instead.
+
+**`--tpm2-pcrs=` binds the files to the chip alone.** By default they are also tied to the Secure Boot state (PCR 7), and after an update of it they don't open. Bound to the chip alone they still do, and another chip still can't open them. This was tried with a virtual chip, not a real one.
+
+**The service.** One `LoadCredentialEncrypted=` line and one name after `ExecStart=` for each file:
+
+```ini
+# /etc/systemd/system/mcpack-keys.service (root:root 0644)
+[Unit]
+Description=MCPack's keys, opened into memory
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=mcpack-gate
+Group=mcpack-gate
+UMask=0077
+RuntimeDirectory=mcpack-keys
+RuntimeDirectoryMode=0700
+LoadCredentialEncrypted=keys.json:/etc/credstore.encrypted/mcpack.keys.json
+LoadCredentialEncrypted=tool-token:/etc/credstore.encrypted/mcpack.tool-token
+ExecStart=/usr/bin/install -m 0600 %d/keys.json %d/tool-token %t/mcpack-keys/
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now mcpack-keys
+```
+
+The service makes `/run/mcpack-keys` (the gate user's, mode 0700) and copies the files into it, mode 0600. The gate names them there, as above. The copy is needed: systemd's own files are root's, and MCPack's `owner` and `mode` checks refuse them. **Stopping the service removes the directory,** with everything in it, so put no file there by hand.
+
+**The gate doesn't wait for the service by itself.** A gate with [its own service](#a-service-manager) adds these lines, so that it starts after the keys, at boot too, and restarts when they are restarted:
+
+```ini
+[Unit]
+Requires=mcpack-keys.service
+After=mcpack-keys.service
+```
+
+**When the gate doesn't come back by itself:**
+
+| Event | What happens | What helps |
+|---|---|---|
+| The machine restarts, and a person holds the keys | The gate and every tool behind it are down until they come, also at night | A security chip, as here |
+| A client starts the gate before the keys are there | The start is refused; MCPack doesn't try again | The client starts it again. A gate with its own service waits, with `Requires=` and `After=` |
+
+**Changing and losing keys.** Keep every change in memory, and keep the off-machine copy up to date:
+
+- **The same values, in another place:** raise `deployment.generation` once. No hold or plan ends.
+- **What unlocks them** (another chip): **don't run `keys init` again, because it makes new keys.** In a root shell, only encrypt again, from the files in memory, which stay. This replaces the old encrypted files. No new generation and no restart of a running gate. Each file is read as `mcpack-gate`, never as root, because a tool server MCPack starts could put a link there to a file only root may read.
+
+  ```sh
+  (
+  set -eu
+  d=$(mktemp -d -p /dev/shm)
+  sudo -u mcpack-gate cat /run/mcpack-keys/keys.json > "$d/keys.json"
+  /opt/mcpack-node/bin/node -e 'if(!JSON.parse(require("fs").readFileSync(0)).principal)process.exit(1)' < "$d/keys.json"
+  sudo -u mcpack-gate cat /run/mcpack-keys/tool-token > "$d/tool-token"
+  test -s "$d/tool-token"
+  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=keys.json "$d/keys.json" /etc/credstore.encrypted/mcpack.keys.json
+  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=tool-token "$d/tool-token" /etc/credstore.encrypted/mcpack.tool-token
+  rm -r "$d"
+  )
+  ```
+
+- **A credential:** raise the generation, encrypt the new value, then `sudo systemctl restart mcpack-keys`. It ends what waits for that server, and nothing else. A copy that is already running keeps the old value until it exits.
+- **MCPack's own keys:** raise the generation. In a root shell, read the file as `mcpack-gate` into a private directory in memory and edit it there. Use `vim -n -i NONE` or `nano`, because a plain `vim` keeps what you copy in `/root/.viminfo`, on the disk. The rules of [the journal](journal.md#switching-keys-or-the-hash-method) stay: a new content key closes waiting holds.
+
+  ```sh
+  d=$(mktemp -d -p /dev/shm)
+  (
+  set -eu
+  sudo -u mcpack-gate cat /run/mcpack-keys/keys.json > "${d:?}/keys.json"
+  vim -n -i NONE "$d/keys.json"
+  )
+  ```
+
+  Copy the new file off the machine, and keep the old copy until a gate has started on the new keys. Then encrypt it and restart the service:
+
+  ```sh
+  (
+  set -eu
+  /opt/mcpack-node/bin/node -e 'if(!JSON.parse(require("fs").readFileSync(0)).principal)process.exit(1)' < "${d:?}/keys.json"
+  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=keys.json "$d/keys.json" /etc/credstore.encrypted/mcpack.keys.json
+  rm -r "$d"
+  systemctl restart mcpack-keys
+  )
+  ```
+
+- **Lost:** with a dead chip the encrypted files are useless. The off-machine copy brings everything back. Without it, held requests can't be opened and the journal can't go on: the deployment needs a new one.
+
+The repository's `separate-user` CI job runs this service and these commands on Ubuntu 24.04, with one change: the runner has no chip, so it uses `--with-key=host`. That protects nothing against someone who has the disk. **A real chip hasn't been tried.**
+
 ## A proxy upstream's credentials
 
 This is about a tool server MCPack starts itself, which runs as the gate's own user and [can read the gate's files](#a-proxy-upstreams-launch). A remote server's credential goes in [`secretHeaders`](#a-remote-tool-server).
@@ -400,7 +542,7 @@ A file that fails refuses startup, in both modes, with `MCPack: upstream "<id>":
 
 In enforce mode each file and its directories are in the private set too, so their parents are checked first. Under the reference launcher MCPack's environment is `PATH` and `HOME`, so a credential reaches a proxy upstream only through `secretFiles`.
 
-**Build and wrap mode** run your code in the gate's process, which reads its own credentials. Read them as `secretFiles` does, from a file [in memory](#keys-at-rest) that is listed in `config.enforce.paths`; MCPack doesn't judge where that file is. Not supported in 2.0: `LoadCredential=` of a service manager (its files aren't verified against these checks), and a root-owned credential read under `sudo` or `doas`, which can't work, since both run the launcher as the gate's user.
+**Build and wrap mode** run your code in the gate's process, which reads its own credentials. Read them as `secretFiles` does, from a file [in memory](#keys-at-rest) that is listed in `config.enforce.paths`; MCPack doesn't judge where that file is. `LoadCredentialEncrypted=` (systemd 250 or later) works through a service that copies its files to a memory directory of the gate's. Not supported in 2.0: a root-owned credential read under `sudo` or `doas`, which can't work, since both run the launcher as the gate's user.
 
 Rotating a credential is a new configuration generation: the fingerprint holds each secret file's keyed digest and the values of the variables the gate forwards, so two copies given different credentials are refused as different configurations.
 
@@ -571,10 +713,13 @@ sudo install -d -o mcpack-tool -g mcpack-tool -m 0700 /srv/mcpack-tool
 
 Install the server's code under `/opt/mcpack-tool` as root, as the gate's code was.
 
-**2. The certificate.** In a root shell (`sudo -i`), make a CA, sign one certificate for the address `127.0.0.1`, and delete the CA's private key, so nobody can sign another under that CA:
+**2. The certificate.** In a root shell (`sudo -i`), make a CA, sign one certificate for the address `127.0.0.1`, and delete the CA's private key, so nobody can sign another under that CA. The parentheses stop at the first failure, so a full `/dev/shm` leaves no key in root's home:
 
 ```sh
-cd "$(mktemp -d -p /dev/shm)"
+(
+set -eu
+d=$(mktemp -d -p /dev/shm)
+cd "$d"
 umask 077
 openssl req -x509 -newkey rsa:3072 -nodes -days 365 -subj '/CN=mcpack-tool CA' -keyout ca-key.pem -out tool-ca.pem
 openssl req -new -newkey rsa:3072 -nodes -subj '/CN=127.0.0.1' -keyout key.pem -out server.csr
@@ -585,6 +730,7 @@ sudo -u mcpack-tool sh -c 'cd /srv/mcpack-tool && rm -f cert.pem && umask 077 &&
 sudo -u mcpack-tool sh -c 'cd /srv/mcpack-tool && rm -f key.pem && umask 077 && cat > key.pem' < key.pem
 install -o root -g root -m 0644 tool-ca.pem /opt/mcpack-gate/tool-ca.pem
 rm cert.pem key.pem tool-ca.pem
+)
 ```
 
 `CA:FALSE` matters: a server certificate that is itself a CA could sign others. Here and in the next step each user writes its own files, because root would follow a link that the owner of `/srv/mcpack-tool` put there, and change a file somewhere else.
