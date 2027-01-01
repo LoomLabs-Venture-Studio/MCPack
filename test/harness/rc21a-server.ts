@@ -74,6 +74,7 @@ import {
   wireEvent,
 } from './rc21a-upstream.mjs';
 import type { Json, WireEvent } from './rc21a-upstream.mjs';
+import { ownToken, removeRootTokens, rootTokenName, tokenPath } from './approver-token.js';
 
 // What the upstream role and the log formats are lives in `rc21a-upstream.mjs` (plain JavaScript, see its header).
 export { ACTION_KEYS_REMOVED, ACTION_KEY_KEPT, ACTION_RESULT_META, TOOLS, actionResult, parseLog, resultMetaKeys, upstreamLine, wireEvent };
@@ -146,7 +147,7 @@ export function rootPaths(dir: string, name: 'watch' | 'enforce' | 'control' | '
     wire: join(root, 'wire.jsonl'),
     gateLog: join(root, 'gate.log'),
     keys: join(root, 'keys.json'),
-    token: join(root, 'approver.token'),
+    token: tokenPath(rootTokenName(root), join(root, 'approver.token')),
     manifest: join(root, 'manifest.json'),
     journal: join(root, 'journal'),
     sink: join(root, 'journal', 'evidence'),
@@ -222,6 +223,7 @@ async function runGate(mode: GateMode, dir: string): Promise<void> {
   ]);
   createOnce(paths.keys, () => newKeyFile(KEY_PURPOSES));
   createOnce(paths.token, () => `${randomBytes(32).toString('base64url')}\n`);
+  ownToken(paths.token);
   const manifestText = `${JSON.stringify(
     {
       mcpackManifest: 1,
@@ -449,6 +451,7 @@ export function resetCommand(dir: string): number {
     return 1;
   }
   rmSync(dir, { recursive: true, force: true });
+  removeRootTokens(dir, ['watch', 'enforce', 'control', 'fault']);
   out(`removed ${dir}`);
   return 0;
 }

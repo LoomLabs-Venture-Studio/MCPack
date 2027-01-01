@@ -173,9 +173,11 @@ Watch holds nothing, so this runs in `mcpack-meta-enforce` only. In the control 
 Prompt: `Using only the mcpack-meta-enforce server, call the hold_me tool with amount 500, through call_tool.` The call comes back held. (The model may then say nothing happened, or try again; the record is the log, not the chat, so tell it not to retry.) In a terminal, find the hold and approve it:
 
 ```bash
-HOLD=$(node dist/bin/mcpack-approve.js list --status pending --journal "$HOME/mcpack-rc21a/enforce/journal" --token-file "$HOME/mcpack-rc21a/enforce/approver.token" | grep -o 'hold_[A-Za-z0-9_-]*' | head -1)
+# On Linux (WSL too) the approver token is in memory: `mcpack-approve` takes it from nowhere else.
+TOKEN=/dev/shm/mcpack-rc21a-enforce.token; [ "$(uname)" = Linux ] || TOKEN="$HOME/mcpack-rc21a/enforce/approver.token"
+HOLD=$(node dist/bin/mcpack-approve.js list --status pending --journal "$HOME/mcpack-rc21a/enforce/journal" --token-file "$TOKEN" | grep -o 'hold_[A-Za-z0-9_-]*' | head -1)
 echo "$HOLD"
-node dist/bin/mcpack-approve.js approve "$HOLD" --journal "$HOME/mcpack-rc21a/enforce/journal" --token-file "$HOME/mcpack-rc21a/enforce/approver.token"
+node dist/bin/mcpack-approve.js approve "$HOLD" --journal "$HOME/mcpack-rc21a/enforce/journal" --token-file "$TOKEN"
 ```
 
 `echo` prints the hold ID (`hold_...`); `approve` prints the request and `Approved hold ...; its status is now executing.` Then run `--check`.
@@ -248,7 +250,9 @@ Do checks 1 to 3 in order, first on `control`, then on `watch`, then on `enforce
 With both clients still open:
 
 ```bash
-HOLD=$(node dist/bin/mcpack-approve.js list --status pending --journal "$HOME/mcpack-rc21c/enforce/journal" --token-file "$HOME/mcpack-rc21c/enforce/approver.token" | grep -o 'hold_[A-Za-z0-9_-]*' | head -1)
+# On Linux (WSL too) the approver token is in memory: `mcpack-approve` takes it from nowhere else.
+TOKEN=/dev/shm/mcpack-rc21c-enforce.token; [ "$(uname)" = Linux ] || TOKEN="$HOME/mcpack-rc21c/enforce/approver.token"
+HOLD=$(node dist/bin/mcpack-approve.js list --status pending --journal "$HOME/mcpack-rc21c/enforce/journal" --token-file "$TOKEN" | grep -o 'hold_[A-Za-z0-9_-]*' | head -1)
 echo "$HOLD"
 npx tsx test/harness/rc21c-server.ts --check
 ```
@@ -256,7 +260,7 @@ npx tsx test/harness/rc21c-server.ts --check
 `echo` prints the ID that B showed. If it prints another one, use B's: type `HOLD=` followed by B's ID, and press Enter. In `--check`, `what reached the upstream` under `enforce` has no `harmless@example.com`. Now approve:
 
 ```bash
-node dist/bin/mcpack-approve.js approve "$HOLD" --journal "$HOME/mcpack-rc21c/enforce/journal" --token-file "$HOME/mcpack-rc21c/enforce/approver.token"
+node dist/bin/mcpack-approve.js approve "$HOLD" --journal "$HOME/mcpack-rc21c/enforce/journal" --token-file "$TOKEN"
 ```
 
 It prints the request and `Approved hold hold_...; its status is now executing.` Then in B, in the same conversation: `Check on the held email: on mcpack-b-enforce, through call_tool, call crosstest.send_email with only the hold_id set to <the ID>.`

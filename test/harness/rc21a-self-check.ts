@@ -50,6 +50,7 @@ import {
   resultMetaKeys,
   rootPaths,
 } from './rc21a-server.js';
+import { removeRootTokens } from './approver-token.js';
 import type { Fault, RootPaths } from './rc21a-server.js';
 import { serverPids } from './server-pids.js';
 
@@ -472,6 +473,7 @@ async function main(): Promise<number> {
       out(`FAIL  RC21A server processes left behind: ${left.join(', ')}`);
     }
     rmSync(dir, { recursive: true, force: true });
+    removeRootTokens(dir, ['watch', 'enforce', 'control', 'fault']);
   }
   printMatrix(columns);
   out(`\n${failed === 0 ? 'rc21a self-check: PASS' : `rc21a self-check: FAIL (${failures.join(', ')})`}: ${passed} passed, ${failed} failed`);
