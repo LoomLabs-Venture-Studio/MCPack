@@ -37,11 +37,13 @@ export async function startHttpsUpstream(options: ServerOptions, extra: Readonly
   const faults: Readonly<Record<string, Fault>> = { ...FAULTS, ...extra };
   /** Every request whose headers have arrived; `body` grows as the rest does. */
   const received: Array<{ headers: IncomingHttpHeaders; raw: string[]; body: string }> = [];
+  const verbs: Array<string | undefined> = [];
   const whole: Message[] = [];
   const sockets = new Map<number | undefined, Socket>();
   const server = createServer(options, (request, response) => {
     const record = { headers: request.headers, raw: request.rawHeaders, body: '' };
     received.push(record);
+    verbs.push(request.method);
     request.on('error', () => {});
     request.on('data', (chunk: Buffer) => (record.body += chunk.toString('latin1')));
     request.on('end', () => {
@@ -75,6 +77,8 @@ export async function startHttpsUpstream(options: ServerOptions, extra: Readonly
     port,
     server,
     received,
+    /** The HTTP method of each, in the same order. */
+    verbs: () => [...verbs],
     /** How many connections are open. */
     open: () => sockets.size,
     /** The messages with this method (none: MCPack's replies), of the requests received whole. */

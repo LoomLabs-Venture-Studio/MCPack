@@ -11,6 +11,7 @@ import { inspect } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import type { JSONRPCMessage } from '@modelcontextprotocol/server';
 import { describe, expect, it, vi } from 'vitest';
+import { HTTP_PROTOCOL_VERSIONS } from '../src/http-backend.js';
 import { UPSTREAM_MAX_WAITING_LENGTH, UPSTREAM_MAX_WAITING_REPLIES, UpstreamHttpTransport, UpstreamShared } from '../src/transport/upstream-http.js';
 import type { UpstreamHttpOptions } from '../src/transport/upstream-http.js';
 import { UpstreamSecrets, withheldBy, WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
@@ -48,7 +49,7 @@ async function play(fault: Fault, options: Partial<UpstreamHttpOptions> = {}) {
 async function connect(faults: Record<string, Fault>, options: Partial<UpstreamHttpOptions> = {}) {
   const upstream = await serve(certificates.good, faults);
   const transport = new UpstreamHttpTransport({ url: upstream.url, allowPeer: undefined, secretHeaders, ca: [certificates.ca], idleTimeoutMs: 300_000, ...options });
-  const client = new Client({ name: 'test', version: '1' }, { supportedProtocolVersions: ['2025-06-18', '2025-03-26'] });
+  const client = new Client({ name: 'test', version: '1' }, { supportedProtocolVersions: [...HTTP_PROTOCOL_VERSIONS] });
   cleanups.push(() => client.close());
   await client.connect(transport);
   return { client, upstream, transport };
@@ -376,7 +377,12 @@ describe("HU-W2: the server's own messages on a call's stream", () => {
   });
 });
 
-describe("HU-W3: cancelling through the SDK's client", () => {
+describe.each(['2025-06-18', '2025-11-25'])("HU-W3: cancelling through the SDK's client, with a server at %s", (version) => {
+  const faults: Record<string, Fault> = {
+    initialize: ({ response, answer }) => void response.setHeader('Mcp-Session-Id', 'MARKER-session').end(answer.replace('2025-06-18', version)),
+    silent: () => {},
+  };
+
   it.each([['just before the write', 0], ['just after it', 1]])('%s: %i calls and as many notices received', async (_name, received) => {
     const stop = new AbortController();
     let armed = false;
@@ -386,7 +392,7 @@ describe("HU-W3: cancelling through the SDK's client", () => {
       armed = false;
       return true;
     };
-    const { client, upstream } = await connect({ ...withSession('MARKER-session'), silent: () => {} }, { allowPeer });
+    const { client, upstream } = await connect(faults, { allowPeer });
     armed = true;
     await expect(client.callTool({ name: 'silent' }, { signal: stop.signal })).rejects.toThrow('abort');
     // Another call goes through, on a connection of its own.
@@ -394,7 +400,15 @@ describe("HU-W3: cancelling through the SDK's client", () => {
     await until(() => upstream.open() === 0);
     expect(upstream.messages('tools/call').map(({ params }) => params?.name)).toEqual([...Array(received).fill('silent'), 'ok']);
     expect(upstream.messages('notifications/cancelled')).toMatchObject(Array(received).fill({ params: { requestId: 1 } }));
-    for (const { headers } of upstream.received.slice(1)) expect(headers).toMatchObject({ 'mcp-session-id': 'MARKER-session' });
+    for (const { headers } of upstream.received.slice(1)) expect(headers).toMatchObject({ 'mcp-session-id': 'MARKER-session', 'mcp-protocol-version': version });
+  });
+
+  it("the SDK's own timeout: one notice, and the call's connection is closed", async () => {
+    const { client, upstream } = await connect(faults);
+    await expect(client.callTool({ name: 'silent' }, { timeout: 1_000 })).rejects.toThrow('timed out');
+    await until(() => upstream.open() === 0);
+    expect(upstream.messages('tools/call')).toHaveLength(1);
+    expect(upstream.messages('notifications/cancelled')).toMatchObject([{ params: { requestId: 1 } }]);
   });
 });
 

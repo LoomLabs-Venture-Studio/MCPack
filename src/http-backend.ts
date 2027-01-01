@@ -32,10 +32,12 @@ import { UPSTREAM_MAX_MESSAGE_BYTES } from './transport/upstream-stdio.js';
 import type { ToolDefinition } from './types.js';
 
 /**
- * The only versions MCPack offers over HTTP (§2.6). From 2025-11-25 a server may end a call's event stream and expect a
- * GET, which MCPack never sends; in 2026-07-28 mode the SDK's client sends a call again after `input_required`.
+ * The only versions MCPack uses over HTTP (§2.6). The client offers the first, and a server may answer any of them: some
+ * answer only 2025-11-25. At that version a server may end a call's event stream early and expect a GET for the rest,
+ * which MCPack never sends: the call is then *unknown*, as after any end without an answer. In 2026-07-28 mode the SDK's
+ * client sends a call again after `input_required`.
  */
-export const HTTP_PROTOCOL_VERSIONS: readonly string[] = Object.freeze(['2025-06-18', '2025-03-26']);
+export const HTTP_PROTOCOL_VERSIONS: readonly [string, ...string[]] = Object.freeze(['2025-06-18', '2025-03-26', '2025-11-25']);
 
 /**
  * The handshake and every page of the tool list together (§2.6), at startup and for each later session. In enforce mode
@@ -92,7 +94,7 @@ function handshakeFailure(id: string, hasSecrets: boolean, error: unknown, entry
       ` answered with a redirect (HTTP ${status}); MCPack doesn't follow redirects. Put the server's final address in ${entry}.url.`,
     );
   }
-  // The SDK's own refusal of a version that isn't one of those offered.
+  // The SDK's own refusal of a version that isn't one of those it was given.
   if (error instanceof Error && error.message.startsWith("Server's protocol version is not supported")) {
     return refusal(id, ` speaks none of the MCP versions MCPack uses over HTTP (${HTTP_PROTOCOL_VERSIONS.join(', ')}).`);
   }
@@ -318,7 +320,7 @@ export async function createHttpBackend(
     ? new LoginGuard(upstream, {
         secureContext: shared.secureContext,
         identity: opts.identity,
-        protocolVersion: HTTP_PROTOCOL_VERSIONS[0]!,
+        protocolVersions: HTTP_PROTOCOL_VERSIONS,
         log: opts.enforce!.log,
         ...(opts.entry === undefined ? {} : { entry: opts.entry }),
       })

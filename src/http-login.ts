@@ -57,10 +57,10 @@ export function isOnThisMachine({ remoteAddress, localAddress }: Pick<Socket, 'r
 }
 
 export interface LoginGuardOptions {
-  /** As the real sessions': the TLS context, the name and version the client sends, the version it offers. */
+  /** As the real sessions': the TLS context, the name and version the client sends, the protocol versions (the first is offered). */
   readonly secureContext: SecureContext;
   readonly identity: { readonly name: string; readonly version: string };
-  readonly protocolVersion: string;
+  readonly protocolVersions: readonly [string, ...string[]];
   /** The operator log. */
   readonly log: (line: string) => void;
   /** Where the server's entry is in the configuration, for a refusal; default `config.upstreams[0]`. */
@@ -162,7 +162,8 @@ export class LoginGuard {
   /** One login request on a transport of its own, and the `DELETE` for a session it opened. */
   async #knock(request: (typeof REQUESTS)[number]): Promise<{ refused: boolean; here: boolean | undefined }> {
     const { url, headers, secretHeaders, idleTimeoutMs } = this.#upstream;
-    const { secureContext, identity, protocolVersion } = this.#options;
+    const { secureContext, identity, protocolVersions } = this.#options;
+    const [protocolVersion] = protocolVersions;
     let here: boolean | undefined;
     const transport = new UpstreamHttpTransport({
       url,
@@ -181,6 +182,13 @@ export class LoginGuard {
       },
     });
     this.#testing = transport;
+    // The `DELETE` names the offered version, or a newer one that the server answered. A server at 2025-03-26 doesn't
+    // read that header: it came with 2025-06-18.
+    let agreed = protocolVersion;
+    transport.onmessage = (message) => {
+      const answered = (message as { result?: { protocolVersion?: unknown } | null }).result?.protocolVersion;
+      agreed = protocolVersions.find((version) => version === answered && version > protocolVersion) ?? agreed;
+    };
     await transport.start();
     const limit = setTimeout(() => void transport.close(), LOGIN_REQUEST_MS);
     const initialize: JSONRPCMessage = { jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion, capabilities: {}, clientInfo: { ...identity } } };
@@ -189,7 +197,7 @@ export class LoginGuard {
       (error: unknown) => (error instanceof UpstreamUnknownError ? error.status : undefined),
     );
     clearTimeout(limit);
-    transport.setProtocolVersion(protocolVersion);
+    transport.setProtocolVersion(agreed);
     await transport.endSession();
     return { refused: status === 401 || status === 403, here };
   }

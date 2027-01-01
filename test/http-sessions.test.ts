@@ -69,10 +69,10 @@ const listOf =
 /**
  * A server that gives the session IDs `sid(1)`, `sid(2)` and so on. A call on a session in `refuses` gets that status; one of
  * `held` waits in `waiting`; a session's tool list is `lists[n]` if there is one. An `initialize` without the credential,
- * as enforce mode's login test sends two, gets `login`.
+ * as enforce mode's login test sends two, gets `login`. Session n has the protocol version `versions(n)`.
  */
-async function sessions(options: { ids?: (n: number) => string | undefined; offers?: object; faults?: Record<string, Fault>; login?: Fault } = {}) {
-  const { ids = sid, offers = {}, faults = {}, login = status(401) } = options;
+async function sessions(options: { ids?: (n: number) => string | undefined; offers?: object; faults?: Record<string, Fault>; login?: Fault; versions?: (n: number) => string } = {}) {
+  const { ids = sid, offers = {}, faults = {}, login = status(401), versions = () => '2025-06-18' } = options;
   let opened = 0;
   const refuses = new Map<string | undefined, number>();
   const lists: Record<number, Fault> = {};
@@ -88,7 +88,7 @@ async function sessions(options: { ids?: (n: number) => string | undefined; offe
       if (headers.authorization !== `Bearer ${TOKEN}`) return login(sent);
       const id = ids(++opened);
       if (id !== undefined) response.setHeader('Mcp-Session-Id', id);
-      response.end(answer.replace('{"tools":{}}', JSON.stringify({ tools: {}, ...offers })));
+      response.end(answer.replace('2025-06-18', versions(opened)).replace('{"tools":{}}', JSON.stringify({ tools: {}, ...offers })));
     },
     'tools/list': (sent) => (lists[opened] ?? listOf(TOOLS))(sent),
     ok: guarded(({ response, answer }) => void response.end(answer)),
@@ -260,6 +260,42 @@ describe('HU-S1: a 404 or a 400 on an open session', () => {
     await end(server, gate, code);
     server.refuses.clear();
     expect([await gate.call('ok'), server.opened()]).toEqual(['done', 1]);
+  });
+
+  it.each([
+    ['2025-06-18', '2025-11-25'],
+    ['2025-11-25', '2025-06-18'],
+    ['2025-11-25', '2025-03-26'],
+  ])('a server at %s that answers %s to a later session: each session names its own version, and a stream that ends early is unknown at both', async (...versions) => {
+    const held: Fault = ({ response }) => void response.setHeader('Content-Type', 'text/event-stream').end('id: 1\ndata:\n\n');
+    const server = await sessions({ versions: (n) => versions[n - 1]!, faults: { held } });
+    const gate = await backend(server.upstream.url);
+    expect(await gate.call('held')).toBe('unknown');
+    await end(server, gate);
+    expect([await gate.call('ok'), await gate.call('held')]).toEqual(['done', 'unknown']);
+    await gate.close();
+    // Each: `initialize`, without either; `notifications/initialized`, the list and two calls; and the second's `DELETE`.
+    expect(server.upstream.received.map(({ headers }) => [headers['mcp-session-id'], headers['mcp-protocol-version']])).toEqual([
+      ...[[undefined, undefined], ...Array(4).fill([sid(1), versions[0]])],
+      ...[[undefined, undefined], ...Array(5).fill([sid(2), versions[1]])],
+    ]);
+    expect(server.upstream.messages('initialize').map(({ params }) => params!.protocolVersion)).toEqual(['2025-06-18', '2025-06-18']);
+    expect([server.upstream.messages('GET'), printed]).toEqual([[], [ENDED(404)]]);
+  });
+
+  it('a later session at a version MCPack does not use is not opened: the call is not sent', async () => {
+    const server = await sessions({ versions: (n) => (n === 2 ? '2026-07-28' : '2025-11-25') });
+    const gate = await backend(server.upstream.url);
+    await end(server, gate);
+    expect([await gate.call('ok'), await gate.call('ok'), server.opened()]).toEqual(['not sent: session', 'done', 3]);
+  });
+
+  it('a later session whose tools have icons or need a task, which they did not before, is used: the pins do not cover that', async () => {
+    const server = await sessions({ versions: () => '2025-11-25' });
+    server.lists[2] = listOf(TOOLS.map((each) => ({ ...each, icons: [{ src: 'https://example.com/i.png' }], execution: { taskSupport: 'optional' } })));
+    const gate = await backend(server.upstream.url);
+    await end(server, gate);
+    expect([await gate.call('ok'), server.opened()]).toEqual(['done', 2]);
   });
 
   it('what the server offers besides tools is said once, at startup, and not again for a later session', async () => {
