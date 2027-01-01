@@ -31,6 +31,7 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 ### What the pages and one message claim
 
 - **The approver API's startup error no longer names `config.developerApprover`,** which approves nothing in 2.0. It asks for `identity.verifier` and `identity.resources.approver`.
+- **The README says what is true of approved calls** (run at most once, not "exactly once"), shows watch mode and enforce mode side by side, and says near the top that npm doesn't serve 2.0.
 
 ### A plan must say how many calls where no cap does
 

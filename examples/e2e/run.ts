@@ -14,7 +14,7 @@
  * if every check passed.
  *
  * The enforce flow, where a refund over the threshold is held, a person
- * approves it through the approver API and the gate runs it exactly once,
+ * approves it through the approver API and the gate runs it, at most once,
  * needs a gate that runs as another OS user (docs/enforce-mode.md): it runs
  * in the `separate-user` CI job.
  *
