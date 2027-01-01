@@ -115,7 +115,7 @@ import { createFileOps, type FileOps } from './fileops.js';
 import { decodeHeader, decodePayload, encodeBatch, encodeRecord, HEADER_BYTES, isUnknownPhase, MAX_SEQ, parseDigest, type JournalRecord } from './format.js';
 import { HANDOVER_COMMAND_REFUSAL, handoverHeld } from './handover.js';
 import { openJournalLocks } from './locks.js';
-import { discardListAfter, inspectJournal, lookForNewerFormat, newerFormatMessage, unknownPhasesOf, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
+import { discardListAfter, inspectJournal, lookForNewerFormat, unknownPhasesOf, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
 import { CLOCK_RESET_KEY, clockResetIn, type ClockResetRequest } from './file-store.js';
 
 // ── Exit codes and usage ─────────────────────────────────────────────────────

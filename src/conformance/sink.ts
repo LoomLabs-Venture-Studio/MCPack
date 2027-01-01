@@ -40,7 +40,6 @@ import { DRAIN_BATCH_BYTES } from '../evidence/drain.js';
 import { DEFAULT_BUFFER_LIMIT_BYTES, DEFAULT_SINK_TIMEOUT_MS, readEvidenceConfig } from '../evidence/sink.js';
 import type { EvidenceSink } from '../evidence/sink.js';
 import { verifyEvidenceChain } from '../evidence/verify.js';
-import type { EvidenceRecord } from '../state/store.js';
 import { integerOption, labelOption, readOptionsRecord, seedOption } from './contexts.js';
 import { chainSample, SETTING, withProbePhase } from './records.js';
 import { roundMs, runChecks } from './report.js';

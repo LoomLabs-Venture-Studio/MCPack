@@ -930,8 +930,6 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   /** The current file's records up to its snapshot's end, collected while opening when the checkpoint store's latest predates it. */
   let collecting: { records: JournalRecord[]; through: number | null } | null = null;
   const alarmGaps: { fromSeq: number; throughSeq: number }[] = [];
-  /** The kept file read for the drain (`readAfter` below the current file): its descriptor, inode and batches. */
-  let keptReader: { fd: number; ino: number; batches: BatchLocation[]; lastSeq: number } | null = null;
   const compactions = { count: 0, lastAt: null as number | null };
   /** The current file's last seq known to be on disk, whether the file's name is, and the last seq each writer wrote in it. */
   let flushedSeq = 0;

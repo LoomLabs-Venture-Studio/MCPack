@@ -328,6 +328,8 @@ export class MCPackEngine {
         console.warn(`MCPack: semantic index build failed: ${message}`);
       });
     }
+    // Nothing here waits for the build; tests do. This read keeps `noUnusedLocals` quiet about the field.
+    void this.indexBuildPromise;
   }
 
   /**
