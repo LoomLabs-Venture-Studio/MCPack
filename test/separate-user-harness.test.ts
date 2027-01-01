@@ -28,7 +28,6 @@ import { selfCheck } from './harness/separate-user/self-check.js';
 import { PAGE_MKDIR } from './harness/separate-user/dev-shm.js';
 import { PAGE_COMMAND, TOOL_FILES, TOOL_URL, pageChecks, pageProblems, toolLayoutOf, toolUnit } from './harness/separate-user/tool-layout.js';
 import { FAULTS } from './harness/separate-user/tool-user.js';
-import { credentialCommands, encryptAgainCommands, diskMounts, keyCommands, keyIdsOf, keysUnit } from './harness/separate-user/keys-service.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const HARNESS = join(ROOT, 'test/harness/separate-user');
@@ -104,8 +103,6 @@ describe('every script refuses to run for real outside a CI runner as root (exit
     ['enforce-example.ts stage', tsx('enforce-example.ts', 'stage'), /enforce-example: stage installs into \/ unless --dry-run; it runs only on a CI runner as root/],
     ['tool-user.ts run', tsx('tool-user.ts', 'run'), /tool-user: this starts a service as another account .* it runs only on a CI runner as root/],
     ['tool-user.ts self-test', tsx('tool-user.ts', 'self-test'), /tool-user: this starts a service as another account .* it runs only on a CI runner as root/],
-    ['keys-service.ts install', tsx('keys-service.ts', 'install'), /keys-service: it starts services and reads the whole disk; it runs only on a CI runner as root/],
-    ['keys-service.ts run', tsx('keys-service.ts', 'run'), /keys-service: it starts services and reads the whole disk; it runs only on a CI runner as root/],
     ['enforce-example.ts run --leg flow', tsx('enforce-example.ts', 'run', '--leg', 'flow'), /enforce-example: run starts processes as other accounts .* it runs only on a CI runner as root/],
   ];
 
@@ -253,8 +250,6 @@ describe('the separate-user job', () => {
       'enforce-example.ts run --leg declared',
       'tool-user.ts run\n',
       'tool-user.ts self-test',
-      'keys-service.ts run\n',
-      'keys-service.ts run --fault key-on-disk',
     ];
     const at = order.map((step) => text.indexOf(step));
     expect(at.every((index) => index > -1), JSON.stringify(order.filter((_, i) => at[i] === -1))).toBe(true);
@@ -425,47 +420,6 @@ describe('the separate-user job', () => {
     expect(job('separate-user-macos-spike')).toMatch(/^ {4}continue-on-error: true$/m);
     const ci = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
     expect(ci.match(/^ {4}continue-on-error: true$/gm)).toHaveLength(1);
-  });
-});
-
-describe("the keys service (docs/enforce-mode.md, 'A server with a security chip')", () => {
-  it("runs the page's commands, with one change: the runner has no chip, so the host's key stands for the chip's", () => {
-    for (const commands of [keyCommands(), credentialCommands('upstream-token')]) {
-      expect(commands).toContain('--with-key=host --name=');
-      expect(commands).not.toMatch(/tpm2|with-key=auto/);
-    }
-    expect(keyCommands()).toContain('mcpack.js keys init "$d/keys.json"');
-    expect(credentialCommands('upstream-token')).toContain('--name=upstream-token "$d/upstream-token" /etc/credstore.encrypted/mcpack.upstream-token');
-    // The page itself names only the chip.
-    const page = readFileSync(join(ROOT, 'docs/enforce-mode.md'), 'utf8');
-    expect([...page.matchAll(/systemd-creds encrypt (\S+)/g)].map((match) => match[1])).toEqual(Array<string>(5).fill('--with-key=tpm2'));
-
-    const again = encryptAgainCommands();
-    expect(again).not.toContain('keys init');
-    for (const name of ['keys.json', 'upstream-token', 'tool-token']) expect(again).toContain(`--with-key=host --name=${name} /run/mcpack-keys/${name} `);
-  });
-
-  it("is the page's unit, with one more line and name by the page's own rule for the flow's credential", () => {
-    const unit = keysUnit();
-    for (const name of ['keys.json', 'upstream-token', 'tool-token']) {
-      expect(unit).toContain(`LoadCredentialEncrypted=${name}:/etc/credstore.encrypted/mcpack.${name}\n`);
-      expect(unit).toContain(` %d/${name} `);
-    }
-    expect(unit).toContain('User=mcpack-gate\n');
-    expect(unit).toContain('RuntimeDirectory=mcpack-keys\nRuntimeDirectoryMode=0700\n');
-    expect(unit).toContain('ExecStart=/usr/bin/install -m 0600 ');
-  });
-
-  it("reads keys init's key IDs, and judges which mounted file systems are a disk", () => {
-    expect(keyIdsOf('wrote /dev/shm/x/keys.json (mode 600): request r1, requestState s1, content c1, webhook w1, principal p1\n')).toEqual({
-      request: 'r1',
-      requestState: 's1',
-      content: 'c1',
-      webhook: 'w1',
-      principal: 'p1',
-    });
-    const mounts = 'sysfs /sys sysfs rw 0 0\n/dev/root / ext4 rw 0 0\ntmpfs /run tmpfs rw 0 0\n/dev/sda15 /boot/efi vfat rw 0 0\n/dev/sdb1 /mnt/a\\040b ext4 rw 0 0\n';
-    expect(diskMounts(mounts)).toEqual(['/', '/boot/efi', '/mnt/a b']);
   });
 });
 

@@ -14,10 +14,10 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PAGE = join(HERE, '../../../docs/enforce-mode.md');
 
-/** The page's first `sh` (or `kind`) block after `heading`, which it must hold once. */
-export function pageBlock(heading: string, kind = 'sh'): string {
+/** The page's first `sh` block after `heading`, which it must hold once. */
+function pageBlock(heading: string): string {
   const [, after, ...more] = readFileSync(PAGE, 'utf8').split(heading);
-  const block = new RegExp(`\`\`\`${kind}\\n([\\s\\S]*?)\`\`\``).exec(after ?? '')?.[1];
+  const block = /```sh\n([\s\S]*?)```/.exec(after ?? '')?.[1];
   if (block === undefined || more.length > 0) throw new Error(`tool-layout: docs/enforce-mode.md must hold ${heading} once, with a block after it`);
   return block;
 }
