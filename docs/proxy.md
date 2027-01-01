@@ -368,7 +368,9 @@ Review the tools, paste the printed array into `"tools"`, then [hash and pin](ma
 
 **The protocol versions** are 2025-06-18, 2025-03-26 and 2025-11-25. MCPack offers 2025-06-18 and takes any of the three as the answer, because some servers answer only 2025-11-25; a start with any other answer is refused. Each session goes by the version its own handshake settled, so a later one may have another of the three. MCPack treats calls the same at all of them.
 
-**A server at 2025-11-25 may end its reply to a call early** and expect the client to come back for the rest. MCPack doesn't come back: it takes an answer only in the reply to the call itself. The call may have run, but MCPack can't know, so its outcome is [unknown](#what-happens-to-a-call): it is never sent again, and one that a person had approved waits for an operator as a dead letter. If the server does this to its tool list, the start is refused. A server that gives its whole answer in one reply isn't affected. If yours splits the answers to calls you need, ask its owner whether it can stop.
+**A server at 2025-11-25 may end its reply to a call early** and expect the client to come back for the rest. MCPack doesn't come back: it takes an answer only in the reply to the call itself. The call may have run, but MCPack can't know, so its outcome is [unknown](#what-happens-to-a-call): it is never sent again. An approved call of a tool with side effects waits for an operator as a dead letter; with `sideEffects: 'none'` its hold ends as failed. If the server does this to its tool list, the start is refused. A server that gives its whole answer in one reply isn't affected. If yours splits the answers to calls you need, ask its owner whether it can stop.
+
+**A tool that needs a person to visit a page first** (the server's "URL elicitation" error) ends in an error: the agent gets the server's message but not the link, so that visit must be made outside MCPack.
 
 **The limits of the trust.** There is no certificate pinning: a public certificate authority that issues a certificate for the server's host wrongly is trusted. `caFile` narrows that for a private server.
 
