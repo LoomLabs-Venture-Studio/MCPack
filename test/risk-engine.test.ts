@@ -419,6 +419,7 @@ describe('P1-6: the built-in rule engine runs directly', () => {
   it('in the pipeline, a configured engine keeps its timer and its output check after the rule engine', async () => {
     const pipelineFor = (configured: RiskEngine) =>
       createPipeline({
+        mode: 'enforce',
         schemas: new Map([['free', {}]]), isVisible: () => true, rulebook: rb, policyHash: POLICY, riskEngine: configured,
         engineOptions: { timeoutMs: 5 }, dispatch: async () => ({ content: [] }),
       });

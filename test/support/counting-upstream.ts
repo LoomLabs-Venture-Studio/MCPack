@@ -219,6 +219,7 @@ export function quotaFixture(input: {
   const policy = policyHash(rulebook);
   const isVisible = (tool: string, role: string | undefined): boolean => isToolAllowed(tool, role, roles);
   const plans = createPlanStore({
+    mode: 'enforce',
     store,
     contentKey: () => ring,
     rulebook,
@@ -231,6 +232,7 @@ export function quotaFixture(input: {
   const upstream = countingUpstream();
   const holds: { call: StagedCall; decision: Decision }[] = [];
   const pipeline = createPipeline({
+    mode: 'enforce',
     schemas: new Map(Object.entries(input.schemas)),
     isVisible,
     rulebook,

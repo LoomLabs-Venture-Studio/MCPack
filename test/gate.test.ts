@@ -115,6 +115,7 @@ function makeGate(opts: {
   const inner = opts.backend ?? built.backend;
   const backendCall = vi.fn<ToolBackend['call']>((name, args, ctx) => inner.call(name, args, ctx));
   const gate = createGate({
+    mode: 'enforce',
     engine,
     roles,
     roleOf: opts.roleOf ?? ROLE_OF,
@@ -268,6 +269,7 @@ describe('gate: names outside the startup snapshot', () => {
     const engine = new MCPackEngine(built.toolDefinitions, { roles: undefined });
     engines.push(engine);
     const gate = createGate({
+      mode: 'enforce',
       engine,
       roles: undefined,
       roleOf: () => undefined,
@@ -789,6 +791,7 @@ describe('review round 1 (R1-C)', () => {
     const seen: number[] = [];
     vi.mocked(createPipeline).mockClear();
     const gate = createGate({
+      mode: 'enforce',
       engine, roles, roleOf: ROLE_OF, backend: built.backend, toolNames: new Set(names),
       serverInfo: { name: 'gate-clock', version: '0.0.0' },
       schemas: new Map(built.toolDefinitions.map((t) => [t.name, t.inputSchema])),
@@ -818,6 +821,7 @@ describe('review round 1 (R1-C)', () => {
     const engine = new MCPackEngine(built.toolDefinitions, { roles });
     engines.push(engine);
     const gate = createGate({
+      mode: 'enforce',
       engine, roles, roleOf: ROLE_OF, backend: built.backend, toolNames: new Set(names),
       serverInfo: { name: 'gate-clock', version: '0.0.0' },
       schemas: new Map(built.toolDefinitions.map((t) => [t.name, t.inputSchema])),

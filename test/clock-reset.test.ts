@@ -442,6 +442,7 @@ describe('CL-2: a clock-alarm record whose write fails is retried once with the 
     const roles = snapshotRoleConfig({ agent: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
     const engine = new MCPackEngine(built.toolDefinitions, { roles });
     const gate = createGate({
+      mode: 'enforce',
       engine,
       roles,
       roleOf: () => 'agent',
@@ -658,6 +659,7 @@ describe('openCreatedAfter: what a reset leaves with its later expiry (CTO decis
     const roles = snapshotRoleConfig({ agent: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
     const engine = new MCPackEngine(built.toolDefinitions, { roles });
     const gate = createGate({
+      mode: 'enforce',
       engine,
       roles,
       roleOf: () => 'agent',

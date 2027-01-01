@@ -331,6 +331,7 @@ describe('metrics().records: recordTooLargeAtHold', () => {
     const principal = testRing();
     const request = testRing();
     const gate = createGate({
+      mode: 'enforce',
       engine, roles, roleOf: (p) => (p.subject === 'person-a' ? 'agent' : undefined), backend, toolNames: new Set(NAMES),
       serverInfo: { name: 'hold-limit', version: '0' }, schemas: new Map(Object.entries(SCHEMAS)), rulebook: rb, policyHash: policyHash(rb),
       store: createMemoryStateStore(), contentKey: () => content, principalKey: () => principal, requestKey: () => request, holdSweepMs: 0,

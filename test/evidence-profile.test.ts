@@ -99,6 +99,7 @@ function fixture(profile: EvidenceProfile | undefined) {
   const principal = ring('p1');
   const request = ring('r1');
   const gate = createGate({
+    mode: 'enforce',
     engine, roles, roleOf: (p) => ROLE_OF[p.subject], backend, toolNames: new Set(NAMES), serverInfo: { name: 'profile', version: '0' },
     schemas: new Map(Object.entries(SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store: memory,
     contentKey: () => content, principalKey: () => principal, requestKey: () => request, holdSweepMs: 0,

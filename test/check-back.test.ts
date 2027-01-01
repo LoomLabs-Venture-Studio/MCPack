@@ -275,6 +275,7 @@ describe('check-back (stage 3)', () => {
     const id = await f.hold(ALICE, plan);
     const ungated = countingUpstream();
     const pipeline = createPipeline({
+      mode: 'enforce',
       schemas: new Map(Object.entries(SCHEMAS)),
       isVisible: () => true,
       hooks: { checkBack: (input) => f.checkBack(input) },

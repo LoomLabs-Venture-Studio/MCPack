@@ -151,6 +151,7 @@ async function fixture(options: Partial<GateOptions> = {}) {
   const keys = { content: testRing(), principal: testRing(), request: testRing() };
   const engine = new MCPackEngine(toolDefinitions, { roles });
   const gate = createGate({
+    mode: 'enforce',
     engine,
     roles,
     roleOf: (p) => ROLE_OF[p.subject],

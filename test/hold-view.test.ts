@@ -131,6 +131,7 @@ function fixture(input: { selfApprovalRoles?: ReadonlySet<string>; developerAppr
     'person-\u200ba': 'agent',
   };
   const options: GateOptions = {
+    mode: 'enforce',
     engine,
     roles,
     roleOf: (p) => roleMap[p.subject],

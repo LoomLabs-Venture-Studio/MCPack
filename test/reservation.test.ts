@@ -199,6 +199,7 @@ describe('reservations', () => {
     const ring = testRing();
     const quotas = createQuotas({ store, contentKey: () => ring, rulebook: rb, policyHash: policyHash(rb) });
     const gate = createGate({
+      mode: 'enforce',
       engine,
       roles,
       roleOf: () => 'agent',
@@ -243,6 +244,7 @@ describe('reservations', () => {
     engines.push(engine);
     // No hooks passed: the gate's own quotas are on by default.
     const gate = createGate({
+      mode: 'enforce',
       engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
       serverInfo: { name: 'quota-test', version: '0.0.0' },
       schemas: new Map([['delete_rows', SCHEMAS.delete_rows!]]), rulebook: rb, policyHash: policyHash(rb),
@@ -515,6 +517,7 @@ describe('reservation edges', () => {
     const quotas = createQuotas({ store, contentKey: () => ring, rulebook: undefined, policyHash: 'sha384:x' });
     const dispatched: string[] = [];
     const pipeline = createPipeline({
+      mode: 'enforce',
       schemas: new Map(),
       isVisible: () => true,
       hooks: quotas.hooks,
@@ -545,6 +548,7 @@ describe('reservation edges', () => {
     const controller = new AbortController();
     controller.abort();
     const pipeline = createPipeline({
+      mode: 'enforce',
       schemas: new Map(Object.entries(SCHEMAS)),
       isVisible: () => true,
       rulebook: f.rulebook,
@@ -573,6 +577,7 @@ describe('reservation edges', () => {
     const f = fixture();
     const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['delete_rows'] });
     const pipeline = createPipeline({
+      mode: 'enforce',
       schemas: new Map(Object.entries(SCHEMAS)),
       isVisible: () => true,
       rulebook: f.rulebook,
@@ -680,7 +685,7 @@ describe('reservation edges', () => {
     const ring = testRing();
     const quotas = createQuotas({ store, contentKey: () => ring, rulebook: undefined, policyHash: 'sha384:x' });
     const odd = { content: [{ type: 'text', text: 'odd' }], extra: 1n } as unknown as CallToolResult;
-    const pipeline = createPipeline({ schemas: new Map(), isVisible: () => true, hooks: quotas.hooks, dispatch: async () => odd });
+    const pipeline = createPipeline({ mode: 'enforce', schemas: new Map(), isVisible: () => true, hooks: quotas.hooks, dispatch: async () => odd });
     const run = (decisionId: string) =>
       pipeline({ decisionId, principal: ALICE, role: undefined, tool: 't', args: {}, now: Date.now(), signal: new AbortController().signal, operationId: 'op-odd' });
     expect((await run('dec_1')).result).toBe(odd);
@@ -1016,6 +1021,7 @@ describe('review round 1 (R1-B): operation-ID retries and late results', () => {
     const engine = new MCPackEngine(toolDefinitions, { roles });
     engines.push(engine);
     const gate = createGate({
+      mode: 'enforce',
       engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
       serverInfo: { name: 'idempotency', version: '0.0.0' },
       schemas: new Map(names.map((n) => [n, schema as StrictSchema])), rulebook: rb, policyHash: policyHash(rb),
@@ -1076,6 +1082,7 @@ describe('review round 1 (R1-B): edges', () => {
       store, contentKey: () => ring, rulebook: undefined, policyHash: 'sha384:x', takeSeals: () => Promise.reject(new Error('no seals')),
     });
     const pipeline = createPipeline({
+      mode: 'enforce',
       schemas: new Map(), isVisible: () => true, hooks: quotas.hooks,
       dispatch: async () => ({ content: [{ type: 'text', text: 'done' }] }) as CallToolResult,
     });
@@ -1198,6 +1205,7 @@ describe('review round 1 (R1-C)', () => {
     engines.push(engine);
     const store = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.UTC(2026, 11, 7, 12) }) });
     const gate = createGate({
+      mode: 'enforce',
       engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
       serverInfo: { name: 'worst-case', version: '0.0.0' },
       schemas: new Map([[WIDE, WIDE_SCHEMA]]), rulebook: rb, policyHash: policyHash(rb), store, contentKey: () => ring, holdSweepMs: 0,
@@ -1352,6 +1360,7 @@ function queueFixture(hooks: PipelineHooks = {}, plans?: (f: QuotaFixture) => Pl
   const f = quotaFixture({ schemas: QUEUE_SCHEMAS, rulebook: queueRulebook() });
   const queue = createReservationQueue();
   const pipeline = createPipeline({
+    mode: 'enforce',
     schemas: new Map(Object.entries(QUEUE_SCHEMAS)),
     isVisible: () => true,
     rulebook: f.rulebook,
@@ -1411,6 +1420,7 @@ function queueGate(opts: { readonly contentKey?: LoadedKeyRing; readonly princip
     },
   };
   const gate = createGate({
+    mode: 'enforce',
     engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
     serverInfo: { name: 'queue-test', version: '0.0.0' },
     schemas: new Map(Object.entries(QUEUE_SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store, holdSweepMs: 0,
@@ -1711,6 +1721,7 @@ describe('P1-9: the timed dispatch: one timer, no extra promise', () => {
     try {
       const controller = new AbortController();
       const pipeline = createPipeline({
+        mode: 'enforce',
         schemas: new Map(Object.entries(timedSchemas)), isVisible: () => true, rulebook: f.rulebook, policyHash: policyHash(f.rulebook),
         hooks: f.quotas.hooks, dispatch: (call, signal) => f.upstream.dispatch(call, signal),
       });
@@ -1727,7 +1738,7 @@ describe('P1-9: the timed dispatch: one timer, no extra promise', () => {
       const store = createMemoryStateStore();
       const ring = testRing();
       const quotas = createQuotas({ store, contentKey: () => ring, rulebook: undefined, policyHash: 'sha384:x' });
-      const bare = createPipeline({ schemas: new Map(), isVisible: () => true, hooks: quotas.hooks, dispatch: async () => ({ content: [] }) });
+      const bare = createPipeline({ mode: 'enforce', schemas: new Map(), isVisible: () => true, hooks: quotas.hooks, dispatch: async () => ({ content: [] }) });
       await bare({ decisionId: newDecisionId(), principal: ALICE, role: undefined, tool: 't', args: {}, now: Date.now(), signal: controller.signal, operationId: 'op-untimed' });
       expect(set).not.toHaveBeenCalled();
     } finally {
@@ -1740,6 +1751,7 @@ describe('P1-9: the timed dispatch: one timer, no extra promise', () => {
     const f = fixture();
     const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
     const pipeline = createPipeline({
+      mode: 'enforce',
       schemas: new Map(Object.entries(SCHEMAS)), isVisible: () => true, rulebook: f.rulebook, policyHash: policyHash(f.rulebook),
       plans: f.plans, hooks: f.quotas.hooks,
       dispatch: () => {
@@ -1760,6 +1772,7 @@ describe('P1-9: the timed dispatch: one timer, no extra promise', () => {
     const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
     let fail!: (error: Error) => void;
     const pipeline = createPipeline({
+      mode: 'enforce',
       schemas: new Map(Object.entries(SCHEMAS)), isVisible: () => true, rulebook: f.rulebook, policyHash: policyHash(f.rulebook),
       plans: f.plans, hooks: f.quotas.hooks,
       dispatch: () => new Promise<CallToolResult>((_resolve, reject) => (fail = reject)),

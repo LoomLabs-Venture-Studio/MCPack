@@ -600,8 +600,8 @@ export interface PipelineConfig {
   isVisible(tool: string, role: string | undefined): boolean;
   readonly rulebook?: NormalisedRulebook | undefined;
   readonly policyHash?: Digest | undefined;
-  /** `CallContext.mode`: the gate's mode (21A-09a); default `'enforce'`. */
-  readonly mode?: GateMode | undefined;
+  /** `CallContext.mode`: the gate's mode (21A-09a). */
+  readonly mode: GateMode;
   readonly riskEngine?: RiskEngine | undefined;
   readonly plans?: PlanLookup | undefined;
   readonly hooks?: PipelineHooks | undefined;
@@ -739,7 +739,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
   const plans = config.plans ?? NO_PLANS;
   const hooks = config.hooks ?? {};
   const policy = config.policyHash ?? NO_RULEBOOK_POLICY_HASH;
-  const mode = config.mode ?? 'enforce';
+  const mode = config.mode;
   const ruleEngine = rulebook === undefined ? undefined : createRuleEngine(rulebook);
   const engines: readonly RiskEngine[] = [ruleEngine, riskEngine].filter((e): e is RiskEngine => e !== undefined);
   const engineOptions = config.engineOptions ?? {};

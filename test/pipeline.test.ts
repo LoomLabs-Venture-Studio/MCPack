@@ -90,6 +90,7 @@ function counting(outcome: Decision['outcome']): RiskEngine & { calls: number } 
 function build(opts: { engine?: RiskEngine; hooks?: PipelineHooks; rulebook?: boolean; plans?: PlanLookup } = {}) {
   const dispatched: StagedCall[] = [];
   const run = createPipeline({
+    mode: 'enforce',
     schemas: SCHEMAS,
     isVisible: (tool) => tool !== 'hidden',
     rulebook: opts.rulebook === false ? undefined : RB,
@@ -360,6 +361,7 @@ describe('P1-5: a tool without a rulebook entry, no engine and no operation ID g
     const quotas = createQuotas({ store, contentKey: () => ring, rulebook: undefined, policyHash: NO_RULEBOOK_POLICY_HASH });
     const ran: StagedCall[] = [];
     const run = createPipeline({
+      mode: 'enforce',
       schemas: new Map([['free', {}]]), isVisible: () => true, hooks: quotas.hooks,
       dispatch: async (c) => (ran.push(c), { content: [{ type: 'text', text: `ran ${c.canonicalArgs}` }] }),
     });
@@ -528,6 +530,7 @@ describe('review round 1 (R1-A): stages', () => {
     const roles = { ...ROLES, 'viewer-plus': { inherits: ['viewer'], tools: '*' as const }, 'viewer-max': { inherits: ['viewer-plus'], tools: [] } };
     const rulebook = normaliseRulebook(RULEBOOK, { tools: TOOLS, roles, mode: 'enforce', keys: true, warn: () => undefined });
     const run = createPipeline({
+      mode: 'enforce',
       schemas: SCHEMAS, isVisible: () => true, rulebook, policyHash: policyHash(rulebook), plans: PLANS,
       dispatch: async (): Promise<CallToolResult> => ({ content: [] }),
     });
@@ -549,7 +552,7 @@ describe('review round 1 (R1-A): stages', () => {
       reserve: (c) => (seen.push(['reserve', c.now]), true),
     };
     let gateTime = 1_000;
-    const config = { schemas: SCHEMAS, isVisible: () => true, rulebook: RB, policyHash: HASH, plans, hooks, riskEngine: engine, dispatch: async (c: StagedCall): Promise<CallToolResult> => (seen.push(['dispatch', c.now]), { content: [] }) };
+    const config = { mode: 'enforce' as const, schemas: SCHEMAS, isVisible: () => true, rulebook: RB, policyHash: HASH, plans, hooks, riskEngine: engine, dispatch: async (c: StagedCall): Promise<CallToolResult> => (seen.push(['dispatch', c.now]), { content: [] }) };
     const run = createPipeline({ ...config, now: () => gateTime });
     const input = { decisionId: 'dec_0000000000000000000000', principal: PRINCIPAL, role: 'owner', tool: 'delete_rows', args: { table: 'u', limit: 1, where: 'x', plan_handle: 'pln_live' }, signal: new AbortController().signal };
     // The wall time a caller passes is ignored when the gate clock is configured.
@@ -659,6 +662,7 @@ describe('D-18-51: the clock alarm in the pipeline', () => {
     const engine = counting('allow');
     const dispatched: string[] = [];
     const run = createPipeline({
+      mode: 'enforce',
       schemas: SCHEMAS,
       isVisible: (tool) => tool !== 'hidden',
       rulebook: RB,

@@ -176,6 +176,7 @@ function fixture(input: FixtureInput = {}) {
   const principal = ring('p1');
   const request = ring('r1');
   const gate = createGate({
+    mode: 'enforce',
     engine,
     roles,
     roleOf: input.roleOf ?? ((p) => ROLE_OF[p.subject]),
@@ -794,6 +795,7 @@ describe('EVD-6: a call of a tool with no rule writes authorized before its hand
     cleanups.push(() => engine.destroy());
     const principal = ring('p1');
     const gate = createGate({
+      mode: 'enforce',
       engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(['echo']), serverInfo: { name: 'evd6', version: '0' },
       schemas: new Map([['echo', toolDefinitions[0]!.inputSchema as StrictSchema]]), store, contentKey: () => ring('c1'), principalKey: () => principal,
       ...(opts.riskEngine === undefined ? {} : { riskEngine: opts.riskEngine }),
@@ -843,6 +845,7 @@ describe('EVD-6: a call of a tool with no rule writes authorized before its hand
     const memory = createMemoryStateStore();
     const quotas = createQuotas({ store: memory, contentKey: () => ring('c1'), rulebook: undefined, policyHash: UNCHAINED });
     const pipeline = createPipeline({
+      mode: 'enforce',
       schemas: new Map(), isVisible: () => true, hooks: quotas.hooks, now: () => T0,
       dispatch: () => Promise.reject(new Error('boom')),
     });
@@ -991,6 +994,7 @@ describe('T-S2: caller-controlled sizes are bounded or refused before persisting
     cleanups.push(() => engine.destroy());
     const content = ring('c1');
     const gate = createGate({
+      mode: 'enforce',
       engine, roles: undefined, roleOf: () => undefined, backend, toolNames: new Set([name]), serverInfo: { name: 'ts2', version: '0' },
       store: memory, contentKey: () => content,
     });
@@ -1020,7 +1024,7 @@ describe('T-S2: caller-controlled sizes are bounded or refused before persisting
     const { backend, toolDefinitions } = createBuildBackend([{ name: 'echo', inputSchema: { type: 'object', properties: {} }, handler: () => 'ok' }]);
     const engine = new MCPackEngine(toolDefinitions, { roles: undefined });
     cleanups.push(() => engine.destroy());
-    const gate = createGate({ engine, roles: undefined, roleOf: () => undefined, backend, toolNames: new Set(['echo']), serverInfo: { name: 'ts2', version: '0' }, store: memory, riskEngine: denyAll });
+    const gate = createGate({ mode: 'enforce', engine, roles: undefined, roleOf: () => undefined, backend, toolNames: new Set(['echo']), serverInfo: { name: 'ts2', version: '0' }, store: memory, riskEngine: denyAll });
     cleanups.push(() => gate.destroy());
     expect(plain(textOf(await gate.callTool(ALICE, 'echo', {}, new AbortController().signal)))).toBe(GENERIC_REFUSAL_TEXT);
     const out: CallerEvidenceRecord[] = [];

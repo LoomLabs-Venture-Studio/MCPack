@@ -181,6 +181,7 @@ async function main(): Promise<number> {
   const ring = randomRing();
   const principalRing = randomRing();
   const gate = createGate({
+    mode: 'enforce',
     engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(['delete_rows']),
     serverInfo: { name: 'ph2', version: '0' }, schemas: new Map([['delete_rows', schema]]),
     rulebook, policyHash: policyHash(rulebook), store, contentKey: () => ring, principalKey: () => principalRing,

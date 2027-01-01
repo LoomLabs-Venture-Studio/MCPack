@@ -467,6 +467,7 @@ describe('a decision that forwards nothing drops every received key and counts i
   it('a refusal at stage 9: the staged call on the outcome forwards nothing and counts every key', async () => {
     const dispatch = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'ran' }] }));
     const run = createPipeline({
+      mode: 'enforce',
       schemas: new Map([['free', {}]]),
       isVisible: () => true,
       hooks: { reserve: () => ({ kind: 'refused', rule: 'quota.window' }) },

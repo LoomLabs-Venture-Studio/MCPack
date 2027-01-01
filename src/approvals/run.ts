@@ -166,8 +166,8 @@ export interface RunnerOptions {
   readonly policyHash: Digest;
   /** This copy's upstreams (21B draft §5.5), read on every use: a hold made for another one never runs. Default none. */
   binding?(): UpstreamBinding;
-  /** `CallContext.mode`: the gate's mode (21A-09a); default `'enforce'`. */
-  readonly mode?: GateMode | undefined;
+  /** `CallContext.mode`: the gate's mode (21A-09a). */
+  readonly mode: GateMode;
   readonly riskEngine?: RiskEngine | undefined;
   readonly engineOptions?: RunEngineOptions | undefined;
   /** Whether the role sees the tool (the gate's stage-2 check). */
@@ -332,7 +332,7 @@ export async function openStoredRequest(
  */
 export function createRunner(opts: RunnerOptions): Runner {
   const { holds, quotas, plans, rulebook, policyHash, queue } = opts;
-  const mode = opts.mode ?? 'enforce';
+  const mode = opts.mode;
   const ruleEngine = rulebook === undefined ? undefined : createRuleEngine(rulebook);
   const engines: readonly RiskEngine[] = [ruleEngine, opts.riskEngine].filter((e): e is RiskEngine => e !== undefined);
   const engineOptions = opts.engineOptions ?? {};

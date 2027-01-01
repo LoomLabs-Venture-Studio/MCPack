@@ -303,8 +303,8 @@ export interface PlanStoreOptions {
   readonly evidenceProfile?: EvidenceProfile | undefined;
   readonly rulebook: NormalisedRulebook | undefined;
   readonly policyHash: Digest;
-  /** `PlanContext.mode`: the gate's mode (21A-09a); default `'enforce'`. */
-  readonly mode?: GateMode | undefined;
+  /** `PlanContext.mode`: the gate's mode (21A-09a). */
+  readonly mode: GateMode;
   readonly riskEngine?: RiskEngine | undefined;
   /** How the configured engine runs: the configured role names its hold may name (20-05a). Default none given. */
   readonly engineOptions?: RunEngineOptions | undefined;
@@ -615,7 +615,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   // A role-only deployment's store takes no evidence (D-19-04): build none.
   const recording = takesEvidence(store);
   const policy = opts.policyHash;
-  const mode = opts.mode ?? 'enforce';
+  const mode = opts.mode;
   // A watch copy's plans are judged and counted under its own admission keys (21A-19; A-16): they bound what watch stores
   // and never take enforce's capacity.
   const watching = mode === 'watch';

@@ -168,6 +168,7 @@ function deployment(options: { readonly modelled?: boolean; readonly after?: { r
     const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
     const gateStore = options.served === true ? journalSlotStore({ store }, clock, buffer) : store;
     const gate = createGate({
+      mode: 'enforce',
       engine,
       roles,
       roleOf: (p) => (p.subject.startsWith('fin') ? 'finance' : p.subject.startsWith('op') ? 'ops' : p.subject.startsWith('lead') ? 'lead' : 'agent'),

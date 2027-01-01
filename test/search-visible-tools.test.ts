@@ -71,6 +71,7 @@ async function gateOver(
     expect(engine.hasVectors()).toBe(true);
   }
   const gate = createGate({
+    mode: 'enforce',
     engine,
     roles,
     roleOf: () => 'seer',

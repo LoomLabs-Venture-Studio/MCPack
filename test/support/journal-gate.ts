@@ -279,6 +279,7 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
   }
   const engine = new MCPackEngine(built.toolDefinitions, { roles });
   const gate = createGate({
+    mode: options.mode ?? 'enforce',
     engine,
     roles,
     roleOf: (p) => ROLE_OF[p.subject],
@@ -295,7 +296,6 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
     holdSweepMs: 0,
     // As serve.ts: an engine's response hook works with sessions in use.
     ...(options.riskEngine === undefined ? {} : { riskEngine: options.riskEngine, sessions: { log: (line: string) => void home.logs.push(line) } }),
-    ...(options.mode === undefined ? {} : { mode: options.mode }),
     ...(options.evidenceProfile === undefined ? {} : { evidenceProfile: options.evidenceProfile }),
   });
   const signal = new AbortController().signal;

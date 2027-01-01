@@ -84,6 +84,7 @@ function fixture(rulebook: Rulebook = BASE, roleOf: (p: Principal) => string = (
   // The gate runs on the store's gate clock (R1-B-7); reading Date.now late lets the tests move it with fake timers.
   const store = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.now() }) });
   const gate: Gate = createGate({
+    mode: 'enforce',
     engine, roles, roleOf, backend, toolNames: new Set(NAMES), serverInfo: { name: 'admission-test', version: '0' },
     schemas: new Map(Object.entries(SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store, unusedBurst,
   });
@@ -334,6 +335,7 @@ function planStoreFixture(opts: { riskEngine?: RiskEngine; unusedBurst?: { count
   const rb = normalised(BASE);
   const ring = testRing();
   const plans = createPlanStore({
+    mode: 'enforce',
     store, contentKey: () => ring, rulebook: rb, policyHash: policyHash(rb), isVisible: () => true, toolNames: new Set(NAMES),
     riskEngine: opts.riskEngine, unusedBurst: opts.unusedBurst, now: () => time,
   });
@@ -1053,6 +1055,7 @@ describe('a plan hold\'s record is measured at admission at its largest (20-RV-2
       },
     };
     const gate = createGate({
+      mode: 'enforce',
       engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names), serverInfo: { name: 'admission-test', version: '0' },
       schemas: new Map(Object.entries(schemas)), rulebook: rb, policyHash: policyHash(rb), store,
     });
@@ -1113,6 +1116,7 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
       },
     };
     const gate = createGate({
+      mode: 'enforce',
       engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(NAMES_128), serverInfo: { name: 'admission-test', version: '0' },
       schemas: new Map(Object.entries(schemas)), rulebook: rb, policyHash: policyHash(rb), store, evidenceProfile,
     });
