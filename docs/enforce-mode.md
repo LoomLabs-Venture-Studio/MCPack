@@ -365,7 +365,7 @@ Another user can take that name first. Then this command fails, and a start that
 sudo -u mcpack-gate sh -c 'umask 077 && cat > /run/mcpack-keys/keys.json'
 ```
 
-Without a copy a lost `keys.json` can't be made again: what the journal holds sealed stays closed, and the deployment needs a new journal.
+Interrupted, it leaves an empty file: paste again. Without a copy a lost `keys.json` can't be made again: what the journal holds sealed stays closed, and the deployment needs a new journal.
 
 **What you state.** MCPack sees that the system reports a memory file system, not where the file came from. So `secrets` is `declared`, never `pass`, and `noSecretReadableFromDisk` is your word for the rest: where you keep the copies on this machine, what a `KeyProvider` or your own code reads (also through `fileKeyProvider`, when that is not seen: a provider that read the file before the start or keeps what it read, one that reads it in a worker thread or outside the start's own calls, and a second installed copy of the package), a credential MCPack doesn't recognise (in an upstream's `args`, in a webhook's address, in a variable whose name MCPack doesn't know), and a tool server's own copy of its credential on this machine. A file that is encrypted beside what decrypts it doesn't count as safe.
 
@@ -384,6 +384,456 @@ So MCPack warns for any pipe or socket, whatever reads it. Not tried on a real h
 
 **Moving a deployment that has its keys on a disk:** put the files in memory, change the paths, add the statement, raise `deployment.generation` once, and start. With the same keys and credentials nothing that waits for approval ends. Then delete the old files. Old backups still hold them, so change the keys and credentials too, at a time when nothing waits.
 
+### A server with a security chip
+
+On Linux with **systemd 250 or later and a TPM 2.0 chip** (a virtual one counts) the machine can keep your keys encrypted on the disk and open them into memory at each boot. Only that chip opens them. A small service does it, before the gate starts.
+
+**Make each file once, in a root shell** (`sudo -i`). The chip's libraries must be installed: `libtss2` (`esys`, `mu`, `rc` and `tcti-device`), which a stock image may not have. `/etc/credstore.encrypted` holds the encrypted files:
+
+```sh
+install -d -m 0700 /etc/credstore.encrypted
+```
+
+Each block in parentheses stops at its first failure, so a failed step never replaces a good encrypted file.
+
+**The keys file.** `keys init` makes it in a directory in memory. These commands are for the first time only: run again, `keys init` makes new keys.
+
+```sh
+d=$(mktemp -d -p /dev/shm)
+(
+set -eu
+/opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js keys init "${d:?}/keys.json"
+)
+```
+
+Copy `$d/keys.json` off the machine (to your password manager): without that copy, a lost chip loses the keys. Then encrypt it:
+
+```sh
+(
+set -eu
+test -s "${d:?}/keys.json"
+systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=keys.json "$d/keys.json" /etc/credstore.encrypted/mcpack.keys.json
+rm -r "$d"
+)
+```
+
+**Each credential.** The same for each credential the gate reads, here the tool server's (`tool-token`). It takes what you type or paste, then Enter and Ctrl-D, so keep your off-machine copy of that.
+
+```sh
+(
+set -eu
+d=$(mktemp -d -p /dev/shm)
+(umask 077 && cat > "$d/tool-token")
+test -s "$d/tool-token"
+systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=tool-token "$d/tool-token" /etc/credstore.encrypted/mcpack.tool-token
+rm -r "$d"
+)
+```
+
+**Name only `--with-key=tpm2`.** The default, `auto`, can quietly use a key file on the same disk (`/var/lib/systemd/credential.secret`) when it finds no chip, and then whoever takes the disk can open the files. MCPack can't see that. `tpm2` fails instead.
+
+**`--tpm2-pcrs=` binds the files to the chip alone.** By default they are also tied to the Secure Boot state (PCR 7), and after an update of it they don't open. Bound to the chip alone they still do, and another chip still can't open them. This was tried with a virtual chip, not a real one.
+
+**The service.** One `LoadCredentialEncrypted=` line and one name after `ExecStart=` for each file:
+
+```ini
+# /etc/systemd/system/mcpack-keys.service (root:root 0644)
+[Unit]
+Description=MCPack's keys, opened into memory
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=mcpack-gate
+Group=mcpack-gate
+UMask=0077
+RuntimeDirectory=mcpack-keys
+RuntimeDirectoryMode=0700
+LoadCredentialEncrypted=keys.json:/etc/credstore.encrypted/mcpack.keys.json
+LoadCredentialEncrypted=tool-token:/etc/credstore.encrypted/mcpack.tool-token
+ExecStart=/usr/bin/install -m 0600 %d/keys.json %d/tool-token %t/mcpack-keys/
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now mcpack-keys
+```
+
+The service makes `/run/mcpack-keys` (the gate user's, mode 0700) and copies the files into it, mode 0600. The gate names them there, as above. The copy is needed: systemd's own files are root's, and MCPack's `owner` and `mode` checks refuse them. **Stopping the service removes the directory,** with everything in it, so put no file there by hand.
+
+**The gate doesn't wait for the service by itself.** A gate with [its own service](#a-service-manager) adds these lines, so that it starts after the keys, at boot too, and restarts when they are restarted:
+
+```ini
+[Unit]
+Requires=mcpack-keys.service
+After=mcpack-keys.service
+```
+
+**When the gate doesn't come back by itself:**
+
+| Event | What happens | What helps |
+|---|---|---|
+| The machine restarts, and a person holds the keys | The gate and every tool behind it are down until they come, also at night | A security chip, as here |
+| A client starts the gate before the keys are there | The start is refused; MCPack doesn't try again | The client starts it again. A gate with its own service waits, with `Requires=` and `After=` |
+
+**Changing and losing keys.** Keep every change in memory, and keep the off-machine copy up to date:
+
+- **The same values, in another place:** raise `deployment.generation` once. No hold or plan ends.
+- **What unlocks them** (another chip): **don't run `keys init` again, because it makes new keys.** In a root shell, only encrypt again, from the files in memory, which stay. This replaces the old encrypted files. No new generation and no restart of a running gate. Each file is read as `mcpack-gate`, never as root, because a tool server MCPack starts could put a link there to a file only root may read.
+
+  ```sh
+  (
+  set -eu
+  d=$(mktemp -d -p /dev/shm)
+  sudo -u mcpack-gate cat /run/mcpack-keys/keys.json > "$d/keys.json"
+  /opt/mcpack-node/bin/node -e 'if(!JSON.parse(require("fs").readFileSync(0)).principal)process.exit(1)' < "$d/keys.json"
+  sudo -u mcpack-gate cat /run/mcpack-keys/tool-token > "$d/tool-token"
+  test -s "$d/tool-token"
+  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=keys.json "$d/keys.json" /etc/credstore.encrypted/mcpack.keys.json
+  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=tool-token "$d/tool-token" /etc/credstore.encrypted/mcpack.tool-token
+  rm -r "$d"
+  )
+  ```
+
+- **A credential:** raise the generation, encrypt the new value, then `sudo systemctl restart mcpack-keys`. It ends what waits for that server, and nothing else. A copy that is already running keeps the old value until it exits.
+- **MCPack's own keys:** raise the generation. In a root shell, read the file as `mcpack-gate` into a private directory in memory and edit it there. Use `vim -n -i NONE` or `nano`, because a plain `vim` keeps what you copy in `/root/.viminfo`, on the disk. The rules of [the journal](journal.md#switching-keys-or-the-hash-method) stay: a new content key closes waiting holds.
+
+  ```sh
+  d=$(mktemp -d -p /dev/shm)
+  (
+  set -eu
+  sudo -u mcpack-gate cat /run/mcpack-keys/keys.json > "${d:?}/keys.json"
+  vim -n -i NONE "$d/keys.json"
+  )
+  ```
+
+  Copy the new file off the machine, and keep the old copy until a gate has started on the new keys. Then encrypt it and restart the service:
+
+  ```sh
+  (
+  set -eu
+  /opt/mcpack-node/bin/node -e 'if(!JSON.parse(require("fs").readFileSync(0)).principal)process.exit(1)' < "${d:?}/keys.json"
+  systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=keys.json "$d/keys.json" /etc/credstore.encrypted/mcpack.keys.json
+  rm -r "$d"
+  systemctl restart mcpack-keys
+  )
+  ```
+
+- **Lost:** with a dead chip the encrypted files are useless. The off-machine copy brings everything back. Without it, held requests can't be opened and the journal can't go on: the deployment needs a new one.
+
+The repository's `separate-user` CI job runs this service and these commands on Ubuntu 24.04, with one change: the runner has no chip, so it uses `--with-key=host`. That protects nothing against someone who has the disk. **A real chip hasn't been tried.**
+
+### Other kinds of server
+
+The service above needs a chip. Each section here says what unlocks the keys on another kind of server, what someone with its disk then gets, the commands, and what is empty after a restart. All of them build on [the reference layout](#the-reference-layout): the accounts, the code, the launcher and the grant stay as they are. Only the way the files get into memory changes. `billing-token` stands for each credential your gate reads. **Read this first part, then your section.**
+
+**Paste each block whole, in a root shell** (`sudo -i`). It stops at the first step that fails, and prints `done` only when everything in it worked. Without `done`, don't go on.
+
+**Make the files, once.** They lie in `/run/mcpack-new`, in memory, where only root can look. Type or paste the credential, then Enter and Ctrl-D:
+
+```sh
+( set -eu; umask 077; [ "$(stat -f -c %T /run)" = tmpfs ]
+mkdir -p /run/mcpack-new; cd /run/mcpack-new
+/opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js keys init keys.json
+cat > billing-token; [ -s billing-token ]
+echo done )
+```
+
+**A gate that already has its keys keeps them:** put `sudo -u mcpack-gate cat /run/mcpack-keys/keys.json > keys.json` in place of the `keys init` line.
+
+**Copy both off the machine now,** to your password manager. Remove `/run/mcpack-new` only when a gate has started on the files (`rm -r /run/mcpack-new`).
+
+**The script that hands them out.** Each account writes its own files, so root never follows a link one of them made:
+
+```sh
+#!/bin/sh
+# /usr/local/sbin/mcpack-hand-out (root:root 0755). Run as root: gives the files in /run/mcpack-new to their readers.
+set -eu
+put() {
+  [ -s "/run/mcpack-new/$2" ] || { echo "there is no $2 in /run/mcpack-new" >&2; exit 1; }
+  install -d -o "$1" -g "$1" -m 0700 "${3%/*}"
+  setsid -w setpriv --reuid="$1" --regid="$1" --clear-groups sh -c 'umask 077 && cat > "$0"' "$3" < "/run/mcpack-new/$2"
+}
+put mcpack-gate keys.json /run/mcpack-keys/keys.json
+put mcpack-gate billing-token /run/mcpack-keys/billing-token
+```
+
+**To change a credential or a key later,** bring all the files back into `/run/mcpack-new`, from where your section keeps them. **Never run `keys init` for that: it makes new keys,** and what is sealed under the old ones can't be opened any more. Change the one file there, with `nano` or `vim -n -i NONE` (plain `vim` keeps some of the text on the disk). Raise `deployment.generation`, go through your section again, and restart the gate. Keep the old copy until a gate has started on the new one. For MCPack's own keys, [the journal's rules](journal.md#switching-keys-or-the-hash-method) say which old key stays in the file.
+
+The `keys-hosts` CI job runs the blocks and scripts of the person's, the Docker and the environment-variable sections, taken from this page, in Linux containers. In each it starts a gate in enforce mode, makes a call and approves a held one. What differs there: the gate is the job's own, which has holds and an approver, not [the example file](#the-gate), with its names for the credentials; the Docker lines use names of the job's own for the directory, the volume, the container and the image, and the `sudo` grant there was tried only by hand. A container stands in for the server, so **no real server of any of these kinds has been tried.**
+
+#### A person
+
+For a server with no chip and no secret store. Also Ubuntu 22.04 with a chip: its systemd (249) is too old for the service above.
+
+- **Unlocks:** you, after each restart, with a passphrase that is stored nowhere on the machine.
+- **A stolen disk gives:** an encrypted archive. Without the passphrase it is no use, so make the passphrase long.
+- **After a restart:** `/run/mcpack-keys` is gone. **The gate and every tool behind it are down until you type the commands, also at night.**
+
+**Make the archive,** from the files in `/run/mcpack-new`. It asks for the passphrase twice, and once more to open the archive and compare. Then copy the archive and the passphrase off the machine, the passphrase into your password manager:
+
+```sh
+( set -eu; umask 077; cd /run/mcpack-new; export GPG_TTY=$(tty)
+if [ -e /root/mcpack-keys.tar.gpg ]; then echo 'move the old archive away first'; exit 1; fi
+tar -cf all.tar keys.json billing-token
+gpg --no-symkey-cache --yes -c --cipher-algo AES256 -o /root/mcpack-keys.new.gpg all.tar
+gpg --no-symkey-cache --yes -o opened.tar -d /root/mcpack-keys.new.gpg
+cmp all.tar opened.tar
+mv /root/mcpack-keys.new.gpg /root/mcpack-keys.tar.gpg
+rm all.tar opened.tar; echo done )
+```
+
+**Open the archive,** after each restart:
+
+```sh
+( set -eu; umask 077; export GPG_TTY=$(tty)
+mkdir -p /run/mcpack-new; cd /run/mcpack-new
+if [ -e keys.json ]; then echo '/run/mcpack-new has files already'; exit 1; fi
+gpg --no-symkey-cache --yes -o all.tar -d /root/mcpack-keys.tar.gpg
+tar -xf all.tar; rm all.tar; echo done )
+```
+
+**Then hand the files out,** the first time too:
+
+```sh
+( set -eu; /usr/local/sbin/mcpack-hand-out; rm -r /run/mcpack-new; echo done )
+```
+
+**To change something:** open the archive, change the file, move the old archive away (`mv /root/mcpack-keys.tar.gpg /root/mcpack-keys.old.gpg`), make the new one, hand out, restart the gate. When it has started, delete the old archive here and among your copies.
+
+#### A machine in a cloud
+
+- **Unlocks:** a secret store that the machine reaches with its own identity (no password in a file).
+- **A stolen disk or snapshot gives:** no key, **if** nothing on the disk opens the store. A store whose token lies in a file on the disk is no protection.
+- **After a restart:** `/run/mcpack-keys` is empty. A script fills it before the gate starts, and nobody has to be there.
+
+Two ways. Your own `KeyProvider` that reads the store is accepted in enforce mode, and then no key file exists at all (a credential in `secretFiles` still needs a file). Or a root script fetches the files you put in the store, run by a service with `Before=` your gate's (and your tool server's). `/usr/local/sbin/mcpack-fetch-secret` is yours: given a name, it prints that one secret. **It must exit with an error when it can't** (`curl --fail`, for example): an error page printed with exit code 0 would be taken for the secret.
+
+**The script that fills the directory:**
+
+```sh
+#!/bin/sh
+# /usr/local/sbin/mcpack-fill-keys (root:root 0755). Run as root, before the gate starts.
+set -eu; umask 077
+mkdir /run/mcpack-new
+trap 'rm -r /run/mcpack-new' EXIT
+for name in keys.json billing-token; do /usr/local/sbin/mcpack-fetch-secret "$name" > "/run/mcpack-new/$name"; done
+/usr/local/sbin/mcpack-hand-out
+```
+
+**To change something:** put the new value in the store as a new version, run the script, restart the gate. Keep the old version until it has started.
+
+**Close the metadata address to everybody but root.** Most clouds give the machine's identity to any local process that asks a fixed address, and who can ask can read your store:
+
+```sh
+( set -eu
+iptables -I OUTPUT -d 169.254.169.254 -m owner ! --uid-owner 0 -j REJECT
+ip6tables -I OUTPUT -d fd00:ec2::254 -m owner ! --uid-owner 0 -j REJECT
+echo done )
+```
+
+The second address is Amazon's: use your provider's. The rules name no account, so they hold for the tool server's too, for accounts made later, and for the subordinate numbers an account can use. **They are gone after a restart:** add them from a service or your firewall's own saved rules. If your provider also answers DNS there, let port 53 through first. **A `KeyProvider` that reads the store runs as the gate's user** and needs an exception, added after the two rules. A stdio tool server is that user too, so it can then read the store:
+
+```sh
+iptables -I OUTPUT -d 169.254.169.254 -m owner --uid-owner mcpack-gate -j ACCEPT
+```
+
+The rules cover processes in this machine's own network: an agent in a container on it goes another way, which your cloud may close with a hop limit (not tried).
+
+Tried in one container, with a stand-in for both addresses and for the store: root got through; the accounts of the gate, the agent, the tool server and `www-data`, and a number from a subordinate range, were refused; the exception let the gate's through; and a gate started on the script's files. **No cloud account, real metadata service or secret store was tried,** nor a provider's DNS.
+
+#### Docker and Compose
+
+- **Unlocks:** whatever fills a directory in memory: a person's archive or the cloud's script on the host, or a script of your own.
+- **A stolen disk gives:** what the host's way gives. Images and containers' layers hold no key, **unless you put one there.**
+- **After a container restarts,** a `--tmpfs` directory is empty. The host's own memory directory mounted in keeps its files, until the host restarts.
+
+**What MCPack refuses or can't see.** A Compose `file:` secret is the host's file, on its disk, and an `environment:` secret is written into the container's layer: `secrets` refuses both. `docker run -e` puts the value in the container's configuration on the host's disk (`config.v2.json`), and **MCPack can't see that.** Don't pass keys that way.
+
+**Who may run `docker` can read every key.** Never give the agent's account that, by group or by `sudo`. It reaches an HTTP gate at its port. For a stdio gate, give it one [`sudo` grant](#the-grant) as root for one script without arguments, as below.
+
+**The gate's image** follows the reference layout, with `ENTRYPOINT` unset. `mcpack-gate-image` stands for its name. Give `mcpack-gate` a fixed high number of its own:
+
+```dockerfile
+RUN groupadd --system --gid 61000 mcpack-gate && useradd --system --uid 61000 --gid 61000 --home-dir /srv/mcpack-gate --no-create-home --shell /usr/sbin/nologin mcpack-gate
+CMD ["setpriv", "--reuid=mcpack-gate", "--regid=mcpack-gate", "--init-groups", "/usr/local/sbin/mcpack-gate-launcher"]
+```
+
+**Nobody on the host may have that number.** Only the number counts there: an account that has it can read the keys, in either form below. The low numbers `useradd --system` gives are often taken (systemd's list calls 60706 to 61183 unused). On the host this must print nothing, or take another number everywhere (rootless Docker and `userns-remap`, where the host sees other numbers, weren't tried):
+
+```sh
+getent passwd 61000; getent group 61000
+cat /etc/subuid /etc/subgid 2>/dev/null | awk -F: '$2 <= 61000 && 61000 < $2 + $3'
+```
+
+**Keep the journal on a volume.** A container's own layer is lost when it is replaced, and the journal with it: MCPack warns about that at each start. The volume here is `mcpack-private`, at `/srv/mcpack-gate/private`. Docker fills a new one from the image, the manifest included, but never an old one. Bring a new image's manifest into it with the gate stopped, and don't remove the volume, because the journal is in it:
+
+```sh
+docker run --rm -u mcpack-gate -v mcpack-private:/volume mcpack-gate-image cp /srv/mcpack-gate/private/manifest.json /volume/
+```
+
+**The host's memory directory mounted in.** On the host, make the files as above. If it has no Node and MCPack of its own, put `docker run --rm -v /run/mcpack-new:/run/mcpack-new -w /run/mcpack-new mcpack-gate-image` before the `/opt/mcpack-node/bin/node` command. In `mcpack-hand-out`, write `61000` for `mcpack-gate`, and run it after each restart of the host, by hand or from a person's or the cloud's commands above. (The security-chip service writes as an account of the host, so it doesn't fit here.) Then this script starts the gate:
+
+```sh
+#!/bin/sh
+# /usr/local/sbin/mcpack-docker-gate (root:root 0755)
+[ "$#" -eq 0 ] || exit 64
+exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root docker run -i --rm --log-driver none -v /run/mcpack-keys:/run/mcpack-keys:ro -v mcpack-private:/srv/mcpack-gate/private mcpack-gate-image
+```
+
+The agent's grant, beside the same `secure_path` line: `mcpack-agent ALL=(root) NOPASSWD: /usr/local/sbin/mcpack-docker-gate ""`. `--log-driver none` keeps the gate's answers, tool results included, out of Docker's log on the host's disk.
+
+**A directory of the container's own** (`--tmpfs`). It is empty at every start, so the image needs an entry script that waits for the files, or that fetches them. This one waits:
+
+```sh
+#!/bin/sh
+# /usr/local/sbin/mcpack-wait (root:root 0755), the container's entry point, as root.
+set -eu
+until [ -e /run/mcpack-keys/ready ]; do sleep 1; done
+exec "$@"
+```
+
+**Start the container with it:**
+
+```sh
+docker run -d -i --name mcpack-gate --tmpfs /run/mcpack-keys:mode=0700,uid=61000,gid=61000 -v mcpack-private:/srv/mcpack-gate/private --entrypoint /usr/local/sbin/mcpack-wait mcpack-gate-image setpriv --reuid=mcpack-gate --regid=mcpack-gate --init-groups /usr/local/sbin/mcpack-gate-launcher
+```
+
+**Then fill it,** from the files in the host's `/run/mcpack-new`, `ready` last:
+
+```sh
+( set -eu; cd /run/mcpack-new
+for name in keys.json billing-token; do docker exec -i -u mcpack-gate mcpack-gate sh -c 'umask 077 && cat > "/run/mcpack-keys/$0"' "$name" < "$name"; done
+docker exec -u mcpack-gate mcpack-gate touch /run/mcpack-keys/ready
+echo done )
+```
+
+**With Compose,** the same two mounts. Use one. (`docker compose exec -T -u mcpack-gate gate` does what `docker exec -i -u mcpack-gate mcpack-gate` does.)
+
+```yaml
+services:
+  gate:
+    image: mcpack-gate-image
+    stdin_open: true
+    volumes:
+      - /run/mcpack-keys:/run/mcpack-keys:ro
+      - mcpack-private:/srv/mcpack-gate/private
+volumes:
+  mcpack-private:
+    name: mcpack-private
+```
+
+```yaml
+services:
+  gate:
+    image: mcpack-gate-image
+    stdin_open: true
+    tmpfs:
+      - /run/mcpack-keys:mode=0700,uid=61000,gid=61000
+    volumes:
+      - mcpack-private:/srv/mcpack-gate/private
+    entrypoint: ["/usr/local/sbin/mcpack-wait"]
+    command: ["setpriv", "--reuid=mcpack-gate", "--regid=mcpack-gate", "--init-groups", "/usr/local/sbin/mcpack-gate-launcher"]
+volumes:
+  mcpack-private:
+    name: mcpack-private
+```
+
+**To change something:** hand out the changed files and start the gate again, or restart the `--tmpfs` container and fill it with them. The old files are in your password manager, or in the host's archive or store: keep them there until the gate has started.
+
+#### A host that only offers environment variables
+
+Some hosts run your container and let you set variables, and nothing else.
+
+- **Unlocks:** the host's own secret setting. It hands the values to your container at each start.
+- **A stolen disk gives:** only the host knows. This rests on its word: you can't see how it keeps them.
+- **After a restart:** the files are gone, and the entry script writes them again.
+
+The entry script writes each variable to a file in memory, `/dev/shm`, and starts the launcher, which clears the environment (`env -i`). Name the files in the gate as `/dev/shm/mcpack-keys/…`. **Whom it stops:** the agent's account, which can't read the files or another user's environment. **Whom not:** the gate's user (and so a stdio tool server), and whoever can open the host's console or a shell as root, who sees the variables.
+
+**The entry script:**
+
+```sh
+#!/bin/sh
+# /usr/local/sbin/mcpack-env-keys (root:root 0755), the container's entry point, as root.
+set -eu
+[ "$(stat -f -c %T /dev/shm)" = tmpfs ]
+d=/dev/shm/mcpack-keys
+rm -rf "$d"
+mkdir -m 0700 "$d"
+(umask 077 && printf '%s\n' "$MCPACK_KEYS_JSON" > "$d/keys.json" && printf '%s\n' "$BILLING_TOKEN" > "$d/billing-token")
+chown -R mcpack-gate:mcpack-gate "$d"
+unset MCPACK_KEYS_JSON BILLING_TOKEN
+exec "$@"
+```
+
+It is the image's `ENTRYPOINT`, with the same `CMD` as for Docker. Give the journal a volume, as there: the host's container layer is usually lost on a new deploy. Make the files as above, on a Linux machine of yours, and paste them into the host's settings: `MCPACK_KEYS_JSON` is the whole text of `keys.json`. Not tried: a host that gives no `/dev/shm` of its own, and a host that runs your container as a user other than root.
+
+**To change something:** change that one variable and deploy again. Keep the old value in your password manager until the gate has started.
+
+#### Kubernetes
+
+- **Unlocks:** the cluster, which hands the pod a Secret.
+- **A stolen node disk gives:** no key from the memory volume. **The cluster's own store holds the Secret in plain text unless encryption at rest is on** (k3s's default did): that is your cluster operator's word.
+- **After a restart of the pod:** the memory volume is new and empty, and the init container fills it again.
+
+A Secret volume's files are root's and behind links, which `owner` and `mode` refuse, so an init container copies them into an `emptyDir` with `medium: Memory`. Such a volume is open to every user. On k3s 1.31 it was also sticky, and MCPack accepts that above a key directory; open to every user **without** the sticky bit it is refused, and another cluster may give it that way. So the init container takes others' write access away (`chmod 0755`) and makes a directory of the gate's inside. The gate names the files as `/run/mcpack/keys/…`. The image is Docker's above; nobody on a node may have its number either.
+
+**The pod:**
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mcpack-gate
+spec:
+  automountServiceAccountToken: false  # else the gate's user can read a token of the cluster
+  volumes:
+    - name: source
+      secret:
+        secretName: mcpack-keys
+    - name: memory
+      emptyDir:
+        medium: Memory
+  initContainers:
+    - name: keys
+      image: mcpack-gate-image
+      command:
+        - /bin/sh
+        - -ec
+        - |
+          chmod 0755 /run/mcpack
+          install -d -o mcpack-gate -g mcpack-gate -m 0700 /run/mcpack/keys
+          for name in keys.json billing-token; do install -o mcpack-gate -g mcpack-gate -m 0600 "/secret/$name" "/run/mcpack/keys/$name"; done
+      volumeMounts:
+        - { name: source, mountPath: /secret, readOnly: true }
+        - { name: memory, mountPath: /run/mcpack }
+  containers:
+    - name: gate
+      image: mcpack-gate-image
+      stdin: true
+      command: ["setpriv", "--reuid=mcpack-gate", "--regid=mcpack-gate", "--init-groups", "/usr/local/sbin/mcpack-gate-launcher"]
+      volumeMounts:
+        - { name: memory, mountPath: /run/mcpack }
+```
+
+**The journal isn't in this pod:** `/srv/mcpack-gate/private` needs a volume that lasts (not tried here).
+
+**Make the Secret** from the files above:
+
+```sh
+( set -eu; cd /run/mcpack-new
+kubectl create secret generic mcpack-keys --from-file=keys.json --from-file=billing-token
+echo done )
+```
+
+**To change something:** a changed Secret doesn't reach a running pod. Make a second Secret under a new name, name it in the pod's `secretName`, and make the pod again. Delete the first Secret when the new pod's gate has started.
+
+Tried by hand on k3s 1.31 (one node, in a container): the pod as written started a gate in enforce mode, the volume kept its `0755` for 150 seconds, a held call was approved and run in a pod made the same way, and with the volume opened to everyone without the sticky bit the start was refused. CI doesn't run it. **No real cluster, no managed Kubernetes and no other distribution was tried.**
+
 ## A proxy upstream's credentials
 
 This is about a tool server MCPack starts itself, which runs as the gate's own user and [can read the gate's files](#a-proxy-upstreams-launch). A remote server's credential goes in [`secretHeaders`](#a-remote-tool-server).
@@ -400,7 +850,7 @@ A file that fails refuses startup, in both modes, with `MCPack: upstream "<id>":
 
 In enforce mode each file and its directories are in the private set too, so their parents are checked first. Under the reference launcher MCPack's environment is `PATH` and `HOME`, so a credential reaches a proxy upstream only through `secretFiles`.
 
-**Build and wrap mode** run your code in the gate's process, which reads its own credentials. Read them as `secretFiles` does, from a file [in memory](#keys-at-rest) that is listed in `config.enforce.paths`; MCPack doesn't judge where that file is. Not supported in 2.0: `LoadCredential=` of a service manager (its files aren't verified against these checks), and a root-owned credential read under `sudo` or `doas`, which can't work, since both run the launcher as the gate's user.
+**Build and wrap mode** run your code in the gate's process, which reads its own credentials. Read them as `secretFiles` does, from a file [in memory](#keys-at-rest) that is listed in `config.enforce.paths`; MCPack doesn't judge where that file is. `LoadCredentialEncrypted=` (systemd 250 or later) works through a service that copies its files to a memory directory of the gate's. Not supported in 2.0: a root-owned credential read under `sudo` or `doas`, which can't work, since both run the launcher as the gate's user.
 
 Rotating a credential is a new configuration generation: the fingerprint holds each secret file's keyed digest and the values of the variables the gate forwards, so two copies given different credentials are refused as different configurations.
 
@@ -549,7 +999,7 @@ The first two are refusals, the third is the warning. **Someone has to read the 
 
 A tool server on the gate's machine can run as a third account, `mcpack-tool`. MCPack doesn't start it: the system's service manager does, and the gate reaches it by HTTPS on `127.0.0.1`. Then a hijacked tool server can't read the gate's keys, credential file, manifest or journal, can't write the journal, and can't read the gate's environment or memory, list its open files or signal it.
 
-The `separate-user` CI job builds this layout on Ubuntu 24.04 with the example's HTTPS server, starts a gate in enforce mode on it, and checks the paths, the steps below and what the agent and the tool server can do, with the real accounts. **The gate itself checks only part of it:** its own files, the CA file, and that the server refuses a missing and a wrong credential. It can't see which user the server runs as.
+The `separate-user` CI job builds this layout on Ubuntu 24.04 with the example's HTTPS server, starts a gate in enforce mode on it, and checks the paths, the steps below and what the agent and the tool server can do, with the real accounts. Its gate gets `keys.json` from [the service above](#a-server-with-a-security-chip), so its `mcpack-hand-out` has only step 3's lines. **The gate itself checks only part of it:** its own files, the CA file, and that the server refuses a missing and a wrong credential. It can't see which user the server runs as.
 
 It adds to [the reference layout](#the-reference-layout):
 
@@ -557,7 +1007,8 @@ It adds to [the reference layout](#the-reference-layout):
 |---|---|---|
 | `/opt/mcpack-tool` | root, no group or other write | The tool server's code |
 | `/etc/systemd/system/mcpack-tool.service` | root:root 0644 | The service file |
-| `/srv/mcpack-tool` | **mcpack-tool 0700** | Its data, its certificate and private key, and its own copy of the credential |
+| `/srv/mcpack-tool` | **mcpack-tool 0700** | Its data and its certificate |
+| `/run/mcpack-tool` | **mcpack-tool 0700**, in memory | `token`, its own copy of the credential, and `key.pem`, the certificate's private key |
 | `/opt/mcpack-gate/tool-ca.pem` | root:root 0644 | The CA certificate, named by `caFile` |
 | `/run/mcpack-keys/tool-token` | mcpack-gate 0600, in memory | The gate's copy of the credential |
 
@@ -571,36 +1022,47 @@ sudo install -d -o mcpack-tool -g mcpack-tool -m 0700 /srv/mcpack-tool
 
 Install the server's code under `/opt/mcpack-tool` as root, as the gate's code was.
 
-**2. The certificate.** In a root shell (`sudo -i`), make a CA, sign one certificate for the address `127.0.0.1`, and delete the CA's private key, so nobody can sign another under that CA:
+**2. The certificate.** In a root shell (`sudo -i`), make a CA, sign one certificate for the address `127.0.0.1`, and delete the CA's private key, so nobody can sign another under that CA. The server's own private key waits in `/run/mcpack-new`, in memory, [as every new key and credential does](#other-kinds-of-server):
 
 ```sh
-cd "$(mktemp -d -p /dev/shm)"
-umask 077
+( set -eu; umask 077; [ "$(stat -f -c %T /run)" = tmpfs ]
+mkdir -p /run/mcpack-new; cd /run/mcpack-new
 openssl req -x509 -newkey rsa:3072 -nodes -days 365 -subj '/CN=mcpack-tool CA' -keyout ca-key.pem -out tool-ca.pem
 openssl req -new -newkey rsa:3072 -nodes -subj '/CN=127.0.0.1' -keyout key.pem -out server.csr
 printf 'basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n' > server.ext
 openssl x509 -req -days 365 -in server.csr -CA tool-ca.pem -CAkey ca-key.pem -set_serial 1 -extfile server.ext -out cert.pem
 rm ca-key.pem server.csr server.ext
 sudo -u mcpack-tool sh -c 'cd /srv/mcpack-tool && rm -f cert.pem && umask 077 && cat > cert.pem' < cert.pem
-sudo -u mcpack-tool sh -c 'cd /srv/mcpack-tool && rm -f key.pem && umask 077 && cat > key.pem' < key.pem
 install -o root -g root -m 0644 tool-ca.pem /opt/mcpack-gate/tool-ca.pem
-rm cert.pem key.pem tool-ca.pem
+rm cert.pem tool-ca.pem; echo done )
 ```
 
-`CA:FALSE` matters: a server certificate that is itself a CA could sign others. Here and in the next step each user writes its own files, because root would follow a link that the owner of `/srv/mcpack-tool` put there, and change a file somewhere else.
+`CA:FALSE` matters: a server certificate that is itself a CA could sign others. Here and in the next step each user writes its own files, because root would follow a link that the owner of the directory put there, and change a file somewhere else.
 
-After 365 days the certificate has expired, and MCPack sends the server nothing. **To renew it, first stop the service** (`systemctl stop mcpack-tool`). Then repeat this step with a new CA, raise `deployment.generation`, start the service, restart the gate, and run the checks below again. It ends no waiting approval.
+After 365 days the certificate has expired, and MCPack sends the server nothing. **To renew it, first stop the service** (`systemctl stop mcpack-tool`). Then bring the other files back into `/run/mcpack-new`, repeat this step with a new CA, store and hand out the files, raise `deployment.generation`, start the service, restart the gate, and run the checks below again. It ends no waiting approval.
 
-**3. The credential.** 32 random bytes, in one file for each user. In the same root shell:
+**3. The credential.** 32 random bytes, in one file for each user. In [`mcpack-hand-out`](#other-kinds-of-server), these lines take the place of `billing-token`'s:
 
 ```sh
-token=$(openssl rand -hex 32)
-printf '%s\n' "$token" | sudo -u mcpack-tool sh -c 'cd /srv/mcpack-tool && rm -f token && umask 077 && cat > token'
-printf '%s\n' "$token" | sudo -u mcpack-gate sh -c 'cd /run/mcpack-keys && rm -f tool-token && umask 077 && cat > tool-token'
-unset token
+put mcpack-gate tool-token /run/mcpack-keys/tool-token
+put mcpack-tool tool-token /run/mcpack-tool/token
+put mcpack-tool key.pem /run/mcpack-tool/key.pem
 ```
 
-To change it later, do as for a new certificate: stop the service first.
+`/run/mcpack-new` must hold `keys.json` too, as the first block of that section puts it there (leave out its line for `billing-token`). **Make the credential** and hand the files out:
+
+```sh
+( set -eu; umask 077; cd /run/mcpack-new
+openssl rand -hex 32 > tool-token
+/usr/local/sbin/mcpack-hand-out
+echo done )
+```
+
+**After a restart `/run/mcpack-tool` is empty, as `/run/mcpack-keys` is, and the same commands fill both.** So store the files as [a person or a cloud machine](#other-kinds-of-server) does, with `keys.json tool-token key.pem` where the block or script has `keys.json billing-token`. After the restart, when they are handed out, run `systemctl restart mcpack-tool`. This way neither the credential nor the private key is ever on the disk. (The [security chip's service](#a-server-with-a-security-chip) fills only the gate's directory.)
+
+If they were in `/srv/mcpack-tool` before, don't move them, because a backup may hold them. Make new ones as here, then delete the old: `sudo -u mcpack-tool rm -f /srv/mcpack-tool/token /srv/mcpack-tool/key.pem`.
+
+To change the credential later, do as for a new certificate: stop the service first.
 
 The server must answer 401 to every request without it, not only to the first. The credentials of the service behind the tool server, such as a payment provider's key, now belong to `mcpack-tool`; the gate never holds them.
 
@@ -630,6 +1092,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now mcpack-tool
 ```
 
+It reads `token` and `key.pem` from `/run/mcpack-tool` and `cert.pem` from `/srv/mcpack-tool`.
+
 **5. The gate.** In [the gate's file](#the-gate), replace the upstream and leave `upstreamCode` out:
 
 ```js
@@ -652,7 +1116,7 @@ Then [check it](#check-it-then-start-it), with these options in place of the std
 
 `owner` and `mode` must pass, and `secrets` must be `declared`.
 
-**6. The rest of the layout.** That command doesn't look at the account, the service, its folder, or copies of the credential. Check those in the root shell, with the service running. The CI job runs these same commands. Each part must print exactly its `#>` lines; anything more or less is a mistake in the layout. Only the `ExecStartEx` line differs: it has your server's command. Its program must be the Node you ran `mcpack enforce check` with, and its code under the `--upstream-code` path, because that command judged both:
+**6. The rest of the layout.** That command doesn't look at the account, the service, its folder, or copies of the credential. Check those in the root shell, with the service running and `/run/mcpack-new` removed. The CI job runs these same commands. Each part must print exactly its `#>` lines; anything more or less is a mistake in the layout. Only the `ExecStartEx` line differs: it has your server's command. Its program must be the Node you ran `mcpack enforce check` with, and its code under the `--upstream-code` path, because that command judged both:
 
 ```sh
 places="/etc /home/* /opt/mcpack-node /opt/mcpack-gate /opt/mcpack-tool /srv/* /srv/mcpack-gate/private /run /run/lock /run/user/* /tmp /var/tmp /dev/shm"
@@ -668,27 +1132,30 @@ ps -o user:20=,group:20=,supgrp:80= -p "$(systemctl show -P MainPID mcpack-tool)
 #> NoNewPrivileges=yes
 #> User=mcpack-tool
 #> mcpack-tool mcpack-tool mcpack-tool
-# 2. The credential and the server's key are in their own files only, which only their owners can open, and the CA's key is gone
+# 2. The credential and the server's key are in their own files only, in memory, which only their owners can open, and the CA's key is gone
 moduli=$(for file in /opt/mcpack-gate/tool-ca.pem /srv/mcpack-tool/cert.pem; do for from in 1 3 5; do
   openssl x509 -in "$file" -noout -modulus | cut -d= -f2 | cut -c "$from-" | basenc --base16 -d | basenc --base64 -w 32 | grep -xE '.{32}'
 done; done)
-{ grep -lsF -f /srv/mcpack-tool/token /proc/[0-9]*/cmdline
+{ grep -lsF -f /run/mcpack-tool/token /proc/[0-9]*/cmdline
   find $places /proc/[0-9]*/environ -xdev \( -fstype nfs -o -fstype nfs4 -o -fstype cifs -o -fstype smb3 \) -prune -o -type f -size -1024k -print0 2>/dev/null |
-    xargs -0 -P 8 grep -lsF -f /srv/mcpack-tool/token -e "${moduli:?the certificates have no RSA key}"; } | sort -u
-ls -ld /root /run/mcpack-keys/tool-token /srv /srv/mcpack-gate /srv/mcpack-gate/private /srv/mcpack-tool /srv/mcpack-tool/key.pem /srv/mcpack-tool/token | awk '{ print $1, $3, $4, $NF }'
+    xargs -0 -P 8 grep -lsF -f /run/mcpack-tool/token -e "${moduli:?the certificates have no RSA key}"; } | sort -u
+stat -f -c %T /run/mcpack-tool
+ls -ld /root /run/mcpack-keys/tool-token /run/mcpack-tool /run/mcpack-tool/key.pem /run/mcpack-tool/token /srv /srv/mcpack-gate /srv/mcpack-gate/private /srv/mcpack-tool | awk '{ print $1, $3, $4, $NF }'
 #> /opt/mcpack-gate/tool-ca.pem
 #> /run/mcpack-keys/tool-token
+#> /run/mcpack-tool/key.pem
+#> /run/mcpack-tool/token
 #> /srv/mcpack-tool/cert.pem
-#> /srv/mcpack-tool/key.pem
-#> /srv/mcpack-tool/token
+#> tmpfs
 #> drwx------ root root /root
 #> -rw------- mcpack-gate mcpack-gate /run/mcpack-keys/tool-token
+#> drwx------ mcpack-tool mcpack-tool /run/mcpack-tool
+#> -rw------- mcpack-tool mcpack-tool /run/mcpack-tool/key.pem
+#> -rw------- mcpack-tool mcpack-tool /run/mcpack-tool/token
 #> drwxr-xr-x root root /srv
 #> drwxr-xr-x root root /srv/mcpack-gate
 #> drwx------ mcpack-gate mcpack-gate /srv/mcpack-gate/private
 #> drwx------ mcpack-tool mcpack-tool /srv/mcpack-tool
-#> -rw------- mcpack-tool mcpack-tool /srv/mcpack-tool/key.pem
-#> -rw------- mcpack-tool mcpack-tool /srv/mcpack-tool/token
 # 3. Nobody acts as mcpack-tool and it acts as nobody: no shared ID or group, no password, no sudo or doas rule, no open container runtime
 for user in $users; do id "$user"; done | grep mcpack-tool | sed 's/[=,][0-9]*//g'
 passwd -S mcpack-tool | cut -d ' ' -f 1,2

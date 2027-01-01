@@ -683,7 +683,7 @@ jobs:
   separate-user:
     name: separate-user (ubuntu-24.04, Node 22.13.0)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -767,6 +767,58 @@ jobs:
 
       - name: 'Self-test: every fault in the tool-user layout fails the leg, for its own reason'
         run: sudo --preserve-env=CI "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/tool-user.ts self-test
+
+      # docs/enforce-mode.md, "A server with a security chip": install-fixture.sh already brought the keys and the
+      # credentials in through the page's service (with the host's key; the runner has no chip). This comes last, so the
+      # disk search also covers what every leg above left behind.
+      - name: 'Leg keys: the service stopped and started, an enforce start on its files, no key or credential on any disk'
+        timeout-minutes: 10
+        run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/keys-service.ts run
+
+      - name: 'Self-test: a key planted on the disk fails the search (exit 1)'
+        timeout-minutes: 10
+        run: |
+          log="$(mktemp)"
+          code=0
+          sudo --preserve-env=CI "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/keys-service.ts run --fault key-on-disk > "$log" 2>&1 || code=$?
+          cat "$log"
+          echo "--fault key-on-disk: exit $code"
+          test "$code" -eq 1
+          grep -qF "FAIL  disk      no file on any mounted disk file system holds the text of a key or credential the gate reads" "$log"
+          grep -qF "      /srv/mcpack-gate/private/planted-key" "$log"
+
+  # docs/enforce-mode.md, "Other kinds of server": the page's commands for a person's archive, Docker and Compose, and a
+  # host with only environment variables, each run in containers, then a gate in enforce mode on the files they made.
+  # The cloud and Kubernetes recipes are run by hand (test/harness/hosts/run.ts cloud, k8s).
+  keys-hosts:
+    name: keys-hosts (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build (the harness's own imports)
+        run: npm run build
+
+      - name: The image (the reference layout, no key in it)
+        run: npx tsx test/harness/hosts/run.ts image
+
+      - name: 'A person: the encrypted archive'
+        run: npx tsx test/harness/hosts/run.ts person
+
+      - name: Docker and Compose
+        run: npx tsx test/harness/hosts/run.ts docker
+
+      - name: A host that only offers environment variables
+        run: npx tsx test/harness/hosts/run.ts env
 
   # The macOS spike (plan 21A-25): whether a macOS runner can create a separate account with sysadminctl and run a
   # process as it. Reported in the 21A-25 summary whatever the outcome; it never gates CI (continue-on-error), and the
