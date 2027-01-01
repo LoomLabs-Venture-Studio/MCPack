@@ -207,7 +207,7 @@ const CONTENTION = 'quota.contention';
 
 /**
  * What doesn't fit, one line each; empty when every call is accounted for. An answered call ran once and has one
- * `completed` record, its only final one. Any other never ran and has one `denied` record, of one of two rules. A durable
+ * `authorized` record and one `completed` record, its only final one. Any other never ran and has one `denied` record, of one of two rules. A durable
  * wait that timed out: its reservation may have landed late, and then it stays charged and open as uncertain, with one
  * `uncertain` record of the same rule. Contention: the `denied` record is all there is of it.
  */
@@ -240,7 +240,10 @@ async function misfits(d: CopyDeployment, copy: CopyProcess, answers: readonly A
     const denied = mine.filter((r) => r.phase === 'denied').length;
     if (!refused.has(id)) {
       completed += count('completed', 'quota.completed');
-      if (finals !== 1 || denied !== 0 || count('completed', 'quota.completed') !== 1) problems.push(`${id}: answered, ${of(id)}`);
+      const authorized = mine.filter((r) => r.phase === 'authorized').length;
+      if (authorized !== 1 || count('authorized', 'quota.reserved') !== 1 || finals !== 1 || denied !== 0 || count('completed', 'quota.completed') !== 1) {
+        problems.push(`${id}: answered, ${of(id)}`);
+      }
       continue;
     }
     if (count('denied', CONTENTION) === 1 && mine.length === 1) continue;
