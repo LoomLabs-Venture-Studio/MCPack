@@ -442,7 +442,7 @@ export function expectedPlan(s: State, { book, roles }: Setup, who: Who, asked: 
   if (faults.size > 0) return [deny([...faults])];
 
   const capOf = (name: string) => book.planCaps[who.role]?.tools[name] ?? book.planCaps['*']!.tools[name];
-  // Approving a plan must never set no limit: a tool that needs one, without a cap, must say how many calls.
+  // A tool that needs a plan and has no cap must say how many calls: approving it would set no limit.
   if (names.some((name) => book.tools[name]!.needsPlan && capOf(name) === undefined && wants[name]?.max_calls === undefined)) return [deny(['plan.no_limit'])];
   const above = names.filter((name) => book.tools[name]!.needsPlan).flatMap((name) => {
     const cap = capOf(name);
