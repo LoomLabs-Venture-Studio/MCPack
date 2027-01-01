@@ -409,6 +409,8 @@ All but `idleTimeoutMs` and `handlerTimeoutMs` are fixed. **A tool without a `ha
 
 **The protocol version.** Over HTTP the client is created with `supportedProtocolVersions: ['2025-06-18', '2025-03-26']`. From 2025-11-25 on, a server may end a call's event stream on purpose and expect the client to fetch the answer with a GET, which MCPack never sends; every such call would be *unknown* though nothing failed. **Probed** on SDK 2.4.0 and 2.6.0: both offer 2025-06-18, and a server that closes its stream early at 2025-11-25 then answers on the call's own stream. **Limits:** a server that insists on a newer version is refused at startup, and one that closes the stream early anyway gives *unknown*.
 
+*(Amended 2026-12-31, approved.)* **2025-11-25 is accepted too,** because some servers answer only that version. The client is created with `['2025-06-18', '2025-03-26', '2025-11-25']`: it still offers 2025-06-18, so a server that knows an older version is sent the same bytes as before, and 2026-07-28 and every unknown version are refused as before. The login test (§5.3), `mcpack manifest pins --url` (§7.1) and every later session (§3.6) follow the same rule. Each session has its own version, and its requests name it. A later session may answer another of the three than the first did: it is used if its tools are the same, since no rule of this contract depends on the version. **The limit:** a server at 2025-11-25 that ends a call's stream early makes that call *unknown* as soon as the stream ends. No GET and no second POST follows, and a held call that was approved becomes a dead letter. If it does that to `tools/list`, the start is refused. **Tested** on SDK 2.4.0 and 2.6.0.
+
 ### 2.7 Startup refusals **[DOCUMENTED]**
 
 `<code>` is Node's error code, matched against `^[A-Z][A-Z0-9_]{0,63}$`, else `error`. None of these texts has the URL, a header or any of the server's words.
@@ -420,7 +422,7 @@ All but `idleTimeoutMs` and `handlerTimeoutMs` are fixed. **A tool without a `ha
 | 401 or 403 | `MCPack: upstream "<id>" refused MCPack's credential (HTTP <status>).` or, without `secretHeaders`, `MCPack: upstream "<id>" needs a credential (HTTP <status>): name it in secretHeaders.` |
 | 3xx | `MCPack: upstream "<id>" answered with a redirect (HTTP <status>); MCPack doesn't follow redirects. Put the server's final address in config.upstreams[0].url.` |
 | Another failure before the handshake is complete | `MCPack: upstream "<id>" did not complete the MCP initialize handshake (<HTTP <status> or no usable answer>).` |
-| No common protocol version | `MCPack: upstream "<id>" speaks none of the MCP versions MCPack uses over HTTP (2025-06-18, 2025-03-26).` |
+| No common protocol version | `MCPack: upstream "<id>" speaks none of the MCP versions MCPack uses over HTTP (2025-06-18, 2025-03-26, 2025-11-25).` *(Amended 2026-12-31, approved: 2025-11-25 added.)* |
 | A bad session ID (§3.6) | `MCPack: upstream "<id>" gave a session ID that isn't 1 to 1,024 visible ASCII characters.` |
 | A failed page of `tools/list`, the first included | `MCPack: upstream "<id>": tools/list page <n> failed (<HTTP <status>, JSON-RPC error <code>, or no usable answer>).` |
 | A repeated cursor | `MCPack: upstream "<id>": tools/list repeats a page cursor, so its list can't be read to the end.` |
@@ -625,7 +627,7 @@ Calls still running on the old session finish there. A server without session ID
 | `sent` is false | It ends, its socket is destroyed, and nothing is sent, neither the call nor the notice |
 | `sent` is true | One `notifications/cancelled` POST on the same session, at most 2 s in total. Then the call's own connection is destroyed. A late answer is dropped, as today |
 
-**Probed** through `Client.callTool({ signal })` on both SDK versions, while connecting and after sending.
+**Probed** through `Client.callTool({ signal })` on both SDK versions, while connecting and after sending. *(2026-12-31, approved: the same at 2025-11-25, tested on SDK 2.4.0 and 2.6.0 for a cancellation, a handler timeout and the SDK's own timeout.)*
 
 **`handle.destroy()`**: runs are awaited first, as today. The backend's `close` then, in one step, marks itself closed, abandons an attempt in progress and destroys every open connection of every session. It then sends one `DELETE` for the current session, waits at most 2 s and ignores the answer. That is less than stdio's 4 s, so the bounds in `docs/contracts.md` §15.1 still hold.
 
@@ -1070,7 +1072,7 @@ Two servers, both over `node:https` on `127.0.0.1` with a port the system picks:
 | **HU-L1** | 6 | §2.7's texts for a failed first page and later page, a repeated cursor, equal and conflicting duplicates, the list bounds, the 30 s limit, a version refused, a credential in a tool's description |
 | **HU-F1** | 6 | Each row of §5.4's table: the fingerprint, and with PR 4a whether holds end. A second real copy with another URL is refused. The stdio route's fingerprint is unchanged, against a stored value |
 | **HU-M1** | 6 | `_meta` and progress over HTTP: 21A's cases, run against the HTTPS server |
-| **HU-V1** | 6 | The client offers 2025-06-18, and a server built on the SDK that closes its stream early still answers on it |
+| **HU-V1** | 6 | The client offers 2025-06-18, and a server built on the SDK that closes its stream early still answers on it. *(Amended 2026-12-31, approved.)* A server that answers 2025-11-25 is used, and each later request names that version; if it ends a call's stream early, the call is *unknown* at once, with one `tools/call` and no GET |
 | **HU-S1** | 7 | A 404 and a 400 on an open session: that call isn't repeated. The next call opens one session, and 20 calls that arrive together share it. A second 400 within a minute opens none |
 | **HU-S2** | 7 | Changed tools on the new session: every call is refused as *not sent* until a restart. A complete empty list is a change; a failed first page isn't, and its session gets one `DELETE` |
 | **HU-S3** | 7 | `destroy()` with open calls on two sessions and an attempt in progress: one `DELETE`, nothing installed afterwards, within the bound |
