@@ -17,6 +17,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { PlanRequest } from '../engine/risk-engine.js';
 import type { ToolDefinition } from '../types.js';
+import { deepFreezeOwnKeys as deepFreeze } from '../plain.js';
 
 /** Most tools one plan may name (ADR-003 §3). */
 export const MAX_PLAN_TOOLS = 10;
@@ -31,15 +32,6 @@ export const PLAN_DENIED_TEXT = 'Plan denied.';
 /** The fixed text of a held plan. */
 export const PLAN_HELD_TEXT =
   'This plan is waiting for approval. Calls that pass this plan_handle are refused until a person approves it.';
-
-/** Freeze `value` and every object inside it. */
-function deepFreeze<T extends object>(value: T): T {
-  for (const key of Reflect.ownKeys(value)) {
-    const child: unknown = (value as Record<PropertyKey, unknown>)[key];
-    if (typeof child === 'object' && child !== null) deepFreeze(child);
-  }
-  return Object.freeze(value);
-}
 
 /**
  * The `declare_intent` definition. Frozen.

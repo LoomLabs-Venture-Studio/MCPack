@@ -63,6 +63,7 @@ import type { ApproverClient } from './client.js';
 import { currentEnvironment, defaultApproverSocketPath, POSIX_ONLY_MESSAGE, readPrivateTokenFile } from './listener.js';
 import type { ListenerEnvironment } from './listener.js';
 import { journalSocketFor } from './socket-lookup.js';
+import { own } from '../plain.js';
 
 // Its own module since 20-11b (the client uses it too); exported here as before.
 export { journalSocketFor };
@@ -222,9 +223,6 @@ type Json = Readonly<Record<string, unknown>>;
 /** A JSON object, or an empty one: the API's answers are read, never trusted for shape. */
 const record = (value: unknown): Json =>
   typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Json) : {};
-
-/** An own property only, so a key the API sends can't reach `Object.prototype`. */
-const own = (object: Json, key: string): unknown => (Object.hasOwn(object, key) ? object[key] : undefined);
 
 const list = (value: unknown): readonly unknown[] => (Array.isArray(value) ? value : []);
 

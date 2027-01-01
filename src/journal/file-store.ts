@@ -188,6 +188,7 @@ import { createWriteLock } from './wait.js';
 import type { WriteLock } from './wait.js';
 import { frameBound, JournalWriter } from './writer.js';
 import type { EntryFailure, WriterEntry, WrittenAt } from './writer.js';
+import { deepFreezeUnfrozen as deepFreeze, isObject, errorCode } from '../plain.js';
 
 /** The journal file in the journal directory (§1). @since v2.0 (Phase 19) */
 export const JOURNAL_FILE = 'journal';
@@ -732,14 +733,6 @@ function mcpackVersion(): string {
   return packageVersion;
 }
 
-function deepFreeze<T>(value: T): T {
-  if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
-    Object.freeze(value);
-    for (const inner of Object.values(value)) deepFreeze(inner);
-  }
-  return value;
-}
-
 /** The JSON form of a value, or undefined when it has none. */
 function toJson(value: unknown): string | undefined {
   try {
@@ -761,14 +754,6 @@ function metaTooLarge(record: Readonly<Record<string, unknown>>): boolean {
 /** A record's size as the record limit measures it: the UTF-8 of `JSON.stringify([key, value])`. */
 function recordBytes(key: string, json: string): number {
   return Buffer.byteLength(JSON.stringify(key), 'utf8') + Buffer.byteLength(json, 'utf8') + 3;
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function errorCode(err: unknown): unknown {
-  return (err as { code?: unknown } | null)?.code;
 }
 
 function seqOf(record: JournalRecord): number {
@@ -930,8 +915,6 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   /** The current file's records up to its snapshot's end, collected while opening when the checkpoint store's latest predates it. */
   let collecting: { records: JournalRecord[]; through: number | null } | null = null;
   const alarmGaps: { fromSeq: number; throughSeq: number }[] = [];
-  /** The kept file read for the drain (`readAfter` below the current file): its descriptor, inode and batches. */
-  let keptReader: { fd: number; ino: number; batches: BatchLocation[]; lastSeq: number } | null = null;
   const compactions = { count: 0, lastAt: null as number | null };
   /** The current file's last seq known to be on disk, whether the file's name is, and the last seq each writer wrote in it. */
   let flushedSeq = 0;
@@ -1560,7 +1543,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     flushedSeq = 0;
     nameFlushed = false;
     lastBy.clear();
-    closeKeptReader();
+    forgetKeptIndex();
   };
 
   /**
@@ -2165,7 +2148,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   /** The kept file's batches (`readAfter` below the current file: the drain), indexed once for the files they were judged by. */
   let keptIndex: { readonly judged: string; readonly batches: readonly BatchLocation[] } | null = null;
-  const closeKeptReader = (): void => {
+  const forgetKeptIndex = (): void => {
     keptIndex = null;
   };
 
@@ -2350,7 +2333,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       flushedSeq = headSeq;
       nameFlushed = true;
       lastBy.clear();
-      closeKeptReader();
+      forgetKeptIndex();
       // Queued batches that read what the snapshot dropped fail and retry, as after another copy's write.
       if (dropped.size > 0) revalidate(dropped);
       compactions.count += 1;
@@ -2658,7 +2641,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         if (current?.restatementSeq !== expectedRestatementSeq || current.kept !== null) return false;
         const standing = await keptStanding();
         if (standing !== 'settled' && standing !== 'in_journal') return false;
-        closeKeptReader();
+        forgetKeptIndex();
         return removeDurably(keptPath);
       });
       return removed === true;

@@ -27,6 +27,7 @@
  */
 import { dirname, resolve } from 'node:path';
 import type { FileOps } from './fileops.js';
+import { errorCode } from '../plain.js';
 
 /**
  * `f_type` values from `linux/magic.h`, and Docker Desktop's `fakeowner`.
@@ -105,10 +106,6 @@ export interface FsCheckResult {
   readonly type: number | null;
   /** The warning logged (overlayfs), or `null`. */
   readonly warning: string | null;
-}
-
-function errorCode(err: unknown): unknown {
-  return (err as { code?: unknown } | null)?.code;
 }
 
 /**

@@ -75,7 +75,7 @@ import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { newDecisionId } from '../pipeline/refusals.js';
 import { decisionUnavailable, rejectionConflict } from '../evidence/buffer.js';
 import { buildCallerEvidence, buildHoldEvent, takesEvidence, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
-import type { ApprovalEvidence, CommitBatch, EvidenceRecord, HoldEvent, HoldStatus, ReadOptions, StateStore } from '../state/store.js';
+import type { ApprovalEvidence, CommitBatch, EvidenceRecord, HoldEvent, HoldStatus, ReadOptions } from '../state/store.js';
 import type { Quotas } from '../pipeline/reserve.js';
 import type { NormalisedRulebook } from '../rulebook/types.js';
 import { callerStatusFor } from './caller-status.js';

@@ -11,7 +11,7 @@
  *
  * @since v2.0 (Phase 21)
  */
-import { keyLabel, ownKeysOnce, readOnce } from '../backend.js';
+import { keyLabel, ownKeysOnce, readOnce } from '../config-read.js';
 import { fileKeyProviderPath } from '../keys/file-provider.js';
 
 /**

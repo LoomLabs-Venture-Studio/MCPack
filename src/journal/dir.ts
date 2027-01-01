@@ -22,6 +22,7 @@
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { OpenMode } from 'node:fs';
 import type { FileOps } from './fileops.js';
+import { errorCode } from '../plain.js';
 
 /**
  * The journal directory's subdirectories (19-FORMAT-DRAFT §1). `evidence` and
@@ -65,10 +66,6 @@ export interface JournalDirOptions {
  */
 export const NATIVE_WINDOWS_REFUSAL =
   "MCPack: the durable journal isn't available on native Windows in 2.0. Run the server inside WSL; see docs/journal.md.";
-
-function errorCode(err: unknown): unknown {
-  return (err as { code?: unknown } | null)?.code;
-}
 
 function currentUid(options: JournalDirOptions): number {
   if (options.uid !== undefined) return options.uid;

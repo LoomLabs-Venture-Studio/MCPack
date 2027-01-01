@@ -99,11 +99,8 @@ import { targetOfCall, pointerTokens } from '../rulebook/target.js';
 import { buildCallerEvidence, buildHoldEvent, commitDenied, committedBytesOf, fitRecord, recordBytesOf, toolRefOf, withRecords } from '../state/records.js';
 import type { FitResult } from '../state/records.js';
 import type { ApprovalEvidence, MetaEvidence } from '../contracts.js';
-import type { CallerEvidenceRecord, EvidenceRecord, Facts, HoldEvent, StateStore } from '../state/store.js';
-import { CARRIED_KEY } from '../journal/chain.js';
-import { retiredRing } from '../keys/provider.js';
+import type { CallerEvidenceRecord, EvidenceRecord, HoldEvent } from '../state/store.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
-import { carriedIds } from '../journal/compaction.js';
 import {
   callerKeysOf,
   contentHashOf,
@@ -666,8 +663,7 @@ export function createHoldAdmission(
   return async (call, decision, runs) => {
     const checked = check(call, decision, runs);
     if (checked.refused === true) return deny(call, checked.rule, checked.facts, checked.also);
-    const { rule, ran, approverRole, alsoApprovedBy, facts, ring, planId, contentHash, fittedHeld, guardRole } = checked;
-    const request = { tool: call.tool, args: call.args };
+    const { ran, approverRole, alsoApprovedBy, facts, ring, planId, contentHash, fittedHeld, guardRole } = checked;
     const now = call.now;
     const planExpiresAt = call.plan?.expiresAt ?? null;
     const expiresAt = planExpiresAt === null ? now + ttl : Math.min(now + ttl, planExpiresAt);

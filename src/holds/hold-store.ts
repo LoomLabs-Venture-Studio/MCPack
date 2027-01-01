@@ -77,26 +77,23 @@ import type { WindowRecord } from '../pipeline/rolling.js';
 import { writeAtReset } from '../session/over-time.js';
 import type { Change, ResetGuard } from '../session/over-time.js';
 import type { ClockLowering } from '../session/record.js';
+import { callerKeysOf, requestKeyOf, utf8 } from './stored-keys.js';
+import type { CallerKeys } from './stored-keys.js';
+
+export { callerKeysOf, requestKeyOf };
+export type { CallerKeys };
 
 const CONTENT_LABEL = 'mcpack-hold-content-v1';
 const DEDUPE_LABEL = 'mcpack-hold-dedupe-v1';
-const CALLER_LABEL = 'mcpack-caller-key-v1';
 
 /** Result retention after a hold is final (ADR-003 §5.5). */
 export const RESULT_RETENTION_MS = 24 * 3600 * 1000;
 /** Tombstone margin after the plan's expiry (ADR-003 §5.5). */
 export const TOMBSTONE_MARGIN_MS = 24 * 3600 * 1000;
 
-const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
-
 /** Mint a hold ID: the prefix plus 192 random bits in base64url. */
 export function mintHoldId(): string {
   return `${HOLD_ID_PREFIX}${randomBytes(24).toString('base64url')}`;
-}
-
-/** The store key of a hold's sealed request. */
-export function requestKeyOf(holdKey: string): string {
-  return `hold-request/${holdKey.slice('hold/'.length)}`;
 }
 
 /**
@@ -168,53 +165,6 @@ export function matchesContentHash(ring: LoadedKeyRing, tool: string, canonicalA
 /** The dedupe index key: principal, plan and content hash (ADR-003 §5.1). */
 export function dedupeKeyOf(ring: LoadedKeyRing, quotaKey: string, planId: string | null, contentHash: string): string {
   return `hold-dedupe/${keyedDigest(ring, DEDUPE_LABEL, utf8(JSON.stringify([quotaKey, planId, contentHash])))}`;
-}
-
-/**
- * Keyed digests of a principal's identifiers (ADR-004 `Hold.callerKeys`), so
- * rule AR's self-approval check (ADR-003 §5.2 rule 4) works after the sealed
- * request is deleted. Each side of the comparison is built the same way: the
- * hold stores the caller's at creation; the check computes the approver's.
- *
- * - `person`: the person key (`userKey`);
- * - `subject`: the token's own issuer and `sub`;
- * - `issuer`: the token's issuer alone, to tell whether two tokens' issuers
- *   differ (the ambiguity rule, QA M6);
- * - `client`: the OAuth client ID, when there is one;
- * - `alone`: the subject alone of every member (its own `sub` and each hop's
- *   subject), which an issuer-less hop on the other side is compared with;
- * - `hops`: each delegation hop as issuer and subject (an issuer-less hop
- *   under the token's issuer), plus `subjectOnly` for an issuer-less hop.
- *
- * @since v2.0 (Phase 18)
- */
-export interface CallerKeys {
-  readonly person: KeyedDigest;
-  readonly subject: KeyedDigest;
-  readonly issuer: KeyedDigest;
-  readonly client?: KeyedDigest;
-  readonly alone: readonly KeyedDigest[];
-  readonly hops: readonly { readonly hop: KeyedDigest; readonly subjectOnly?: KeyedDigest }[];
-}
-
-/**
- * The {@link CallerKeys} of a principal, under the content key.
- *
- * @since v2.0 (Phase 18)
- */
-export function callerKeysOf(ring: LoadedKeyRing, principal: Principal): CallerKeys {
-  const k = (value: unknown): KeyedDigest => keyedDigest(ring, CALLER_LABEL, utf8(JSON.stringify(value)));
-  return {
-    person: k(['person', principal.userKey]),
-    subject: k(['subject', principal.issuer, principal.subject]),
-    issuer: k(['issuer', principal.issuer]),
-    ...(principal.clientId === undefined ? {} : { client: k(['client', principal.clientId]) }),
-    alone: [principal.subject, ...principal.delegation.map((hop) => hop.subject)].map((subject) => k(['hop', subject])),
-    hops: principal.delegation.map((hop) => ({
-      hop: k(['subject', hop.issuer ?? principal.issuer, hop.subject]),
-      ...(hop.issuer === undefined ? { subjectOnly: k(['hop', hop.subject]) } : {}),
-    })),
-  };
 }
 
 /**

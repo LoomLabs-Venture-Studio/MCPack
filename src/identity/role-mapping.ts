@@ -16,6 +16,7 @@ import { fieldPath, hasLoneSurrogate } from '../canonical.js';
 import type { RoleMapping } from '../contracts.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
 import type { RoleConfig } from '../types.js';
+import { isNonArrayObject as isObject, own } from '../plain.js';
 
 // ─── Public API ───
 
@@ -114,14 +115,6 @@ interface FrozenRule {
 }
 
 const placeNobody: RoleMapping = () => undefined;
-
-function isObject(value: unknown): value is object {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function own(source: object, key: string): unknown {
-  return Object.hasOwn(source, key) ? (source as Record<string, unknown>)[key] : undefined;
-}
 
 /** A configured role: an own role name that is not an Object.prototype member. */
 function isConfiguredRole(roles: object, name: string): boolean {

@@ -139,6 +139,7 @@ import {
 import type { JournalRecord, WriterRecord } from './format.js';
 import { inspectJournal } from './recover.js';
 import { frameBound } from './writer.js';
+import { isObject } from '../plain.js';
 
 // ─── Names and timings (§1, §6.1; [DOCUMENTED]) ─────────────────────────────────
 
@@ -264,10 +265,6 @@ export interface RetiredRecord {
   readonly v: 0;
   readonly content: readonly string[];
   readonly principal: readonly string[];
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;

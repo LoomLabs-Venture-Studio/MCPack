@@ -138,7 +138,6 @@ import type { HashSetting, RecoveryReport } from './state/store.js';
 import type {
   ApproverListenerOptions,
   HttpListenerOptions,
-  JournalConfig,
   MCPackApproverListener,
   MCPackConfig,
   MCPackHandle,
@@ -149,6 +148,7 @@ import type {
   StdioServeOptions,
   ToolDefinition,
 } from './types.js';
+import { own } from './plain.js';
 
 // ─── Contracts ──────────────────────────────────────────────────────────────────
 
@@ -589,10 +589,6 @@ const HTTP_LISTENER_KEYS: readonly string[] = [
   'requestTimeoutMs',
   'headersTimeoutMs',
 ];
-
-function own(source: object, key: string): unknown {
-  return Object.hasOwn(source, key) ? (source as Record<string, unknown>)[key] : undefined;
-}
 
 /** An options object (or undefined) with only `keys`; anything else is refused. */
 function readOptions(value: unknown, keys: readonly string[], label: string): Readonly<Record<string, unknown>> {
@@ -2060,9 +2056,6 @@ function givenSocketPath(opts: unknown): string | undefined {
   const value = typeof opts === 'object' && opts !== null && Object.hasOwn(opts, 'socketPath') ? (opts as { socketPath?: unknown }).socketPath : undefined;
   return typeof value === 'string' && value !== '' && isAbsolute(value) ? value : undefined;
 }
-
-/** Each assembled gate's enforce-check seam, for the approver socket's directory (21A-12b; tests). */
-const ENFORCE_IOS = new WeakMap<Gate, EnforceIo | undefined>();
 
 /** Each assembled gate's evidence seams (19-09; tests). */
 const EVIDENCE_IO = new WeakMap<Gate, EvidenceIo>();

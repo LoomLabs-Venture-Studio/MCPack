@@ -23,6 +23,7 @@ import {
   minMaxNormalize,
   combineHybrid,
 } from './hybrid-scoring.js';
+import { deepFreezeOwnKeys as deepFreeze } from './plain.js';
 
 // ─── search_tools arguments ─────────────────────────────────────────────────
 
@@ -96,16 +97,6 @@ function jsonResult(response: SearchToolResponse): ToolCallResult {
 function clampLimit(value: unknown, maxResults: number): number {
   const requested = typeof value === 'number' && !Number.isNaN(value) ? Math.floor(value) : DEFAULT_LIMIT;
   return Math.min(Math.max(requested, 1), maxResults);
-}
-
-/** Freeze `value` and every object inside it. */
-function deepFreeze<T extends object>(value: T): T {
-  for (const key of Reflect.ownKeys(value)) {
-    const child: unknown = (value as Record<PropertyKey, unknown>)[key];
-    if (typeof child === 'object' && child !== null) deepFreeze(child);
-  }
-  Object.freeze(value);
-  return value;
 }
 
 /** Run `next` on a value now, or once it resolves. Keeps the no-vectors path synchronous. */
@@ -328,6 +319,8 @@ export class MCPackEngine {
         console.warn(`MCPack: semantic index build failed: ${message}`);
       });
     }
+    // Nothing here waits for the build; tests do. This read keeps `noUnusedLocals` quiet about the field.
+    void this.indexBuildPromise;
   }
 
   /**

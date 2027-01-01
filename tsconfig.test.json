@@ -4,6 +4,9 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": true,
+    // On for src/ (tsconfig.json) only: tests and examples still have unused names.
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
     "rootDir": ".",
     // The examples import the package by its own name (D-20-08). Typecheck them
     // against src/, so this passes on a clean checkout before npm run build (CI's
