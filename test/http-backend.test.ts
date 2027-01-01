@@ -298,6 +298,7 @@ describe('HU-L1: the startup refusals (§2.7)', () => {
     ['a 401 on a page', { 'tools/list': status(401) }, page(1, 'HTTP 401')],
     ['a failed later page', { 'tools/list': pages((at) => (at === 0 ? { tools: [tool('a')], nextCursor: '1' } : rpcError(-32000))) }, page(2, 'JSON-RPC error -32000')],
     ['a later page lost', { 'tools/list': pages((at) => (at === 0 ? { tools: [tool('a')], nextCursor: '1' } : ({ tcp }) => void tcp.destroy())) }, page(2, 'no usable answer')],
+    ['a page whose stream ends early', { 'tools/list': ({ response }) => void response.setHeader('Content-Type', 'text/event-stream').end('id: 1\ndata:\n\n') }, page(1, 'no usable answer')],
     ['a repeated cursor', { 'tools/list': pages(() => ({ tools: [tool('a')], nextCursor: '1' })) }, `${U}: tools/list repeats a page cursor, so its list can't be read to the end.`],
     ['two definitions on one page', { 'tools/list': listOf(tool('a'), tool('a', { description: 'other' })) }, CONFLICT],
     ['two definitions on two pages', { 'tools/list': pages((at) => (at === 0 ? { tools: [tool('a')], nextCursor: '1' } : { tools: [tool('a', { description: 'other' })] })) }, CONFLICT],
