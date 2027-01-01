@@ -188,7 +188,7 @@ describe('WT plans: what enforce would have held or denied is approved with woul
 
   it('row 5: a tool with no cap (plan.no_cap) and a measured tool whose cap has no measure (plan.no_measure_cap): wouldBe hold plan_caps', async () => {
     const f = fixture();
-    expect(body(await f.declare({ goal: 'g', tools: ['push_branch'], targets: { push_branch: [['app', 'main']] } })).status).toBe('approved');
+    expect(body(await f.declare({ goal: 'g', tools: ['push_branch'], limits: { push_branch: { max_calls: 1 } }, targets: { push_branch: [['app', 'main']] } })).status).toBe('approved');
     expect(body(await f.declare({ goal: 'g', tools: ['audit_log'] })).status).toBe('approved');
     const records = await f.planRecords();
     expect(records.map((r) => [r.rulesFired, r.wouldBe])).toEqual([
@@ -300,6 +300,89 @@ describe('WT plans: what enforce would have held or denied is approved with woul
     expect(body(await f.declareIn(f.enforcePlans, { goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_measure: 101 } } })).status).toBe('held');
     expect((await f.scan<PlanHoldRecord>('hold/')).length).toBe(1);
     expect((await f.scan<PlanRecord>('plan/'))[0]![1].watch).toBeUndefined();
+  });
+});
+
+describe('plan.no_limit: a plan with no number of calls where no cap gives one', () => {
+  // `delete_rows` (measured) has no cap here; `audit_log` keeps a cap without a measure.
+  const NO_CAP: Rulebook = { ...RULEBOOK, planCaps: { '*': { tools: { audit_log: { calls: 3 } }, maxExpiresInSeconds: 3600 } } };
+  const NONE = { goal: 'g', tools: ['delete_rows'] };
+
+  it.each([
+    ['no limits', NONE],
+    ['only max_measure', { ...NONE, limits: { delete_rows: { max_measure: 5 } } }],
+    ['a number for another tool only', { goal: 'g', tools: ['audit_log', 'delete_rows'], limits: { audit_log: { max_calls: 1 } } }],
+  ])('enforce, %s: Plan denied and nothing more; no hold, no engine, a rate token taken, the above-cap allowance unused', async (_name, args) => {
+    const engine = planEngine(() => ({ outcome: 'allow' }));
+    const f = fixture({ rulebook: NO_CAP, engine });
+    const refused = await f.declareIn(f.enforcePlans, args);
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toMatch(/^Plan denied\. \(decision dec_[0-9]{22}\)$/);
+    expect(await f.scan('plan/')).toEqual([]);
+    expect(await f.scan('hold/')).toEqual([]);
+    expect(await f.scan('hold-request/')).toEqual([]);
+    expect(engine.seen).toEqual([]);
+    const [record] = await f.planRecords();
+    expect(record).toMatchObject({ outcome: 'deny', rulesFired: ['plan.no_limit'] });
+    expect(record!.wouldBe).toBeUndefined();
+    const [[, user]] = await f.scan<UserAdmission>(USER_ADMISSION_PREFIX);
+    expect(user.rate!.tokens).toBeLessThan(20);
+    expect(user.aboveCap).toEqual([]);
+    expect(user.holds).toEqual([]);
+  });
+
+  it('is judged after every tool: a rule that refuses inside the loop decides first, in both modes', async () => {
+    for (const mode of ['enforce', 'watch'] as const) {
+      const f = fixture({ rulebook: NO_CAP });
+      const plans = mode === 'enforce' ? f.enforcePlans : f.watchPlans;
+      expect(denied(await f.declareIn(plans, { goal: 'g', tools: ['delete_rows', 'wipe'] }))).toBe(true);
+      expect((await f.planRecords())[0]).toMatchObject({ rulesFired: ['plan.tool_forbidden'] });
+    }
+    const f = fixture({ rulebook: NO_CAP });
+    expect(denied(await f.declareIn(f.enforcePlans, { goal: 'g', tools: ['delete_rows', 'push_branch'] }))).toBe(true);
+    expect((await f.planRecords())[0]).toMatchObject({ rulesFired: ['plan.sensitive_without_targets'] });
+  });
+
+  it('watch: approved with wouldBe deny plan_caps, and the engine is not asked', async () => {
+    const engine = planEngine(() => ({ outcome: 'deny' }));
+    const f = fixture({ rulebook: NO_CAP, engine });
+    expect(body(await f.declare(NONE)).status).toBe('approved');
+    expect((await f.planRecords())[0]).toMatchObject({ outcome: 'allow', rulesFired: ['plan.no_limit'], wouldBe: { outcome: 'deny', stage: 'plan_caps' } });
+    expect((await f.scan<PlanRecord>('plan/'))[0]![1].watch).toEqual({ wouldBe: 'deny' });
+    expect(engine.seen).toEqual([]);
+    expect(await f.scan('hold/')).toEqual([]);
+  });
+
+  it('watch: sensitive targets (row 4) come first', async () => {
+    const f = fixture({ rulebook: NO_CAP });
+    expect(body(await f.declare({ goal: 'g', tools: ['delete_rows', 'push_branch'], limits: { push_branch: { max_calls: 1 } } })).status).toBe('approved');
+    expect((await f.planRecords())[0]).toMatchObject({ rulesFired: ['plan.sensitive_without_targets'], wouldBe: { outcome: 'deny', stage: 'plan_targets' } });
+  });
+
+  it('max_calls and no cap is held under plan.no_cap, max_measure or not', async () => {
+    const f = fixture({ rulebook: NO_CAP });
+    const reply = body(await f.declareIn(f.enforcePlans, { ...NONE, limits: { delete_rows: { max_calls: 2 } } }));
+    expect(reply.status).toBe('held');
+    expect((await f.planRecords())[0]).toMatchObject({ outcome: 'hold', rulesFired: ['plan.no_cap'] });
+  });
+
+  it('a cap and no max_calls takes the cap\'s number; a cap without a measure stays plan.no_measure_cap', async () => {
+    const f = fixture();
+    expect(body(await f.declareIn(f.enforcePlans, NONE)).status).toBe('approved');
+    expect((await f.scan<PlanRecord>('plan/'))[0]![1].limits).toEqual({ delete_rows: { calls: 5, measure: 100 } });
+    const g = fixture();
+    expect(body(await g.declareIn(g.enforcePlans, { goal: 'g', tools: ['audit_log'] })).status).toBe('held');
+    expect((await g.planRecords())[0]).toMatchObject({ rulesFired: ['plan.no_measure_cap'] });
+  });
+
+  it('a tool that needs no plan, and a deployment without a rulebook, need no number', async () => {
+    const f = fixture({ rulebook: NO_CAP });
+    expect(body(await f.declareIn(f.enforcePlans, { goal: 'g', tools: ['read_rows'] })).status).toBe('approved');
+    const plans = createPlanStore({
+      store: createMemoryStateStore(), contentKey: () => testRing(), rulebook: undefined, policyHash: 'sha384:none' as never,
+      isVisible: () => true, toolNames: new Set(NAMES), mode: 'enforce',
+    });
+    expect(body(await plans.declare({ decisionId: newDecisionId(), principal: ALICE, role: undefined, args: { goal: 'g', tools: ['delete_rows'] } })).status).toBe('approved');
   });
 });
 

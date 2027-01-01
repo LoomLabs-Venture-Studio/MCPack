@@ -50,7 +50,8 @@ export const DECLARE_INTENT_DEFINITION: ToolDefinition = deepFreeze({
   name: 'declare_intent',
   description:
     'Declare a plan before calling tools that need one. Give your goal, the tools you will use and, per tool, ' +
-    'your limits. Returns a plan_handle: pass it in the plan_handle argument of each call under the plan.',
+    'your limits. Returns a plan_handle: pass it in the plan_handle argument of each call under the plan. ' +
+    'Give max_calls for every tool: a plan without it may be denied.',
   inputSchema: {
     type: 'object',
     additionalProperties: false,

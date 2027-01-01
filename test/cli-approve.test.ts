@@ -1002,8 +1002,9 @@ describe('terminal safety: every string from the API is escaped before it is pri
       },
       plan: {
         id: 'p',
-        tools: ['issue_refund', `evil${ESC}[2J`, 'constructor', 7],
-        limits: { issue_refund: { calls: 20, measure: 1_000_000 } },
+        tools: ['issue_refund', `evil${ESC}[2J`, 'constructor', 7, 'unset'],
+        // 1,000,000,000 is what a plan holds where no limit was set.
+        limits: { issue_refund: { calls: 20, measure: 1_000_000 }, unset: { calls: 1_000_000_000, measure: 1_000_000_000 } },
         used: { issue_refund: { calls: 1, measure: 20_000 } },
         targets: { issue_refund: ['inv\u202e-42'] },
         expiresAt: 'soon\u0007',
@@ -1058,6 +1059,7 @@ describe('terminal safety: every string from the API is escaped before it is pri
         '    evil\\u{1b}[2J: calls undefined of undefined, measure undefined of undefined',
         '    constructor: calls undefined of undefined, measure undefined of undefined',
         '    7: calls undefined of undefined, measure undefined of undefined',
+        '    unset: calls undefined of no limit, measure undefined of no limit',
         "  agent's words:     refund \\u{1b}[8mhidden\\u{feff} (the agent's own, unchecked)",
         '  self-approval:     you asked for this call, so deciding it will be refused',
         '  decided:           approve by x\\u{1b} at 100000000000000000000',

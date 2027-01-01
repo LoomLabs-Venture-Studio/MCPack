@@ -602,6 +602,7 @@ type Draft =
       readonly rulesFired: readonly string[];
       /** Watch only: a sensitive tool was named without targets (enforce refuses at once). */
       readonly sensitiveMissing: boolean;
+      readonly noLimit: boolean;
     };
 
 /**
@@ -725,6 +726,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     // In watch the loop runs over every tool: a sensitive tool without targets is a would-be denial, not a way out, so a
     // later tool's refusing check still decides (contracts draft 2.3 row 3).
     let sensitiveMissing = false;
+    let noLimit = false;
     const limits: Record<string, Required<Limits>> = {};
     const requested: Record<string, RequestedLimits> = {};
     const targets: Record<string, readonly string[]> = {};
@@ -783,6 +785,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         measure: rule?.measure === undefined ? askedCalls : asked.max_measure !== undefined,
       });
       if (rule?.needsPlan !== true) continue;
+      // No cap for the role and no number of calls in the request: approving it would set no limit (plan.no_limit).
+      if (cap === undefined && !askedCalls) noLimit = true;
       // A measured tool whose cap has no measure has no limit to approve by rule: always held (ADR-003 §3).
       const noMeasureCap = rule.measure !== undefined && cap !== undefined && cap.measure === undefined;
       const above =
@@ -798,9 +802,11 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         if (!approvers.includes(approver)) approvers.push(approver);
       }
     }
+    // After the loop, so every rule that refuses inside it decides first. Watch goes on, and records it as would-be.
+    if (noLimit && !watching) return { ok: false, rule: 'plan.no_limit' };
     // A plan naming no tool that needs one gates nothing: its expiry is not
     // judged against a cap, so its answer is the same whatever the caps (D-18-41).
-    return { ok: true, limits, requested, targets, expiresAt: now + expiresIn * 1000, approvers, held, rulesFired: fired, sensitiveMissing };
+    return { ok: true, limits, requested, targets, expiresAt: now + expiresIn * 1000, approvers, held, rulesFired: fired, sensitiveMissing, noLimit };
   };
 
 
@@ -927,6 +933,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     // runs, a deny beats a hold, and an engine deny overrides the caps' hold (draft 2.3 rows 4 to 6).
     let would: { readonly outcome: 'deny' | 'hold'; readonly stage: 'plan_targets' | 'plan_caps' | 'plan_engine'; readonly rules: readonly string[] } | undefined;
     if (watching && planned.sensitiveMissing) would = { outcome: 'deny', stage: 'plan_targets', rules: ['plan.sensitive_without_targets'] };
+    if (watching && would === undefined && planned.noLimit) would = { outcome: 'deny', stage: 'plan_caps', rules: ['plan.no_limit'] };
 
     // The configured engine may deny or hold a plan; it never widens one.
     if (opts.riskEngine !== undefined && would === undefined) {

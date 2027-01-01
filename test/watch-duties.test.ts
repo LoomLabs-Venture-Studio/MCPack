@@ -290,7 +290,7 @@ describe('WD-2, WD-3: duties run as in enforce; holds an enforce generation left
     const enforce = await d.start('enforce', 1);
     const call = json(await enforce.call('gated', { big: true }));
     expect(call.status).toBe('held');
-    const plan = json(await enforce.call('declare_intent', { goal: 'a job', tools: ['big_job'] }));
+    const plan = json(await enforce.call('declare_intent', { goal: 'a job', tools: ['big_job'], limits: { big_job: { max_calls: 1 } } }));
     expect(plan.status).toBe('held');
     await enforce.assembled.handle.destroy();
     await enforce.assembled.journal?.close();
@@ -368,7 +368,7 @@ describe('WD-4: wouldDeny and wouldHold (draft 2.8, A-5, B-21A-14)', () => {
     // Refused in both modes: a role rule... here an unknown key, which the always-on checks refuse.
     await copy.call('ping', { __proto__: 1, constructor: { x: 1 } });
     // Plans: one enforce would hold, one it would deny (a sensitive target without targets), one it approves.
-    await copy.call('declare_intent', { goal: 'a job', tools: ['big_job'] });
+    await copy.call('declare_intent', { goal: 'a job', tools: ['big_job'], limits: { big_job: { max_calls: 1 } } });
     await copy.call('declare_intent', { goal: 'push', tools: ['push'] });
     await copy.call('declare_intent', { goal: 'refund', tools: ['refund'] });
   };

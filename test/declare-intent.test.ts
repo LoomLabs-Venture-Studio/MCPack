@@ -196,6 +196,7 @@ describe('declare_intent: the surface', () => {
       await client.close();
     }
     expect(JSON.stringify(DECLARE_INTENT_DEFINITION)).toContain("measure, in the tool's unit");
+    expect(DECLARE_INTENT_DEFINITION.description).toContain('Give max_calls for every tool: a plan without it may be denied.');
     expect(Object.isFrozen(DECLARE_INTENT_DEFINITION.inputSchema)).toBe(true);
   });
 
@@ -584,6 +585,7 @@ describe('DI-10: composite targets on the wire are string[]', () => {
     const request = {
       goal: 'push',
       tools: ['push_branch'],
+      limits: { push_branch: { max_calls: 1 } },
       targets: { push_branch: [[' repo-a ', 'main'], ['repo-b', 'release/1.0']] },
     };
     const reply = bodyOf(await declare(OPS, request));
