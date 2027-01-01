@@ -10,7 +10,7 @@
 import { hasLoneSurrogate } from './canonical.js';
 import { PERSISTED_LIMITS, RESERVED_TOOLS } from './contracts.js';
 import { hasInvisible, jsonForDisplay } from './display.js';
-import { isPrototypeMemberName } from './roles.js';
+import { isPrototypeMemberName } from './prototype-names.js';
 
 const q = (value: string): string => JSON.stringify(value);
 

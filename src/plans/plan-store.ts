@@ -42,7 +42,7 @@ import type { GateMode, Principal } from '../contracts.js';
 import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import type { SealedBlob } from '../crypto/seal.js';
-import { callerKeysOf, requestKeyOf } from '../holds/hold-store.js';
+import { callerKeysOf, requestKeyOf } from '../holds/stored-keys.js';
 import type { CallerKeys, HoldRefusal, RecordedDecision } from '../holds/hold-store.js';
 import { runEngine } from '../engine/risk-engine.js';
 import type { Limits, PlanContext, PlanRequest, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';

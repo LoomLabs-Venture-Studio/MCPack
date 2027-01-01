@@ -18,6 +18,9 @@ import { fullToolName, toolNameProblem } from './upstream-names.js';
 import type { BuildToolDefinition, ClientBackend, GateHandlerContext, ToolBackend, WrappableServer } from './backend-types.js';
 import type { ToolDefinition } from './types.js';
 import { deepFreezeOwnKeys as deepFreeze } from './plain.js';
+import { keyLabel, ownKeysOnce, readOnce } from './config-read.js';
+
+export { keyLabel, ownKeysOnce, readOnce };
 
 export type { BuildToolDefinition, ClientBackend, GateHandlerContext, ToolBackend, WrappableServer };
 
@@ -93,35 +96,6 @@ type Handler = BuildToolDefinition['handler'];
 export function assertConfigObject(config: unknown): asserts config is object {
   if (typeof config !== 'object' || config === null || Array.isArray(config)) {
     throw new Error(`MCPack: config must be an object, but it is ${describeValue(config)}.`);
-  }
-}
-
-/** A key that can follow a dot in a label: `config.tools`, else `config["a-b"]`. */
-const DOTTED_KEY = /^[A-Za-z_$][\w$]*$/;
-
-export function keyLabel(base: string, key: string): string {
-  return DOTTED_KEY.test(key) ? `${base}.${key}` : `${base}[${JSON.stringify(key)}]`;
-}
-
-/**
- * Read `source[key]` once. A getter or Proxy trap that throws becomes
- * `MCPack: <label> could not be read.`, never the raw error (QA W8-L5); the
- * raw error is kept as the `cause`.
- */
-export function readOnce(source: object, key: PropertyKey, label: string): unknown {
-  try {
-    return (source as Record<PropertyKey, unknown>)[key];
-  } catch (error: unknown) {
-    throw new Error(`MCPack: ${label} could not be read.`, { cause: error });
-  }
-}
-
-/** The own enumerable string keys of `source`; a Proxy trap that throws becomes `MCPack: <label> could not be read.` */
-export function ownKeysOnce(source: object, label: string): string[] {
-  try {
-    return Object.keys(source);
-  } catch (error: unknown) {
-    throw new Error(`MCPack: ${label} could not be read.`, { cause: error });
   }
 }
 
