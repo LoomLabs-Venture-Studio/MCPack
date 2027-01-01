@@ -9,7 +9,7 @@
  */
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { httpStatusOf, httpUpstreamFailure } from './backend.js';
-import type { ToolBackend } from './backend.js';
+import type { ToolBackend } from './backend-types.js';
 import type { UpstreamMonitor } from './http-monitor.js';
 import { UpstreamNotSentError } from './transport/upstream-http.js';
 import type { UpstreamHttpTransport } from './transport/upstream-http.js';

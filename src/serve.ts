@@ -11,7 +11,7 @@
 import type { Readable, Writable } from 'node:stream';
 import { serveStdio as sdkServeStdio } from '@modelcontextprotocol/server/stdio';
 import { readOnce, snapshotConfig } from './backend.js';
-import type { ToolBackend } from './backend.js';
+import type { ToolBackend } from './backend-types.js';
 import type { CallContext, GateMode, PlanContext, Principal, ResponseContext } from './contracts.js';
 import { PERSISTED_LIMITS } from './contracts.js';
 import { MCPackEngine } from './core.js';

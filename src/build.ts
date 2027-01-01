@@ -1,5 +1,5 @@
 import { createBuildBackend, snapshotToolDefinitions } from './backend.js';
-import type { BuildToolDefinition } from './backend.js';
+import type { BuildToolDefinition } from './backend-types.js';
 import {
   BUILD_CONFIG_KEYS,
   assemble,
