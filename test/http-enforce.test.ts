@@ -391,6 +391,21 @@ describe('HU-E2: the login test', () => {
     expect([there.messages('initialize').length, there.messages('DELETE').length]).toEqual([sent + 1, sessions]);
   });
 
+  it.each([
+    ['2025-11-25', '2025-11-25'],
+    // As before 2025-11-25 was taken.
+    ['2025-06-18', '2025-06-18'],
+    ['2025-03-26', '2025-06-18'],
+    ['2026-07-28', '2025-06-18'],
+  ])('a server that lets one in and answers %s: the same login request, and a DELETE that names %s', async (answered, named) => {
+    connectedTo(ELSEWHERE);
+    const upstream = await server({ none: (sent) => lets({ ...sent, answer: sent.answer.replace('2025-06-18', answered) }) });
+    expect(await call(await start(entry(upstream.url)))).toBe('done');
+    const [knock, end] = upstream.received;
+    expect((JSON.parse(knock!.body) as { params: unknown }).params).toMatchObject({ protocolVersion: '2025-06-18' });
+    expect([end!.body, end!.headers['mcp-session-id'], end!.headers['mcp-protocol-version']]).toEqual(['', SESSION, named]);
+  });
+
   /** A server that asks only for the right form, whatever the credential. */
   const takesAny = async (header: string, form: RegExp) => {
     const judge: Fault = (sent) => (form.test(String(upstream.received.at(-1)!.headers[header] ?? '')) ? lets : status(401))(sent);

@@ -164,6 +164,21 @@ describe('HU-P1: the pins of a remote server', () => {
     });
   });
 
+  it.each(['2025-06-18', '2025-03-26', '2025-11-25'])('takes a server that answers %s, and names that version in every later request', async (version) => {
+    const initialize: Fault = ({ response, answer: text }) => void response.setHeader('Mcp-Session-Id', 'session-0123456789').end(text.replace('2025-06-18', version));
+    const upstream = await server({ initialize, 'tools/list': listOf(tool('a')) });
+    expect(await pins(upstream.url)).toMatchObject({ code: MCPACK_EXIT.ok, stderr: '' });
+    expect(upstream.messages('initialize').map(({ params }) => params?.protocolVersion)).toEqual(['2025-06-18']);
+    expect(upstream.received.map(({ headers }) => headers['mcp-protocol-version'])).toEqual([undefined, version, version, version]);
+  });
+
+  it('refuses a server that answers another version', async () => {
+    const upstream = await server({ initialize: ({ response, answer: text }) => void response.end(text.replace('2025-06-18', '2026-07-28')) });
+    const { code, stdout, stderr } = await pins(upstream.url);
+    expect([code, stdout]).toEqual([MCPACK_EXIT.io, '']);
+    expect(stderr).toContain('upstream "remote" speaks none of the MCP versions MCPack uses over HTTP (2025-06-18, 2025-03-26, 2025-11-25).');
+  });
+
   it('prints an empty array for a server without tools, as the stdio form does', async () => {
     const upstream = await server({ 'tools/list': listOf() });
     expect(await pins(upstream.url)).toEqual({ code: 0, stdout: '[]\n', stderr: '' });

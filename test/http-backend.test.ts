@@ -22,7 +22,7 @@ import { keyedDigest } from '../src/crypto/digest.js';
 import { HTTP_LIST_MAX_TOOLS, HTTP_PROTOCOL_VERSIONS, createHttpBackend } from '../src/http-backend.js';
 import { readHttpUpstreamFiles } from '../src/http-upstream.js';
 import type { HttpUpstream } from '../src/http-upstream.js';
-import { manifestToolEntry, loadManifest } from '../src/manifest/manifest.js';
+import { loadManifest, manifestToolEntry, manifestToolPins } from '../src/manifest/manifest.js';
 import { configFingerprint, fingerprintInput, upstreamBinding } from '../src/manifest/fingerprint.js';
 import { PROXY_PEER_MISSING, readUpstreams, startProxy } from '../src/proxy.js';
 import { PROXY_CONFIG_KEYS, servingSurface, startAssembled } from '../src/serve.js';
@@ -279,11 +279,11 @@ describe('HU-L1: the startup refusals (§2.7)', () => {
     ['a JSON-RPC error', { initialize: rpcError(-32603) }, handshake('no usable answer')],
     ['a result that is no initialize result', { initialize: answers({}) }, handshake('no usable answer')],
     ['a refused notification', { 'notifications/initialized': status(500) }, handshake('HTTP 500')],
-    [
-      'another protocol version',
-      { initialize: answers({ protocolVersion: '2025-11-25', capabilities: {}, serverInfo: { name: 's', version: '1' } }) },
-      `${U} speaks none of the MCP versions MCPack uses over HTTP (2025-06-18, 2025-03-26).`,
-    ],
+    ...['2026-07-28', '2025-11-26', '2024-11-05'].map((protocolVersion): [string, Faults, string] => [
+      `the protocol version ${protocolVersion}`,
+      { initialize: answers({ protocolVersion, capabilities: {}, serverInfo: { name: 's', version: '1' } }) },
+      `${U} speaks none of the MCP versions MCPack uses over HTTP (2025-06-18, 2025-03-26, 2025-11-25).`,
+    ]),
     [
       'a bad session ID',
       { initialize: ({ response, answer }) => void response.setHeader('Mcp-Session-Id', 'MARKER session').end(answer) },
@@ -463,9 +463,15 @@ describe('HU-L1: the startup refusals (§2.7)', () => {
 // ─── HU-V1 ─────────────────────────────────────────────────────────────────────
 
 describe('HU-V1: the protocol versions', () => {
-  it('the client offers 2025-06-18, and a server built on the SDK that closes its stream early still answers on it', async () => {
-    expect(HTTP_PROTOCOL_VERSIONS).toEqual(['2025-06-18', '2025-03-26']);
-    const mcp = new Server({ name: 'early', version: '1' }, { capabilities: { tools: {} } });
+  const UNKNOWN = (name: string): string => `Tool "remote.${name}" failed: no answer from the tool server; the call may have run.`;
+
+  it.each<[string, { supportedProtocolVersions?: string[] }, string]>([
+    ['still answers on it', {}, 'late'],
+    // It checks the version that each request names, and sends an event with an ID and empty data first.
+    ['and speaks only 2025-11-25 makes the call unknown', { supportedProtocolVersions: ['2025-11-25'] }, UNKNOWN('early')],
+  ])('the client offers 2025-06-18, and a server built on the SDK that closes its stream early %s', async (_name, only, text) => {
+    expect(HTTP_PROTOCOL_VERSIONS).toEqual(['2025-06-18', '2025-03-26', '2025-11-25']);
+    const mcp = new Server({ name: 'early', version: '1' }, { capabilities: { tools: {} }, ...only });
     mcp.setRequestHandler('tools/list', async () => ({ tools: [{ name: 'early', inputSchema: { type: 'object' as const } }] }));
     let calls = 0;
     mcp.setRequestHandler('tools/call', async (_request, ctx) => {
@@ -483,8 +489,10 @@ describe('HU-V1: the protocol versions', () => {
     });
     await mcp.connect(transport);
     const offered: unknown[] = [];
+    const verbs: unknown[] = [];
     let closed = 0;
     const https = createServer(certificates.good, (request, response) => {
+      verbs.push(request.method);
       let body = '';
       request.on('data', (chunk) => (body += String(chunk)));
       request.on('end', () => {
@@ -501,12 +509,149 @@ describe('HU-V1: the protocol versions', () => {
     });
     const surface = await start(entry(`https://127.0.0.1:${(https.address() as AddressInfo).port}/mcp`));
     const client = await connect(surface);
-    expect(textOf(await client.callTool({ name: 'remote.early', arguments: {} }))).toBe('late');
-    expect([offered, calls]).toEqual([['2025-06-18'], 1]);
+    expect(textOf(await client.callTool({ name: 'remote.early', arguments: {} }))).toBe(text);
+    // By now the server has its answer, which a client could ask for.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect([offered, calls, verbs]).toEqual([['2025-06-18'], 1, ['POST', 'POST', 'POST', 'POST']]);
     // The SDK's server takes the `DELETE` that ends its session (§3.7).
     expect(closed).toBe(0);
     await surface.handle.destroy();
     expect(closed).toBe(1);
+  }, 30_000);
+
+  /** An `initialize` that answers this version, with a session. */
+  const speaks =
+    (protocolVersion: string): Fault =>
+    ({ response, message }) =>
+      void response.setHeader('Mcp-Session-Id', SESSION).end(json(message, { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 's', version: '1' } }));
+
+  it.each(['2025-06-18', '2025-03-26', '2025-11-25'])('a server that answers %s is offered 2025-06-18, and every later request names its version', async (version) => {
+    const upstream = await server({ initialize: speaks(version), 'tools/list': listOf(tool('ok')) });
+    const surface = await start(entry(upstream.url));
+    const client = await connect(surface);
+    expect(textOf(await client.callTool({ name: 'remote.ok', arguments: {} }))).toBe('done');
+    await surface.handle.destroy();
+    expect(upstream.messages('initialize').map(({ params }) => params?.protocolVersion)).toEqual(['2025-06-18']);
+    expect(upstream.received.map(({ headers, body }) => [body === '' ? 'DELETE' : (JSON.parse(body) as Message).method, headers['mcp-protocol-version']])).toEqual([
+      ['initialize', undefined],
+      ...['notifications/initialized', 'tools/list', 'tools/call', 'DELETE'].map((method) => [method, version]),
+    ]);
+  });
+
+  /** What a server at 2025-11-25 may send first: an event with an ID and empty data, and how long to wait before the GET. */
+  const PRIMER = 'id: stream-1\ndata:\n\n';
+  const RETRY = 'retry: 1\n\n';
+  const stream =
+    (text: string): Fault =>
+    ({ response }) =>
+      void response.setHeader('Content-Type', 'text/event-stream').end(text);
+
+  it.each([
+    ['an event with an ID and empty data', PRIMER],
+    ['`retry`', RETRY],
+    ['both, as the specification asks', `${PRIMER}${RETRY}`],
+    ['nothing', ''],
+  ])('at 2025-11-25, a stream that ends early after %s: the call is unknown at once, sent once, and no GET follows', async (_name, text) => {
+    const upstream = await server({ initialize: speaks('2025-11-25'), 'tools/list': listOf(tool('early'), tool('ok')), early: stream(text) });
+    // Nothing else would end the call: the idle limit is 5 minutes, and the tool has no time limit.
+    const surface = await start(entry(upstream.url));
+    const client = await connect(surface);
+    const result = await client.callTool({ name: 'remote.early', arguments: {} });
+    expect([result.isError, textOf(result)]).toEqual([true, UNKNOWN('early')]);
+    expect(surface.handle.metrics().upstreams?.remote).toMatchObject({ unknown: 1, notSent: 0 });
+    // Longer than `retry` asks for. The session goes on.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(textOf(await client.callTool({ name: 'remote.ok', arguments: {} }))).toBe('done');
+    await surface.handle.destroy();
+    expect(upstream.messages('tools/call').map(({ params }) => params?.name)).toEqual(['early', 'ok']);
+    expect(upstream.verbs()).toEqual(['POST', 'POST', 'POST', 'POST', 'POST', 'DELETE']);
+  }, 20_000);
+
+  it('at 2025-11-25, an answer on the stream that began with such an event is the answer', async () => {
+    const late: Fault = ({ response, answer }) => {
+      response.setHeader('Content-Type', 'text/event-stream').write(`${PRIMER}${RETRY}`);
+      setTimeout(() => response.end(`id: stream-2\ndata: ${answer}\n\n`), 50);
+    };
+    const upstream = await server({ initialize: speaks('2025-11-25'), 'tools/list': listOf(tool('late')), late });
+    const client = await connect(await start(entry(upstream.url)));
+    expect(textOf(await client.callTool({ name: 'remote.late', arguments: {} }))).toBe('done');
+    expect(upstream.verbs()).toEqual(['POST', 'POST', 'POST', 'POST']);
+  });
+
+  it.each(['2025-06-18', '2025-11-25'])('at %s, a handler timeout sends one notice and closes the connection of the call, which may have run', async (version) => {
+    const upstream = await server({ initialize: speaks(version), 'tools/list': listOf(PAY), pay: () => {} });
+    const rulebook = structuredClone(RULEBOOK) as unknown as { tools: Record<string, { handlerTimeoutMs: number }> };
+    rulebook.tools['remote.pay']!.handlerTimeoutMs = 1_000;
+    const { surface } = await enforced(upstream.url, { keys: KEYS, rulebook }, { store: createTestMemoryStateStore() });
+    const client = await connect(surface);
+    const result = await client.callTool({ name: 'remote.pay', arguments: { amount: 5 } });
+    expect([result.isError, textOf(result)]).toEqual([true, expect.stringMatching(/may (have|still) /)]);
+    await vi.waitFor(() => expect(upstream.open()).toBe(0));
+    expect([upstream.messages('tools/call').length, upstream.messages('notifications/cancelled').length]).toEqual([1, 1]);
+  }, 30_000);
+
+  it('at 2025-11-25, an approved call whose stream ends early is a dead letter for a person, and is not sent again', async () => {
+    const upstream = await server({ initialize: speaks('2025-11-25'), 'tools/list': listOf(PAY), pay: stream(`${PRIMER}${RETRY}`) });
+    const { assembled, surface } = await enforced(upstream.url, { keys: KEYS, rulebook: RULEBOOK }, { store: createTestMemoryStateStore() });
+    const client = await connect(surface);
+    const { approvals } = assembled.gate;
+    const { hold_id } = JSON.parse(textOf(await client.callTool({ name: 'remote.pay', arguments: { amount: 500 } }))) as { hold_id: string };
+    expect(upstream.messages('tools/call')).toEqual([]);
+    const { statementDigest } = (await approvals.get(BOB, hold_id))!;
+    await approvals.decide(BOB, hold_id, { decision: 'approve', statementDigest });
+    await assembled.gate.runsIdle();
+    expect(await approvals.get(BOB, hold_id)).toMatchObject({ status: 'uncertain' });
+    const CAROL = testPrincipal({ kind: 'verified', issuer: 'https://issuer.example', subject: 'person-c', clientId: 'person-c-app', tenant: 'local' });
+    expect((await approvals.deadLetters(CAROL)).items).toMatchObject([{ holdId: hold_id, tool: 'remote.pay' }]);
+    // The agent asks again, and the gate runs nothing.
+    expect(textOf(await client.callTool({ name: 'remote.pay', arguments: { hold_id } }))).toContain('"uncertain"');
+    expect(upstream.messages('tools/call')).toHaveLength(1);
+    expect(new Set(upstream.verbs())).toEqual(new Set(['POST']));
+  }, 30_000);
+});
+
+describe('HU-V1: what 2025-11-25 brings reaches the caller as from a stdio server at that version', () => {
+  const elicitations = [{ mode: 'url', elicitationId: 'e-1', url: 'https://example.com/connect', message: 'Connect.' }];
+  const text = (words: string): object[] => [{ type: 'text', text: words }];
+  const failed = (name: string, why: string): object => ({ isError: true, content: text(`Tool "remote.${name}" failed: ${why}`) });
+  /** Each tool: what 2025-11-25 adds to its definition, the server's answer, and the caller's. */
+  const CASES: Array<[string, object, object, object]> = [
+    ['task', { execution: { taskSupport: 'required' } }, { error: { code: -32601, message: 'needs a task' } }, failed('task', 'needs a task')],
+    // It may not do this: MCPack asked for no task.
+    ['unasked', { execution: { taskSupport: 'required' } }, { result: { task: { taskId: 't-1', status: 'working', createdAt: '2025-11-25T10:30:00Z', lastUpdatedAt: '2025-11-25T10:30:00Z', ttl: 1 } } }, failed('unasked', 'the tool returned an invalid result')],
+    ['url', {}, { error: { code: -32042, message: 'needs a visit', data: { elicitations } } }, failed('url', 'needs a visit')],
+    ['input', {}, { result: { content: text('amount is negative'), isError: true } }, { content: text('amount is negative'), isError: true }],
+    ['pretty', { icons: [{ src: 'https://example.com/i.png', mimeType: 'image/png', sizes: ['48x48'] }] }, { result: { content: text('done') } }, { content: text('done') }],
+  ];
+  const TOOLS = CASES.map(([name, extra]) => tool(name, extra));
+  const ANSWERS: Record<string, object> = {
+    initialize: { result: { protocolVersion: '2025-11-25', capabilities: { tools: {}, tasks: { requests: { tools: { call: {} } } } }, serverInfo: { name: 's', version: '1' } } },
+    'tools/list': { result: { tools: TOOLS } },
+    ...Object.fromEntries(CASES.map(([name, , answer]) => [name, answer])),
+  };
+
+  it('a tool that needs a task, a URL elicitation error, an input error and icons: the same answers, the same search, the same pins', async () => {
+    const upstream = await server(Object.fromEntries(Object.entries(ANSWERS).map(([name, answer]): [string, Fault] => [name, ({ response, message }) => void response.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, ...answer }))])));
+    const program = await file(`
+      const answers = ${JSON.stringify(ANSWERS)};
+      require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+        const { id, method, params } = JSON.parse(line);
+        if (id !== undefined) console.log(JSON.stringify({ jsonrpc: '2.0', id, ...answers[method === 'tools/call' ? params.name : method] }));
+      });
+    `);
+    const seen: unknown[] = [];
+    for (const from of [entry(upstream.url), { id: 'remote', transport: 'stdio', command: process.execPath, args: [program] }]) {
+      const client = await connect(await start(from));
+      const found = JSON.parse(textOf(await client.callTool({ name: 'search_tools', arguments: { query: 'task pretty' } }))) as { tools: unknown };
+      const results: unknown[] = [];
+      for (const [name] of CASES) results.push(await client.callTool({ name: `remote.${name}`, arguments: {} }));
+      expect(results).toEqual(CASES.map(([, , , result]) => result));
+      seen.push(found.tools);
+    }
+    expect(seen[0]).toEqual(seen[1]);
+    expect(upstream.messages('tools/call')).toHaveLength(CASES.length);
+    // A server that starts to say these things changes no pin.
+    expect(manifestToolPins(TOOLS, 'remote')).toEqual(manifestToolPins(CASES.map(([name]) => tool(name)), 'remote'));
   }, 30_000);
 });
 
@@ -649,7 +794,7 @@ async function enforced(url: string, extra: Record<string, unknown>, internal: R
   const config = {
     roles: { agent: { tools: ['remote.pay'] }, finance: { tools: ['remote.other'] }, ops: { tools: ['remote.other'] } },
     defaultRole: 'agent',
-    roleMapping: (principal: { subject: string }) => ({ 'person-b': 'finance' })[principal.subject],
+    roleMapping: (principal: { subject: string }) => ({ 'person-b': 'finance', 'person-c': 'ops' })[principal.subject],
     ...extra,
   } as unknown as MCPackProxyConfig;
   const assembled = await startAssembled(
