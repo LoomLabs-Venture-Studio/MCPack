@@ -4,8 +4,8 @@ The manifest is one JSON file, reviewed like code, that says what your deploymen
 
 That gives you two guarantees at startup:
 
-- **Only a reviewed rulebook runs.** Raising `refund_payment`'s automatic cap in a file nobody reviewed changes the hash, and the gate refuses to start until the reviewed file and its hash are updated together.
-- **Upstream tools can't change behind your back.** If a server you wrap or proxy changes a tool's input schema or description (a "rug pull" or tool-poisoning change), the gate refuses to start and prints the new entry for you to review and paste.
+- **Only the rulebook whose hash you pinned runs.** Raising `refund_payment`'s automatic cap in a file nobody reviewed changes the hash, and the gate refuses to start until the reviewed file and its hash are updated together.
+- **A changed tool definition stops the start.** If a server you wrap or proxy changes a tool's input schema or description (a "rug pull" or tool-poisoning change), the gate refuses to start and prints the new entry for you to review and paste.
 
 > **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). A deployment with a rulebook or a risk engine also needs [the journal](journal.md) (`journal.dir`) and the deployment keys.
 

@@ -3484,7 +3484,7 @@ export function servingSurface(assembled: Assembled): ServingSurface {
     const verifying = identity.verifier !== undefined && identity.resources.approver !== undefined;
     if (!verifying && developer === undefined) {
       throw new Error(
-        'MCPack: the approver API needs identity.verifier and identity.resources.approver (its own audience), or config.developerApprover.',
+        'MCPack: the approver API needs identity.verifier and identity.resources.approver (its own audience).',
       );
     }
     const input = {

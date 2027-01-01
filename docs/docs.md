@@ -6,11 +6,13 @@ Built for a venture studio that needed to give co-founders and partners agent-le
 
 ## Install
 
+**This page describes MCPack 2.0, which isn't released.** npm serves 1.1.2, and that is what the command below installs.
+
 ```
 npm install @llvs/mcpack
 ```
 
-This page describes MCPack 2.0, which is in progress and not yet published; `npm install @llvs/mcpack` still installs 1.1.x. Upgrading from 1.1 is a breaking change: read the "Upgrade notes (2.0.0 in progress)" entry in the [CHANGELOG](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/CHANGELOG.md) before you update.
+Upgrading from 1.1 is a breaking change: read the "Upgrade notes (2.0.0 in progress)" entry in the [CHANGELOG](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/CHANGELOG.md) before you update.
 
 ### Requirements
 
@@ -20,7 +22,7 @@ This page describes MCPack 2.0, which is in progress and not yet published; `npm
 
 ## MCPack 2.0 (in progress): a gate for agent tool calls
 
-Roles decide which tools an agent may call. MCPack 2.0 also decides each call: whether it fits what the agent said it would do, whether it is too big to run without a person, and who that person is. Then, if approved, it runs the call itself, exactly once.
+Roles decide which tools an agent may call. MCPack 2.0 also decides each call: whether it fits what the agent said it would do, whether it is too big to run without a person, and who that person is. In enforce mode, a call that needs a person is held. Once it is approved, MCPack runs it itself, at most once. When MCPack can't know whether an approved call with side effects ran, it doesn't send it again on its own. The role your rulebook names in the tool's `deadLetter` settles it; without one, nobody can.
 
 > **Status: in progress, not on npm.** `npm install @llvs/mcpack` still installs 1.1.2. Built so far: verified callers and roles (Phase 17); the decision pipeline with declared plans, holds and approvals (Phase 18); the durable journal, the sealed rulebook and the evidence chain (Phase 19); adapter conformance and the end-to-end example (Phase 20); and, in Phase 21, enforce mode's check that the gate runs as a different OS user from the agent, and watch mode, which records what enforce would do and blocks nothing on risk. Still to come before 2.0.0: the rest of Phase 21 and release hardening (Phase 22). A release guard refuses to publish 2.0 until it is ready.
 
@@ -31,17 +33,20 @@ Roles decide which tools an agent may call. MCPack 2.0 also decides each call: w
 - **One decision pipeline.** Every `tools/call`, direct or through `call_tool`, passes the same nine stages in a fixed order: raw-input and identity checks, the role, a check-back, hard rules, argument parsing, the plan, your rules and an optional risk engine, hold admission, and the quota reservation. The first stage that refuses decides. A refusal is a fixed text with a decision ID; it never names a rule or reveals a limit.
 - **Rules across a person's agents.** Label what a tool's answers carry (`dataClasses: ['customer']`), and a rule can hold or refuse a later call through the same gate once any agent of the same person has reached that data. It goes by what was reached: copied data itself isn't recognised ([sessions](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/sessions.md)).
 - **Declared plans.** A tool can require a plan. The agent declares one with `declare_intent` (its goal, the tools, per-tool limits, optional targets, an expiry) and passes the returned `plan_handle` with each call. Within the rulebook's automatic caps the plan is approved by rule; above them a person decides. A call outside the plan's tools, targets or limits is refused, and no answer reveals a cap.
-- **Holds, decided by a person, run by MCPack.** A call above a threshold (alone, or added up per person and target over a window) or matching a hold condition is held: the agent gets a `hold_id`. An approver reviews exactly what will run, with the target in full and invisible characters made visible, and approves or denies it through the approver API. On approval MCPack re-checks the plan and the current rules, then runs the call itself, at most once; the agent checks back with the `hold_id` and gets the result. A run whose outcome is unknown becomes a dead letter that only an operator settles.
-- **A generic rulebook, sealed.** Per tool: whether it needs a plan; what it acts on (its target); what it uses (its measure, read by the gate from the arguments, in any unit: rows, recipients, cents); when to hold and who approves; what is always refused. Plus rolling caps per person across plans. The rulebook lives in a reviewed manifest file, pinned by its hash, which also pins every tool's input schema and description: the gate refuses to start on an unreviewed rulebook or a tool that changed upstream.
-- **Every decision on record, on disk first.** Plans, quotas, holds and approvals live in a journal on the gate's disk, so a restart or a crash (`kill -9`) loses nothing. Each call's evidence record is flushed before the tool runs, and each refusal's before it is sent. Records are hash-chained, hold keyed hashes instead of arguments (unless you opt in), and go on to an evidence sink you choose (files by default); a slow or failed sink never blocks a call, and when evidence can't be written at all, gated calls are refused rather than run unrecorded.
+- **Holds, decided by a person, run by MCPack.** A call above a threshold (alone, or added up per person and target over a window) or matching a hold condition is held: the agent gets a `hold_id`. An approver reviews exactly what will run, with the target in full and invisible characters made visible, and approves or denies it through the approver API. On approval MCPack re-checks the plan and the current rules, then runs the call itself, at most once; the agent checks back with the `hold_id` and gets the result. An approved run whose outcome is unknown becomes a dead letter, for the tool's `deadLetter` role.
+- **A generic rulebook, sealed.** Per tool: whether it needs a plan; what it acts on (its target); what it uses (its measure, read by the gate from the arguments, in any unit: rows, recipients, cents); when to hold and who approves; what is always refused. Plus rolling caps per person across plans. The rulebook lives in a reviewed manifest file, pinned by its hash, which also pins every tool's input schema and description: the gate refuses to start on a rulebook whose hash differs from the pinned one, or on a tool whose input schema or description changed.
+- **Every decision on record, on disk first.** Given a journal, plans, quotas, holds and approvals are kept on the gate's disk, so a restart or a crash (`kill -9`) loses nothing. Each call's evidence record is flushed before the tool runs, and each refusal's before it is sent. Records are hash-chained, hold keyed hashes instead of arguments (unless you opt in), and go on to an evidence sink you choose (files by default); a slow or failed sink holds no call back until the unsent evidence fills the journal's buffer (256 MiB by default). At that limit, and whenever evidence can't be written, gated calls are refused rather than run unrecorded.
 - **Several copies, one machine.** Clients such as Claude Desktop start a stdio server twice. Every copy of a deployment on one machine shares its journal: one budget, one hold queue, one approver socket. Copies on several machines are planned after 2.0.
 - **Approvals where your team works.** Signed hold-event webhooks, a small approval-connector interface for chat or ticket tools, and the `mcpack-approve` command for a terminal.
 - **Proxy mode.** `createMCPackProxy` puts one gate in front of up to 64 MCP servers, in any language, that you start as a command or reach by URL, and of your own tools beside them.
 
+The example below runs in **watch mode**, because it gives no `config.enforce`. Nothing is blocked on risk. The paths are those of the [reference enforce layout](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/enforce-mode.md#the-reference-layout); to try watch mode, use any private directory on a local disk.
+
 ```typescript
 import { createMCPackServer, fileKeyProvider } from '@llvs/mcpack';
+import type { MCPackServerConfig } from '@llvs/mcpack';
 
-const packed = await createMCPackServer({
+const config: MCPackServerConfig = {
   name: 'ops-server',
   version: '1.0.0',
   tools,                                         // get_deals, deploy_service, send_email
@@ -49,11 +54,14 @@ const packed = await createMCPackServer({
     agent: { tools: ['get_deals', 'deploy_service', 'send_email'] },
     'release-manager': { tools: [] },            // approves; calls nothing itself
   },
-  defaultRole: 'agent',
-  keys: fileKeyProvider({ path: '/etc/mcpack/ops/keys.json' }),                // the deployment keys (mode 600)
-  manifest: { file: '/etc/mcpack/ops/manifest.json', hash: 'sha384:4b1d…' }, // the reviewed rulebook, sealed by its hash
-  journal: { dir: '/var/lib/mcpack/ops' },                                     // plans, quotas, holds and evidence
-});
+  keys: fileKeyProvider({ path: '/run/mcpack-keys/keys.json' }),               // the deployment keys (mode 600)
+  manifest: { file: '/srv/mcpack-gate/private/manifest.json', hash: 'sha384:4b1d…' }, // the rulebook, sealed by its hash
+  journal: { dir: '/srv/mcpack-gate/private/journal' },                        // plans, quotas, holds and evidence
+};
+
+// Watch mode. For enforce mode, replace these two lines with the next block.
+const packed = await createMCPackServer({ ...config, defaultRole: 'agent' });
+await packed.serveStdio();
 ```
 
 The manifest holds the rulebook:
@@ -74,13 +82,15 @@ The manifest holds the rulebook:
           "canonicalise": ["trim", "casefold"],
           "pattern": ["^[a-z0-9][a-z0-9-]{0,62}$", "^(dev|staging|prod)$"]
         },
-        "hold": { "when": [{ "id": "deploy.prod", "arg": "/env", "op": "eq", "value": "prod" }], "approverRole": "release-manager" }
+        "hold": { "when": [{ "id": "deploy.prod", "arg": "/env", "op": "eq", "value": "prod" }], "approverRole": "release-manager" },
+        "deadLetter": { "role": "release-manager" }
       },
       "send_email": {
         "needsPlan": true,
         "effect": "send email",
         "measure": { "arg": "/to", "of": "length", "unit": "recipients" },
-        "hold": { "approvalThreshold": 100, "approverRole": "release-manager" }
+        "hold": { "approvalThreshold": 100, "approverRole": "release-manager" },
+        "deadLetter": { "role": "release-manager" }
       }
     },
     "planApproverRole": "release-manager",
@@ -92,18 +102,63 @@ The manifest holds the rulebook:
 }
 ```
 
-Here a deploy to `prod` waits for a release manager, and so does any email that takes one person past 100 recipients in a day. A staging deploy inside a declared plan runs at once. In enforce mode every tool needs an entry or startup refuses, so no tool escapes the rulebook by being left out. The email's recipients are counted by the gate from the arguments, never reported by the agent.
+With a rulebook, every tool needs an entry or startup refuses, in either mode, so no tool escapes the rulebook by being left out. In enforce mode, a deploy to `prod` waits for a release manager, and so does any email that takes one person past 100 recipients in a day. A staging deploy inside a declared plan runs at once.
 
 A plan that names a tool needing one, with no cap for the caller's role, is never approved by rule: a person decides. The request must then give `max_calls` for that tool; without it the plan is denied, because approving it would set no limit. If the tool is also measured and the request gives no `max_measure`, the plan still goes to a person, and `mcpack-approve show` prints `no limit` for its measure.
 
-`mcpack manifest hash /etc/mcpack/ops/manifest.json` prints the hash to pin. With `"tools": []`, the first start refuses and prints each served tool's pin (digests of its input schema and description) for you to review and paste in; then hash and pin again. Raise `deployment.generation` with every change.
+**Enforce mode** takes the same configuration, plus approvers who sign in, and `config.enforce`:
 
-Approve from a terminal with the bundled CLI, which talks to the approver API like any other approval tool. On Linux, over the gate's socket or a loopback address, it reads the token only from memory: write it with [the whole command](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/approvals.md#with-a-verified-approver-token), for the first token and each fresh one (on macOS use any private file):
+```typescript
+// In place of the two watch-mode lines (`const packed = …` and `await packed.serveStdio()`).
+const packed = await createMCPackServer({
+  ...config,                                     // as above, without defaultRole
+  identity: {
+    // The stdio agent. Its tenant must be the approvers' (here the issuer's namespace).
+    static: { issuer: 'static', subject: 'ops-agent', tenant: 'corp', userKey: '["static","ops-agent"]', role: 'agent' },
+    issuers: [{ issuer: 'https://login.example.com', namespace: 'corp', tenant: 'single', person: { claim: 'oid' } }],
+    resources: { approver: 'https://approver.example.com' },
+    verifier,                                    // an OAuthTokenVerifier, e.g. from @llvs/mcpack-oidc
+  },
+  roleMapping: [{ when: { issuer: 'https://login.example.com', scopesAll: ['approve'] }, role: 'release-manager' }],
+  enforce: {
+    launcher: {
+      wrapper: '/usr/local/sbin/mcpack-gate-launcher',
+      cwd: '/srv/mcpack-gate',
+      command: ['/opt/mcpack-node/bin/node', '--disable-sigusr1', '/opt/mcpack-gate/gate.mjs'],
+      env: { PATH: '/opt/mcpack-node/bin:/usr/bin:/bin', HOME: '/srv/mcpack-gate' },
+    },
+    // What the check can't see. Every statement must be true, and you are the one saying so.
+    declaration: {
+      noAgentRunsAsGateUser: true,
+      agentCannotBecomeGateUser: true,
+      startedOnlyThroughLauncher: true,
+      toolsCannotActAsGateUser: true,
+      approvalsFromElsewhere: true,
+      noSecretReadableFromDisk: true,
+    },
+  },
+});
+await packed.createApproverListener();           // where approvers decide
+await packed.serveStdio();
+```
+
+The code alone isn't enough. The gate must run as its own OS user, from code and files the agent can't change, started through a root-owned launcher, with its keys in memory. [Enforce mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/enforce-mode.md) describes the layout; a start that fails a check is refused. It runs on Linux, and [doesn't start on macOS](https://github.com/LoomLabs-Venture-Studio/MCPack/issues/13).
+
+**The same call in each mode.** The agent calls `deploy_service` with `{ service: 'api', env: 'prod' }`:
+
+| | Watch | Enforce |
+|---|---|---|
+| With no plan | Runs. The evidence says enforce would have refused it (`wouldBe: { outcome: 'deny', stage: 'plan' }`) | Refused with `PLAN_REQUIRED` |
+| Inside a declared plan | Runs at once. The evidence says enforce would have held it (`wouldBe: { outcome: 'hold', stage: 'rules' }`). Nobody is asked | Doesn't run. The agent gets a `hold_id`. Once a release manager approves, MCPack runs it, at most once, and the agent checks back with the `hold_id` |
+
+`mcpack manifest hash /srv/mcpack-gate/private/manifest.json` prints the hash to pin. With `"tools": []`, the first start refuses and prints each served tool's pin (digests of its input schema and description) for you to review and paste in; then hash and pin again. Raise `deployment.generation` with every change.
+
+In enforce mode, approve from a terminal with the bundled CLI, which talks to the approver API like any other approval tool. On Linux, over the gate's socket or a loopback address, it reads the token only from memory: write it with [the whole command](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/approvals.md#with-a-verified-approver-token), for the first token and each fresh one (on macOS use any private file). In the reference layout `--journal` works only as the gate's own user; an approver elsewhere uses `--url` and [a TLS proxy](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/enforce-mode.md#approvals):
 
 ```sh
-mcpack-approve list --status pending --journal /var/lib/mcpack/ops --token-file /dev/shm/mcpack-approver/approver.token
-mcpack-approve show hold_… --journal /var/lib/mcpack/ops --token-file /dev/shm/mcpack-approver/approver.token
-mcpack-approve approve hold_… --digest sha384:… --journal /var/lib/mcpack/ops --token-file /dev/shm/mcpack-approver/approver.token
+mcpack-approve list --status pending --journal /srv/mcpack-gate/private/journal --token-file /dev/shm/mcpack-approver/approver.token
+mcpack-approve show hold_… --journal /srv/mcpack-gate/private/journal --token-file /dev/shm/mcpack-approver/approver.token
+mcpack-approve approve hold_… --digest sha384:… --journal /srv/mcpack-gate/private/journal --token-file /dev/shm/mcpack-approver/approver.token
 ```
 
 The `mcpack` command checks and repairs a journal offline (`mcpack journal verify`, `restore`, `accept-truncation`, `clock-reset`) and hashes manifests (`mcpack manifest hash`, `check`).

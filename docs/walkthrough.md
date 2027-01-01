@@ -2,7 +2,7 @@
 
 The end-to-end example runs MCPack 2.0's gate on one machine, with no credentials and no network, in **watch mode**: the example's agent and gate run as one OS user, so the gate can't keep a rule from the agent (docs/enforce-mode.md), and it records what enforce mode would have done and blocks nothing on risk. An agent searches for a tool, makes a refund with no plan, declares a plan and makes a refund over the rulebook's threshold. The gate forwards each of them, the upstream's ledger shows every call delivered once, as sent, and an auditor verifies the evidence chain and the journal, including the `wouldBe` record of what enforce mode would have done. A call outside the agent's role is still denied.
 
-The enforce flow, where the refund over the threshold is held, a person approves it through the approver API and MCPack runs it exactly once, needs a gate that runs as another OS user. It runs in CI's `separate-user` job, not here.
+The enforce flow, where the refund over the threshold is held, a person approves it through the approver API and MCPack runs it (at most once; MCPack doesn't send it again on its own when the outcome is unknown), needs a gate that runs as another OS user. It runs in CI's `separate-user` job, not here.
 
 It uses only the package's public API (`@llvs/mcpack`), the MCP SDK and `node:*`, as code outside MCPack would; a test in `npm test` refuses any other import under `examples/`. CI runs it on Linux and macOS (the `e2e-example` job), with a stdio tool server and with one [over HTTPS](#over-https).
 
