@@ -73,8 +73,9 @@ export function priorBuildDist(options: PriorBuildOptions = {}): string | null {
   const full = git(repo, ['rev-parse', `${commit}^{commit}`]).trim();
   const final = join(options.cache ?? tmpdir(), `mcpack-prior-build-${full}`);
   // The first of `final`, `final.2`, `final.3`, ... that holds a whole build, else the first free one, which gets it. A
-  // name held by a directory without the mark (macOS empties old temporary files) is passed over, never deleted.
-  const whole = (dir: string): boolean => existsSync(join(dir, 'complete'));
+  // name held by a directory without the mark (macOS empties old temporary files), or whose `node_modules` link leads
+  // nowhere (the checkout that made it was deleted), is passed over, never deleted.
+  const whole = (dir: string): boolean => existsSync(join(dir, 'complete')) && existsSync(join(dir, 'node_modules'));
   const named = (n: number): string => (n === 1 ? final : `${final}.${n}`);
   let n = 1;
   while (!whole(named(n)) && existsSync(named(n))) n += 1;
