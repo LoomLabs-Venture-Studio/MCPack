@@ -30,7 +30,7 @@
  * @since v2.0 (Phase 20)
  */
 import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { describeValue } from '../roles.js';
 import { EVIDENCE_FILE } from './file-sink.js';
 
@@ -66,6 +66,8 @@ export async function readFileSinkRecords(dir: string, options?: { readonly afte
   if (typeof dir !== 'string' || dir === '') {
     throw new TypeError(`MCPack: readFileSinkRecords needs dir, the file sink's directory, but it is ${describeValue(dir)}.`);
   }
+  // Listed and opened at one spelling, the one `join` gives: behind a link, a `..` as written leads elsewhere.
+  const opened = resolve(dir);
   const given: unknown = options;
   if (given !== undefined && (typeof given !== 'object' || given === null || Array.isArray(given))) {
     throw new TypeError(`MCPack: readFileSinkRecords' options must be an object { afterEvidenceSeq? }, but they are ${describeValue(given)}.`);
@@ -76,16 +78,16 @@ export async function readFileSinkRecords(dir: string, options?: { readonly afte
   }
   let names: string[];
   try {
-    names = await readdir(dir);
+    names = await readdir(opened);
   } catch (error: unknown) {
     const code = codeOf(error);
     const what = code === 'ENOENT' ? "doesn't exist" : `can't be read (${code})`;
-    throw new Error(`MCPack: the evidence directory ${JSON.stringify(dir)} ${what}.`, { cause: error });
+    throw new Error(`MCPack: the evidence directory ${JSON.stringify(opened)} ${what}.`, { cause: error });
   }
   const files = names.filter((name) => EVIDENCE_FILE.test(name)).sort();
   const records: unknown[] = [];
   for (const [index, name] of files.entries()) {
-    const path = join(dir, name);
+    const path = join(opened, name);
     let bytes: Buffer;
     try {
       bytes = await readFile(path);

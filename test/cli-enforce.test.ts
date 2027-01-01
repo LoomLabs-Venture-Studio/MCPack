@@ -328,10 +328,31 @@ describe('EC-4: the paths the flags give (§1.8): trusted ones root\'s, private 
     const io = with1500();
     const linked = await run([...CHECK, '--ca', '/etc/mcpack/cur/../a.pem'], { ...io, lstat: (p) => (far[p] as never) ?? io.lstat!(p), readlink: () => '/far/in' });
     expect(line(linked, 'owner')).toBe('owner fail (/far/a.pem belongs to user 1500, not root)');
+    // `/.` behind a file, like a slash, keeps the gate from opening it: neither is folded away.
+    const slash = await run([...CHECK, '--ca', '/etc/mcpack/a.pem/'], with1500());
+    for (const end of ['/.', '/./']) {
+      const dot = await run([...CHECK, '--ca', `/etc/mcpack/a.pem${end}`], with1500());
+      expect([dot.code, line(dot, 'owner')], end).toEqual([MCPACK_EXIT.refused, line(slash, 'owner').replace('a.pem/', end === '/.' ? 'a.pem/.' : 'a.pem/')]);
+    }
+    expect(line(slash, 'owner')).toBe("owner fail (/etc/mcpack/a.pem/ can't be examined (not a regular file))");
     // `manifest pins` takes one.
     const pins = await run(['manifest', 'pins', '--upstream', 'x', '--url', 'https://example.test/mcp', '--ca', '/a.pem', '--ca', '/b.pem'], seam());
     expect(pins.code).toBe(MCPACK_EXIT.usage);
     expect(pins.err).toContain('--ca is given more than once');
+  });
+
+  it('a --keys file that is a link fails `owner`, as a --secret one does: the gate would refuse to read it', async () => {
+    const base = seam();
+    const link = '/srv/private/link';
+    const io: EnforceIo = {
+      ...base,
+      lstat: (p) => (p === '/srv/private' ? { type: 'directory', uid: 1001, mode: 0o040700 } : p === link ? { type: 'symlink', uid: 1001, mode: 0o120777 } : p === '/srv/private/keys.json' ? { type: 'file', uid: 1001, mode: 0o100600 } : base.lstat!(p)),
+      readlink: () => 'keys.json',
+    };
+    for (const flag of ['--keys', '--secret']) {
+      const r = await run([...CHECK, flag, link], io);
+      expect([r.code, line(r, 'owner')], flag).toEqual([MCPACK_EXIT.refused, `owner fail (${link} is a symbolic link)`]);
+    }
   });
 
   describe('--secret, once for each credential file: private, and in memory', () => {

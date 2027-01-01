@@ -2579,3 +2579,34 @@ describe('21A-12b: the reference file sink outside the journal is checked (draft
     expect(statSync(join(d.journalDir, 'evidence')).mode & 0o077).toBe(0);
   });
 });
+
+describe('a `..` behind a link: the directory listed is the one the files are opened in (the folded path)', () => {
+  /** `<root>/link` leads to `<root>/far/in`, so `<root>/link/../ev` is `<root>/far/ev` as written and `<root>/ev` folded. */
+  async function linked(name: string): Promise<{ root: string; written: string; folded: string }> {
+    const root = await tempDir();
+    mkdirSync(join(root, 'far', 'in'), { recursive: true });
+    symlinkSync(join(root, 'far', 'in'), join(root, 'link'));
+    return { root, written: `${root}/link/../${name}`, folded: join(root, name) };
+  }
+
+  it('the file sink writes, goes on after a restart and is read in one directory', async () => {
+    const { root, written, folded } = await linked('ev');
+    const record = (evidenceSeq: number) => ({ evidenceSeq, hash: `h${evidenceSeq}`, evidencePrev: `h${evidenceSeq - 1}` }) as unknown as EvidenceRecord;
+    await fileEvidenceSink({ dir: written }).write([record(1)], signal());
+    await fileEvidenceSink({ dir: written }).write([record(2)], signal());
+    expect(sinkRecords(folded).map((r) => r.evidenceSeq)).toEqual([1, 2]);
+    expect((await publicApi.readFileSinkRecords(written)).map((r) => (r as EvidenceRecord).evidenceSeq)).toEqual([1, 2]);
+    expect(existsSync(join(root, 'far', 'ev'))).toBe(false);
+  });
+
+  it('the journal\'s free space is read where the journal is', async () => {
+    const d = await deployment();
+    const { written, folded } = await linked('journal');
+    (d as { journalDir: string }).journalDir = written;
+    const freeBytes = vi.fn(async (_dir: string) => 2 ** 40);
+    const started = await d.start({ io: { freeBytes } });
+    await ping(started);
+    await vi.waitFor(() => expect(freeBytes).toHaveBeenCalled(), { timeout: 30_000 });
+    expect(freeBytes.mock.calls[0]).toEqual([folded]);
+  });
+});

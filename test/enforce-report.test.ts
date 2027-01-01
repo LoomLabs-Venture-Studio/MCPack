@@ -265,6 +265,7 @@ describe('keys in memory could reach the disk: one warning at an enforce start (
     ['apport and a core limit of 0', NO_SWAP, coreLimit('0'), 'the gate may leave a core dump', APPORT],
     ['systemd-coredump and a core limit of 0', NO_SWAP, coreLimit('0'), 'the gate may leave a core dump', COREDUMP],
     ['systemd-coredump and no core limit', NO_SWAP, coreLimit('unlimited'), 'the gate may leave a core dump', COREDUMP],
+    ['a socket and a core limit of 0', NO_SWAP, coreLimit('0'), 'the gate may leave a core dump', '@/run/coredump.socket\n'],
     ['a pipe, the limits unreadable', NO_SWAP, undefined, 'the gate may leave a core dump', APPORT],
     ['a plain pattern and no core limit', NO_SWAP, coreLimit('unlimited'), 'the gate may leave a core dump', PLAIN],
   ])('%s: the start is not refused and says it once, after its own line', async (_name, swaps, limits, reason, pattern?: string) => {
