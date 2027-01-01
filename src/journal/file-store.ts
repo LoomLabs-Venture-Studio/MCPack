@@ -1543,7 +1543,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     flushedSeq = 0;
     nameFlushed = false;
     lastBy.clear();
-    closeKeptReader();
+    forgetKeptIndex();
   };
 
   /**
@@ -2148,7 +2148,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   /** The kept file's batches (`readAfter` below the current file: the drain), indexed once for the files they were judged by. */
   let keptIndex: { readonly judged: string; readonly batches: readonly BatchLocation[] } | null = null;
-  const closeKeptReader = (): void => {
+  const forgetKeptIndex = (): void => {
     keptIndex = null;
   };
 
@@ -2333,7 +2333,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       flushedSeq = headSeq;
       nameFlushed = true;
       lastBy.clear();
-      closeKeptReader();
+      forgetKeptIndex();
       // Queued batches that read what the snapshot dropped fail and retry, as after another copy's write.
       if (dropped.size > 0) revalidate(dropped);
       compactions.count += 1;
@@ -2641,7 +2641,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         if (current?.restatementSeq !== expectedRestatementSeq || current.kept !== null) return false;
         const standing = await keptStanding();
         if (standing !== 'settled' && standing !== 'in_journal') return false;
-        closeKeptReader();
+        forgetKeptIndex();
         return removeDurably(keptPath);
       });
       return removed === true;
