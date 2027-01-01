@@ -202,11 +202,14 @@ interface Answer extends CallAnswer {
 /** A call's records that tell how it went. */
 const CALL_PHASES: ReadonlySet<string> = new Set(['authorized', 'denied', 'completed', 'uncertain']);
 const SLOW_DISK = 'journal.durable_timeout';
+/** Every try to reserve lost to another writer's batch: a lost batch is never written, so nothing is left of the call. */
+const CONTENTION = 'quota.contention';
 
 /**
  * What doesn't fit, one line each; empty when every call is accounted for. An answered call ran once and has one
- * `completed` record, its only final one. Any other was refused for a durable wait that timed out and never ran: its
- * reservation may have landed late, and then it stays charged, with one `uncertain` record of the same reason.
+ * `completed` record, its only final one. Any other never ran and has one `denied` record, of one of two rules. A durable
+ * wait that timed out: its reservation may have landed late, and then it stays charged and open as uncertain, with one
+ * `uncertain` record of the same rule. Contention: the `denied` record is all there is of it.
  */
 async function misfits(d: CopyDeployment, copy: CopyProcess, answers: readonly Answer[]): Promise<string[]> {
   const problems: string[] = [];
@@ -229,7 +232,7 @@ async function misfits(d: CopyDeployment, copy: CopyProcess, answers: readonly A
 
   const of = (id: string): string => (records.get(id) ?? []).map((r) => `${r.phase}(${r.rulesFired.join('+')})`).join(' ') || 'no record';
   let completed = 0;
-  let uncertain = 0;
+  const uncertain = new Set<string>();
   for (const id of new Set([...records.keys(), ...refused.keys()])) {
     const mine = records.get(id) ?? [];
     const count = (phase: string, rule: string): number => mine.filter((r) => r.phase === phase && r.rulesFired.join('+') === rule).length;
@@ -240,7 +243,8 @@ async function misfits(d: CopyDeployment, copy: CopyProcess, answers: readonly A
       if (finals !== 1 || denied !== 0 || count('completed', 'quota.completed') !== 1) problems.push(`${id}: answered, ${of(id)}`);
       continue;
     }
-    uncertain += count('uncertain', SLOW_DISK);
+    if (count('denied', CONTENTION) === 1 && mine.length === 1) continue;
+    if (count('uncertain', SLOW_DISK) === 1) uncertain.add(id);
     const reserved = mine.some((r) => r.phase === 'authorized');
     if (denied !== 1 || count('denied', SLOW_DISK) !== 1 || finals !== count('uncertain', SLOW_DISK) || finals !== (reserved ? 1 : 0)) {
       problems.push(`${id}: refused, ${of(id)}`);
@@ -250,10 +254,10 @@ async function misfits(d: CopyDeployment, copy: CopyProcess, answers: readonly A
   if (completed !== answered) problems.push(`${answered} calls answered, ${completed} completed records`);
 
   for (const [, op] of await copy.request<[string, OperationRecord][]>('scan', { prefix: 'op/' })) {
-    if (op.status !== 'uncertain' || !refused.has(op.decisionId)) problems.push(`${op.decisionId}: left ${op.status}, ${of(op.decisionId)}`);
+    if (op.status !== 'uncertain' || !uncertain.has(op.decisionId)) problems.push(`${op.decisionId}: left ${op.status}, ${of(op.decisionId)}`);
   }
   const charges = await charged(copy);
-  if (charges !== answered + uncertain) problems.push(`${charges} calls charged, ${answered} answered and ${uncertain} uncertain`);
+  if (charges !== answered + uncertain.size) problems.push(`${charges} calls charged, ${answered} answered and ${uncertain.size} uncertain`);
   return problems;
 }
 
