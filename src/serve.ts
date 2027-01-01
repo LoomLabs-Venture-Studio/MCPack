@@ -36,6 +36,7 @@ import type { CommitResult, StateStore } from './state/store.js';
 import { assertStoreAllowed } from './state/test-only.js';
 import { CONFIG_MODE_REFUSAL, checkDeclaredUpstreams, givenStatements, modeOf, readEnforceConfig, stdioServers } from './enforce/config.js';
 import { runEnforceCheck } from './enforce/check.js';
+import { memoryLeakWarning } from './enforce/leaks.js';
 import { enforceSeamOf, judgeSocketDirectoryOf, rememberEnforceSeam } from './enforce/socket.js';
 import { loadInEnforceStart, readInEnforceStart } from './enforce/storage.js';
 import { enforceFailText, enforcePassLine, enforcementOf, watchLine } from './enforce/report.js';
@@ -88,7 +89,7 @@ import type { HoldEventDelivery, HoldEventSubscriber } from './events/delivery.j
 import { holdWebhookUrl, webhookSubscriber } from './events/webhook.js';
 import { createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { checkJournalFilesystem } from './journal/fs-check.js';
 import { NATIVE_WINDOWS_REFUSAL, prepareJournalDir } from './journal/dir.js';
 import { createFileOps } from './journal/fileops.js';
@@ -537,6 +538,9 @@ function reportStartup(assembled: Assembled, sink: EvidenceSink | undefined): vo
   const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line));
   const alarm = tamperAlarmOf(sink);
   log(assembled.mode === 'enforce' ? enforcePassLine(results, alarm) : watchLine(results, alarm));
+  // Keys in memory can still reach a disk: a warning, never a refusal (draft §13.2).
+  const leaks = assembled.mode === 'enforce' ? memoryLeakWarning(enforceSeamOf(assembled.gate) ?? {}) : undefined;
+  if (leaks !== undefined) log(leaks);
 }
 
 /**
@@ -2714,10 +2718,10 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
   const freeBytes =
     io.freeBytes === undefined
       ? async (): Promise<number> => {
-          const fs = await fileOps.statfs(journal.config.dir);
+          const fs = await fileOps.statfs(resolve(journal.config.dir));
           return Number(fs.bavail) * Number(fs.bsize);
         }
-      : () => io.freeBytes!(journal.config.dir);
+      : () => io.freeBytes!(resolve(journal.config.dir));
   // 19-12 (review I-5): any reference file sink, the default or a configured one, is reopened before this copy sends.
   // A configured one is the sink itself (readEvidenceConfig returns it as it is; carry 22), so its reopen is on it.
   const reopen = fileSinkReopen(sink);

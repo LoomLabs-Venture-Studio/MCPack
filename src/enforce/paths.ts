@@ -3,10 +3,11 @@
  * trusted set"), built from the configuration snapshot, and the one walk both checks share.
  *
  * The private set (the gate user's, no group or other access): the journal directory and every entry below it (its
- * `JOURNAL_SUBDIRS` included); `fileKeyProvider`'s key-file directory, and the key file's macOS ACLs; the manifest;
+ * `JOURNAL_SUBDIRS` included); `fileKeyProvider`'s key-file directory, and the key file's type, that it isn't a link, and its macOS ACLs; the manifest;
  * `config.enforce.paths`; a reference file sink's directory and its entries when it lies outside the journal; and
  * each proxy upstream's `secretFiles` or `secretHeaders` files and their directories (21A-13a and 21B, through
- * {@link PATH_CONTRIBUTORS}).
+ * {@link PATH_CONTRIBUTORS}). The key file, those credential files and their directories are marked `secret`, and nothing
+ * else is: a sticky directory of root's in memory may be above them (`src/enforce/walk.ts`).
  *
  * The trusted set (root's, not writable by group or others): `process.execPath`; `launcher.wrapper` and
  * `serviceFile`; each `PATH` directory of `launcher.env`; each proxy upstream's absolute `command` or `caFile`; and the code trees,
@@ -30,6 +31,8 @@ import type { UpstreamIo, UpstreamLaunch } from './checks/upstream.js';
 import type { EnforceSnapshot } from './config.js';
 import { scanNodeOptions } from './node-options.js';
 import { snapshotFacts } from './snapshot.js';
+import { storageOf } from './storage.js';
+import type { StorageIo } from './storage.js';
 import { inside, judgePaths, systemLstat, systemReaddir, systemText } from './walk.js';
 import type { PathError, PathIo, PathSets, PathStat, PathSubject, PathVerdicts, PrivatePath, TrustedPath } from './walk.js';
 
@@ -54,7 +57,7 @@ export interface PathFacts {
 }
 
 /** The seam members the path checks read (`src/enforce/io.ts` declares them for the gate). */
-export interface PathCheckIo extends PathIo {
+export interface PathCheckIo extends PathIo, StorageIo {
   readonly pathFacts?: Partial<PathFacts>;
 }
 
@@ -67,6 +70,8 @@ export interface PathCheckInput {
   readonly subject?: PathSubject;
   /** Trusted roots the gate's own configuration doesn't name: `mcpack enforce check --upstream-code` (21A-15). */
   readonly extraTrusted?: readonly TrustedPath[];
+  /** Credential files the gate's own configuration doesn't name: `mcpack enforce check --secret`. */
+  readonly extraSecrets?: readonly string[];
 }
 
 /**
@@ -159,16 +164,28 @@ function nonEmpty(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined;
 }
 
+/**
+ * A file's path as its reader opens it: as written, a relative one below the working directory. Never folded with
+ * `resolve`: behind a link, a `..` leads to the parent of the directory the link leads to.
+ */
+export function asOpened(path: string, cwd: string): string {
+  return path.startsWith('/') ? path : `${cwd}/${path}`;
+}
+
 /** The gate's own private paths (draft §1.4, "The private set"). */
 const gatePrivatePaths: PathContributor = ({ config, enforce, gate }, builder) => {
   const journalDir = nonEmpty(member(config.journal, 'dir'));
-  if (journalDir !== undefined) builder.addPrivatePaths([{ path: journalDir, kind: 'tree', mayBeMissing: true }]);
+  if (journalDir !== undefined) {
+    // As given, and folded: the journal is made and opened there (`prepareJournalDir`).
+    const places = new Set([journalDir, posix.normalize(journalDir)]);
+    builder.addPrivatePaths([...places].map((path) => ({ path, kind: 'tree' as const, mayBeMissing: true })));
+  }
   const keyFile = snapshotFacts(config).keyFilePath;
   if (keyFile !== undefined) {
-    const absolute = posix.resolve(gate.cwd, keyFile);
+    const opened = asOpened(keyFile, gate.cwd);
     builder.addPrivatePaths([
-      { path: posix.dirname(absolute), kind: 'leaf' },
-      { path: absolute, kind: 'acl' },
+      { path: posix.dirname(opened), kind: 'leaf', secret: true },
+      { path: opened, kind: 'acl', secret: true, regularFile: true },
     ]);
   }
   const manifest = nonEmpty(member(config.manifest, 'file'));
@@ -209,6 +226,14 @@ const gateTrustedPaths: PathContributor = ({ config, enforce, gate }, builder) =
   builder.addTrustedRoots([{ path: posix.join(posix.resolve(gate.execPath, '..', '..'), 'lib', 'node'), kind: 'tree', optional: true }]);
 };
 
+/** A credential's file and its directory, the directory first. */
+function secretFile(path: string): readonly PrivatePath[] {
+  return [
+    { path: posix.dirname(path), kind: 'leaf', secret: true },
+    { path, kind: 'leaf', secret: true, regularFile: true },
+  ];
+}
+
 /**
  * Each proxy upstream's secret files and their directories (21A-13a; draft §1.3 "A proxy upstream's credentials",
  * §1.4 "The private set"): the directory first, so its parents are judged before the file. The gate reads each file
@@ -222,7 +247,7 @@ const upstreamSecretFiles: PathContributor = ({ config }, builder) => {
     if (typeof files !== 'object' || files === null) continue;
     for (const name of Object.keys(files)) {
       const path = nonEmpty(member(files, name));
-      if (path !== undefined) builder.addPrivatePaths([{ path: posix.dirname(path), kind: 'leaf' }, { path, kind: 'leaf' }]);
+      if (path !== undefined) builder.addPrivatePaths(secretFile(path));
     }
   }
 };
@@ -238,7 +263,7 @@ const httpUpstreamFiles: PathContributor = ({ config }, builder) => {
     const headers = member(upstream, 'secretHeaders');
     for (const name of typeof headers === 'object' && headers !== null ? Object.keys(headers) : []) {
       const path = nonEmpty(member(member(headers, name), 'file'));
-      if (path !== undefined) builder.addPrivatePaths([{ path: posix.dirname(path), kind: 'leaf' }, { path, kind: 'leaf' }]);
+      if (path !== undefined) builder.addPrivatePaths(secretFile(path));
     }
     const ca = nonEmpty(member(upstream, 'caFile'));
     if (ca !== undefined) builder.addTrustedRoots([caFilePath(ca)]);
@@ -338,8 +363,12 @@ function walk(input: PathCheckInput, io: PathCheckIo): PathVerdicts {
     if (uid === undefined) return unexaminable('no user ID');
     const config = (input.config ?? NO_CONFIG) as Readonly<Record<string, unknown>>;
     const gated = gatePathSets({ config, enforce: input.enforce, gate, upstream: upstreamLaunch(input, io, gate) });
-    const sets = input.extraTrusted === undefined ? gated : Object.freeze({ ...gated, trusted: Object.freeze([...gated.trusted, ...input.extraTrusted]) });
-    return judgePaths(sets, { uid }, { platform: gate.platform, wsl: gate.wsl }, io);
+    const sets: PathSets = Object.freeze({
+      private: Object.freeze([...gated.private, ...(input.extraSecrets ?? []).flatMap(secretFile)]),
+      trusted: Object.freeze([...gated.trusted, ...(input.extraTrusted ?? [])]),
+    });
+    const inMemory = (dir: string): boolean => storageOf(dir, io) === 'memory';
+    return judgePaths(sets, { uid }, { platform: gate.platform, wsl: gate.wsl, inMemory }, io);
   } catch (error) {
     // A check never throws: a read that threw instead of answering fails both, as one that can't be examined.
     return unexaminable(codeOf(error));

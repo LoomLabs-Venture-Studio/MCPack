@@ -25,7 +25,7 @@
  *
  * @since v2.0 (Phase 19)
  */
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import type { FileOps } from './fileops.js';
 
 /**
@@ -121,7 +121,8 @@ function errorCode(err: unknown): unknown {
 export async function checkJournalFilesystem(dir: string, options: FsCheckOptions): Promise<FsCheckResult> {
   if ((options.platform ?? process.platform) !== 'linux') return { checked: false, type: null, warning: null };
 
-  let path = dir;
+  // Where `prepareJournalDir` makes and opens it: behind a link, a `..` as written leads elsewhere.
+  let path = resolve(dir);
   let type: number;
   for (;;) {
     try {

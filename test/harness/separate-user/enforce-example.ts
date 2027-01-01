@@ -52,6 +52,7 @@ import { canonicalise, checkDelivery, checkHoldArgHashes, parseLedger } from '..
 import type { ExpectedDelivery } from '../../../examples/e2e/ledger.js';
 import { LARGE_REFUND, LOOKUP, SMALL_REFUND, UNPLANNED_REFUND, agentOwnKeys } from '../../../examples/e2e/requests.js';
 import { HEALTHY_IO_SOURCE } from '../../support/enforce.js';
+import { checkDevShm } from './dev-shm.js';
 import { TOOL_URL, stageTool, toolLayoutOf, KEYS_DIR } from './tool-layout.js';
 
 // ─── Settings ──────────────────────────────────────────────────────────────────
@@ -147,6 +148,12 @@ export function withNodeFlags(fixture: string, knows: boolean = KNOWS_DISABLE_SI
   if (!knows) return fixture;
   if (fixture.split('/usr/bin/node ').length !== 2) throw new Error("enforce-example: the fixture launcher doesn't run /usr/bin/node exactly once");
   return fixture.replace('/usr/bin/node ', `/usr/bin/node ${DISABLE_SIGUSR1} `);
+}
+
+/** The fixture launcher with the line the reference launcher of the enforce page adds: no core dumps, the servers it starts included. */
+export function withNoCoreDumps(fixture: string): string {
+  if (fixture.split('\numask 077\n').length !== 2) throw new Error("enforce-example: the fixture launcher doesn't set umask 077 exactly once");
+  return fixture.replace('\numask 077\n', '\numask 077\nulimit -c 0\n');
 }
 
 /** The fixture launcher, its paths under `root` (unchanged when `root` is ''). Each path must be replaced exactly once. */
@@ -305,7 +312,7 @@ function stage(root: string, dry: boolean): void {
 
   // The reference launcher (§1.3).
   dir(dirname(layout.launcher), 0o755);
-  writeFileSync(layout.launcher, launcherText(withNodeFlags(readFileSync(FIXTURE_LAUNCHER, 'utf8')), at), { mode: 0o755 });
+  writeFileSync(layout.launcher, launcherText(withNodeFlags(withNoCoreDumps(readFileSync(FIXTURE_LAUNCHER, 'utf8'))), at), { mode: 0o755 });
   chmodSync(layout.launcher, 0o755);
   say(`the reference launcher: ${layout.launcher}`);
 
@@ -846,7 +853,7 @@ export function setProfile(ctx: Ctx, profile: 'flow' | 'perl' | 'tool'): void {
   writeFileSync(file, `${JSON.stringify(deployment, null, 2)}\n`);
 }
 
-/** `installed`: the layout through `mcpack enforce check`, the launcher's refusal of arguments, and the grant's limits. */
+/** `installed`: the layout through `mcpack enforce check`, credential files below `/dev/shm`, the launcher's refusal of arguments, and the grant's limits. */
 async function legInstalled(ctx: Ctx): Promise<void> {
   const { layout } = ctx;
   const args = [
@@ -884,6 +891,7 @@ async function legInstalled(ctx: Ctx): Promise<void> {
       `exit ${String(run.status)}: ${JSON.stringify(checks)} ${run.stderr}`,
     );
     note('installed', `the same command's other checks on this runner: ${checks.map((entry) => `${entry.id} ${entry.status}`).join('; ')} (sudo: ${of('sudo').detail || 'no detail'})`);
+    checkDevShm(ctx, installed, { asAccount, check });
   }
 
   // The launcher refuses any argument (exit 64), whoever runs it.

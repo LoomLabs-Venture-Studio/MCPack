@@ -54,7 +54,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { request } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
@@ -65,6 +65,7 @@ import { MRTR_PROTOCOL_VERSION } from '../../src/holds/mrtr.js';
 import { createFileOps } from '../../src/journal/fileops.js';
 import { inspectJournal } from '../../src/journal/recover.js';
 import { completeLines } from '../support/complete-lines.js';
+import { tokenPath } from './approver-token.js';
 
 // ─── Setup ─────────────────────────────────────────────────────────────────────
 
@@ -236,7 +237,7 @@ function newDeployment(): Deployment {
   return {
     root,
     journal,
-    token: join(root, 'approver.token'),
+    token: tokenPath(basename(root), join(root, 'approver.token')),
     manifest: join(root, 'manifest.json'),
     socket: join(journal, 'approver', 'approver.sock'),
     log: join(root, 'rc19.log'),
@@ -836,7 +837,10 @@ async function main(): Promise<number> {
 
   out('\nAfterwards');
   check('Z1', await until(() => serverPids().length === 0, 10_000), 'no RC19 server process is left', `pids ${serverPids().join(', ')}`);
-  for (const root of roots) rmSync(root, { recursive: true, force: true });
+  for (const root of roots) {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(tokenPath(basename(root), join(root, 'approver.token')), { force: true });
+  }
   const left = readdirSync(tmpdir()).filter((name) => name.startsWith(DIR_PREFIX));
   check('Z2', left.length === 0, `no ${DIR_PREFIX}* deployment is left in the OS temp directory`, left.join(', '));
   const boardAfter = existsSync(BOARD_ROOT) ? readdirSync(BOARD_ROOT).sort().join(',') : null;
@@ -849,7 +853,10 @@ async function main(): Promise<number> {
 const watchdog = setTimeout(() => {
   out(`FAIL  the self-check did not finish within ${TOTAL_TIMEOUT_MS / 60_000} minutes`);
   for (const session of sessions) if (alive(session.pid)) process.kill(session.pid, 'SIGKILL');
-  for (const root of roots) rmSync(root, { recursive: true, force: true });
+  for (const root of roots) {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(tokenPath(basename(root), join(root, 'approver.token')), { force: true });
+  }
   process.exit(1);
 }, TOTAL_TIMEOUT_MS);
 watchdog.unref();

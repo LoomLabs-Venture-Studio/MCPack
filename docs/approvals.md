@@ -235,7 +235,7 @@ For local development only: a static approver whose bearer token is read from a 
 ```ts
 developerApprover: {
   principal: { issuer: 'static', subject: 'dev-approver', tenant: 'local', userKey: '["static","dev-approver"]', role: 'finance' },
-  tokenFile: '/path/to/approver.token', // one token, 43 to 512 base64url characters
+  tokenFile: '/dev/shm/mcpack-approver/approver.token', // one token, 43 to 512 base64url characters
 },
 ```
 
@@ -521,11 +521,12 @@ Write the approver's own token, issued for the approver API's audience (`identit
 
 ```sh
 # However your identity provider issues it; the file must be mode 600 or stricter.
-(umask 077 && my-idp-cli token --audience https://approver.example.com > approver.token)
-mcpack-approve list --status pending --socket /path/to/approver.sock --token-file approver.token
+# /dev/shm is in memory on Linux. On macOS, which has none, use any private file.
+rm -rf /dev/shm/mcpack-approver && mkdir -m 700 /dev/shm/mcpack-approver && (umask 077 && my-idp-cli token --audience https://approver.example.com > /dev/shm/mcpack-approver/approver.token)
+mcpack-approve list --status pending --socket /path/to/approver.sock --token-file /dev/shm/mcpack-approver/approver.token
 ```
 
-The token must be one RFC 6750 bearer token (letters, digits, `-._~+/`, then any `=` padding), at most 8,192 characters. An agent's token for the MCP endpoint is refused here (401): one token never serves both. Tokens expire: write a fresh one to the file when the API answers 401.
+The token must be one RFC 6750 bearer token (letters, digits, `-._~+/`, then any `=` padding), at most 8,192 characters. An agent's token for the MCP endpoint is refused here (401): one token never serves both. Tokens expire: when the API answers 401, run the whole command again for a fresh one. The directory is gone after a restart, and on many systems after your last logout, and then another account can take the name; `rm` or `mkdir` then fails and nothing is written. If the name stays taken, use another name for the directory, here and in `--token-file`.
 
 ### With the developer approver
 
@@ -533,8 +534,11 @@ Enable the developer approver, start the approver listener on its default socket
 
 ```sh
 # One token of 256 random bits, in a file only you can read (mode 600 from the start).
-(umask 077 && node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))" > approver.token)
+# Run the whole line for the first token and for each fresh one.
+rm -rf /dev/shm/mcpack-approver && mkdir -m 700 /dev/shm/mcpack-approver && (umask 077 && node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))" > /dev/shm/mcpack-approver/approver.token)
 ```
+
+The directory is gone after a restart, and on many systems after your last logout, and then another account can take the name; `rm` or `mkdir` then fails and nothing is written. If the name stays taken, use another name for the directory, here, in `tokenFile` and in `--token-file`.
 
 ```ts
 const server = await createMCPackServer({
@@ -543,7 +547,7 @@ const server = await createMCPackServer({
   identity: { static: { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: '["static","stdio"]', role: 'agent' } },
   developerApprover: {
     principal: { issuer: 'static', subject: 'dev-approver', tenant: 'local', userKey: '["static","dev-approver"]', role: 'finance' },
-    tokenFile: '/path/to/approver.token',
+    tokenFile: '/dev/shm/mcpack-approver/approver.token',
   },
 });
 const listener = await server.createApproverListener(); // <journal.dir>/approver/approver.sock
@@ -554,10 +558,10 @@ Run `mcpack-approve` as the same OS user. For a deployment with a journal, as he
 ### Commands
 
 ```sh
-mcpack-approve list --status pending --journal /var/lib/mcpack/payments --token-file approver.token
-mcpack-approve show hold_… --journal /var/lib/mcpack/payments --token-file approver.token
-mcpack-approve approve hold_… --digest sha384:… --journal /var/lib/mcpack/payments --token-file approver.token
-mcpack-approve deny hold_… --journal /var/lib/mcpack/payments --token-file approver.token
+mcpack-approve list --status pending --journal /var/lib/mcpack/payments --token-file /dev/shm/mcpack-approver/approver.token
+mcpack-approve show hold_… --journal /var/lib/mcpack/payments --token-file /dev/shm/mcpack-approver/approver.token
+mcpack-approve approve hold_… --digest sha384:… --journal /var/lib/mcpack/payments --token-file /dev/shm/mcpack-approver/approver.token
+mcpack-approve deny hold_… --journal /var/lib/mcpack/payments --token-file /dev/shm/mcpack-approver/approver.token
 ```
 
 | Command | What it does |
@@ -586,8 +590,8 @@ Options are strict: an unknown option, a repeated one, an empty value or one tha
 `approve` and `deny` decide on the hold as it is when they run: they fetch its view, print it (`Approving:` or `Denying:` and the same lines as `show`), and send that view's statement digest. To make sure the decision binds to the statement you reviewed, pass the digest `show` printed:
 
 ```sh
-mcpack-approve show hold_… --token-file approver.token        # review; note the statement digest
-mcpack-approve approve hold_… --digest sha384:… --token-file approver.token
+mcpack-approve show hold_… --token-file /dev/shm/mcpack-approver/approver.token        # review; note the statement digest
+mcpack-approve approve hold_… --digest sha384:… --token-file /dev/shm/mcpack-approver/approver.token
 ```
 
 If the hold's statement digest isn't the one given, nothing is decided and the command exits 1. After a decision, repeating the same decision prints the hold's current status (exit 0, nothing runs again); the other decision is refused with `already_decided`. An approval whose run is then refused at its checks (for example `caller_inactive`) exits 1 and says the call will not run. A decision the gate can't take yet is refused with a hint to try again later and exits 1; the hold stays pending. `clock_unavailable` is one: while the server's system clock is more than 5 s behind the time the gate has already reached, it decides nothing, and the CLI says the server's clock went backwards.
@@ -600,7 +604,7 @@ Every string that comes from the API, including hold IDs, tool names, reasons an
 
 ### The token file and the socket
 
-- **The token file** passes the developer approver's file checks before it is read: a regular file, not a symlink, owned by you, mode `600` or stricter, at most 16 KiB. It must hold one bearer token (RFC 6750 characters, at most 8,192; surrounding whitespace such as the trailing newline is ignored): a verified approver token, or the developer approver's static token (43 to 512 base64url characters). The error texts name "the developer approver's token file" for both kinds. The token is never read from the command line or the environment (both are visible to other processes), and no output or error repeats it.
+- **The token file** passes the developer approver's file checks before it is read: a regular file, not a symlink, owned by you, mode `600` or stricter, at most 16 KiB; on Linux, over the socket or a loopback address, in memory (`tmpfs` or `ramfs`, such as `/dev/shm`). There a file on a disk is refused before it is read and before anything is connected ([keys at rest](enforce-mode.md#keys-at-rest)). MCPack goes by the address as written: the socket, `localhost`, a `127.` address and `[::1]` count as this machine. Another name or address of the same machine (its host name, `0.0.0.0`) is treated as remote, so its token file isn't judged. Every account can create names in `/dev/shm`, so write the token with the [whole command](#with-a-verified-approver-token), for the first token and each fresh one. It must hold one bearer token (RFC 6750 characters, at most 8,192; surrounding whitespace such as the trailing newline is ignored): a verified approver token, or the developer approver's static token (43 to 512 base64url characters). The error texts name "the developer approver's token file" for both kinds. The token is never read from the command line or the environment (both are visible to other processes), and no output or error repeats it.
 - **The socket** is checked before the token file is even read, and again before each request: a socket (not a symlink) owned by you, in a directory that is not a symlink, is owned by you and has mode `700`. Anything else, or no socket at the path (the listener isn't running), exits 1 and nothing is sent.
 
 ### Exit status

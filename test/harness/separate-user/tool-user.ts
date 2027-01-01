@@ -389,7 +389,7 @@ function checkLayout(ctx: Ctx): void {
   const { layout } = ctx;
   // MCPack's own check, with the paths of the tool server beside the gate's.
   const args = ['--gate-user', 'mcpack-gate', '--journal', TOOL.journal, '--keys', join(layout.keysDir, 'keys.json'), '--manifest', TOOL.manifest];
-  args.push('--path', TOOL.gateToken, '--ca', TOOL.ca, '--wrapper', layout.launcher, '--script', join(layout.gateDir, 'gate.mjs'));
+  args.push('--secret', TOOL.gateToken, '--ca', TOOL.ca, '--wrapper', layout.launcher, '--script', join(layout.gateDir, 'gate.mjs'));
   args.push('--upstream-code', TOOL.code, '--service-file', TOOL.unit, '--json');
   const run = spawnSync(layout.node, [join(layout.gateDir, 'node_modules/@llvs/mcpack/dist/bin/mcpack.js'), 'enforce', 'check', ...args], { encoding: 'utf8', timeout: WAIT_MS, cwd: '/' });
   const checks = (JSON.parse(run.stdout || '{"checks":[]}') as { checks: { id: string; status: string }[] }).checks;

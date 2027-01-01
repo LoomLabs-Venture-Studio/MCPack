@@ -30,6 +30,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { rootPaths } from './rc21a-server.js';
+import { removeRootTokens } from './approver-token.js';
 import { parseLog } from './rc21a-upstream.mjs';
 import type { Json } from './rc21a-upstream.mjs';
 import { FAULTS, UPSTREAM_ID } from './rc21c-server.js';
@@ -269,6 +270,7 @@ async function main(): Promise<number> {
       out(`FAIL  RC21C server processes left behind: ${left.join(', ')}`);
     }
     rmSync(dir, { recursive: true, force: true });
+    removeRootTokens(dir, ['watch', 'enforce', 'control', 'fault']);
   }
   out(`\n${failed === 0 ? 'rc21c self-check: PASS' : `rc21c self-check: FAIL (${[...new Set(failures)].join(', ')})`}: ${passed} passed, ${failed} failed`);
   return failed === 0 ? 0 : 1;

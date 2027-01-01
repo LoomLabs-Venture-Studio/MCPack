@@ -734,7 +734,7 @@ jobs:
       - name: The sudo and doas vectors against real sudo and OpenDoas (and CTO note 1's sudo.conf case)
         run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/policy-vectors.ts --run
 
-      - name: 'Leg installed: mcpack enforce check on the installed layout, the launcher and the grant''s limits'
+      - name: 'Leg installed: mcpack enforce check on the installed layout, credential files below /dev/shm, the launcher and the grant''s limits'
         run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/enforce-example.ts run --leg installed
 
       - name: 'Leg flow: T-J4 (ii), LA, an approval through TLS, AP-6, the listener failover, the ledger and the auditor'

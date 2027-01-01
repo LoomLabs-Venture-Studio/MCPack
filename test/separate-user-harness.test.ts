@@ -25,6 +25,7 @@ import { describe, expect, it } from 'vitest';
 import { IDENTITY, UPSTREAM_FILES, launcherText, withNodeFlags, layoutOf, packageClosure } from './harness/separate-user/enforce-example.js';
 import { PARSER_ONLY, PROBE_PATH, comparedCases } from './harness/separate-user/policy-vectors.js';
 import { selfCheck } from './harness/separate-user/self-check.js';
+import { PAGE_MKDIR } from './harness/separate-user/dev-shm.js';
 import { PAGE_COMMAND, TOOL_FILES, TOOL_URL, pageChecks, pageProblems, toolLayoutOf, toolUnit } from './harness/separate-user/tool-layout.js';
 import { FAULTS } from './harness/separate-user/tool-user.js';
 import { credentialCommands, encryptAgainCommands, diskMounts, keyCommands, keyIdsOf, keysUnit, ownKeysCommands } from './harness/separate-user/keys-service.js';
@@ -487,6 +488,10 @@ describe('the tool server as its own user (21B contracts §6.3)', () => {
     const commands = script.filter((line) => /^(openssl|printf|rm) /.test(line));
     expect(commands).toHaveLength(5);
     expect(page).toContain(`${commands.join('\n')}\n`);
+  });
+
+  it('the documented command for a test in /dev/shm is the one the job runs', () => {
+    expect(page).toContain(`\n${PAGE_MKDIR}\n`);
   });
 
   it("the page's commands write the server's files as the server's user, never as root", () => {

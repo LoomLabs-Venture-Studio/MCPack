@@ -4,7 +4,7 @@
  * (`root`, `privileges`, `owner`, `mode`, `secrets`, `sudo`, `wsl`) and prints each result on its own line. The other five
  * (`ancestor_user`, `launcher`, `upstream`, `developer_approver`, `declaration`) are about the gate's own process and
  * configuration: they print `not run here`, a word only this command uses, never the gate's report. `secrets` judges the
- * file `--keys` names; without one it has nothing to judge, and prints `not run here` too.
+ * files `--keys` and `--secret` name; without one it has nothing to judge, and prints `not run here` too.
  *
  * Which user it judges (C21A-R2-7): without `--gate-user`, the user running it, which must not be root; with it, that
  * account, whoever runs the command (the account's IDs and groups come from `id`, which any user may run; reading
@@ -50,6 +50,11 @@ export interface EnforceCheckArgs {
   readonly script?: string;
   readonly upstreamCode?: readonly string[];
   readonly path?: readonly string[];
+  /**
+   * Credential files (`secretFiles`, `secretHeaders`): private like `--path`'s, and in memory. A sticky directory of
+   * root's in memory may be above them. A repeated file is judged once.
+   */
+  readonly secret?: readonly string[];
   /** The CA files of HTTP upstreams (`caFile`): root's, where `--path` would judge them as private. A repeated file is judged once. */
   readonly ca?: readonly string[];
 }
@@ -75,7 +80,7 @@ export type EnforceCheckOutcome =
 const RUNS: readonly EnforceCheckId[] = ['root', 'privileges', 'owner', 'mode', 'secrets', 'sudo', 'wsl'];
 const NOT_RUN: Readonly<Record<string, string>> = Object.freeze({
   ancestor_user: "it judges the gate's own process, which doesn't exist yet",
-  secrets: 'it judges the key file, and --keys names none',
+  secrets: 'it judges key and credential files, and neither --keys nor --secret names one',
   launcher: "it judges the gate's own process, which doesn't exist yet",
   upstream: "it judges the configuration's proxy upstreams, which this command isn't given",
   developer_approver: "it judges the gate's configuration, which this command isn't given",
@@ -113,10 +118,12 @@ function usageProblem(args: EnforceCheckArgs): string | undefined {
     return `--upstream-code is given at most ${ENFORCE_LIMITS.upstreamCode} times`;
   }
   if ((args.path?.length ?? 0) > ENFORCE_LIMITS.paths) return `--path is given at most ${ENFORCE_LIMITS.paths} times`;
+  if ((args.secret?.length ?? 0) > ENFORCE_LIMITS.paths) return `--secret is given at most ${ENFORCE_LIMITS.paths} times`;
   if ((args.ca?.length ?? 0) > ENFORCE_LIMITS.upstreamCode) return `--ca is given at most ${ENFORCE_LIMITS.upstreamCode} times`;
   for (const [flag, values] of [
     ['--upstream-code', args.upstreamCode ?? []],
     ['--path', args.path ?? []],
+    ['--secret', args.secret ?? []],
     ['--ca', args.ca ?? []],
   ] as const) {
     for (const value of values) {
@@ -167,6 +174,14 @@ function configOf(args: EnforceCheckArgs): object {
   });
 }
 
+/**
+ * A path without its `//` and `/./`, so a file named twice is one file. Not `posix.normalize`: behind a link a `..`
+ * leads elsewhere, and a trailing slash keeps the gate from opening the file, so both stay to be judged as given.
+ */
+function samePath(path: string): string {
+  return path.replace(/\/(?:\.?\/)+/g, '/');
+}
+
 /** The status word and detail one result prints as, on one line: `pass` and `fail` as the gate's report words them. */
 function lineOf(result: EnforceCheckResult): string {
   return result.status === 'declared' || result.status === 'unreadable'
@@ -198,8 +213,10 @@ export function runEnforceCheckCommand(args: EnforceCheckArgs, reads: EnforceIo 
   const subject: PathSubject | undefined = account === undefined ? undefined : { uid: account.uid };
   const extraTrusted: readonly TrustedPath[] = [
     ...(args.upstreamCode ?? []).map((path) => ({ path, kind: 'tree' as const })),
-    ...[...new Set((args.ca ?? []).map((path) => posix.normalize(path)))].map(caFilePath),
+    // A `..` and a `/.` at the end stay, as in {@link samePath}.
+    ...[...new Set((args.ca ?? []).map((path) => (/\/\.\.(\/|$)|\/\.$/.test(path) ? samePath(path) : posix.normalize(path))))].map(caFilePath),
   ];
+  const extraSecrets = [...new Set((args.secret ?? []).map(samePath))];
   const ran = runEnforceCheck(
     {
       enforce: snapshotOf(args),
@@ -209,10 +226,11 @@ export function runEnforceCheckCommand(args: EnforceCheckArgs, reads: EnforceIo 
       ...(args.gateUser === undefined ? {} : { gateUser: args.gateUser }),
       ...(policyRoot === undefined ? {} : { policyRoot }),
       ...(extraTrusted.length === 0 ? {} : { extraTrusted }),
+      ...(extraSecrets.length === 0 ? {} : { extraSecrets }),
     },
     reads,
     // Another account's IDs and groups replace what `root` and `privileges` read of this process.
-    RUNS.filter((id) => (id !== 'secrets' || args.keys !== undefined) && (account === undefined || (id !== 'root' && id !== 'privileges'))),
+    RUNS.filter((id) => (id !== 'secrets' || args.keys !== undefined || extraSecrets.length > 0) && (account === undefined || (id !== 'root' && id !== 'privileges'))),
   );
   const results =
     account === undefined ? ran : [...ran, judgeRoot([account.uid]), judgePrivileges(userPrivileges(reads, account))].sort(byOrder);
