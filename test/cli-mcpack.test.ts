@@ -70,6 +70,7 @@ import { readUpstreams } from '../src/proxy.js';
 import type { KeyProvider } from '../src/keys/provider.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble } from '../src/serve.js';
+import { OS_ADDED } from './support/child-env.js';
 import { assembleEnforcing } from './support/enforce.js';
 import { createMemoryStateStore } from '../src/state/memory-store.js';
 import type { StateStore } from '../src/state/store.js';
@@ -1603,7 +1604,7 @@ describe('BIN-8: manifest pins', () => {
     vi.stubEnv('MCPACK_PINS_NOT_PASSED', 'not for the upstream');
     const run = await pinsOf('env-tools', ['--upstream', 'tracker', '--env', 'MCPACK_PINS_PASSED', '--env', 'MCPACK_PINS_UNSET', '--env', 'MCPACK_PINS_PASSED']);
     expect(run.code).toBe(MCPACK_EXIT.ok);
-    expect((JSON.parse(run.stdout) as { name: string }[]).map((tool) => tool.name)).toEqual(['env_MCPACK_PINS_PASSED', 'env_PATH']);
+    expect((JSON.parse(run.stdout) as { name: string }[]).map((tool) => tool.name)).toEqual(['env_MCPACK_PINS_PASSED', 'env_PATH', ...OS_ADDED.map((name) => `env_${name}`)]);
   });
 
   it.each([

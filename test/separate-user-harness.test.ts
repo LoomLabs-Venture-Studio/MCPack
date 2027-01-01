@@ -284,7 +284,8 @@ describe('the separate-user job', () => {
     expect(trees).not.toMatch(/\|\s*head\b/);
   });
 
-  describe('the trees step against stand-ins for id, dpkg, apt-get and apt-cache (nothing real is installed or changed)', () => {
+  // Linux only: the step is written for the Ubuntu runner (apt and dpkg, GNU `find -perm /022` and `stat -c`).
+  describe.skipIf(process.platform !== 'linux')('the trees step against stand-ins for id, dpkg, apt-get and apt-cache (nothing real is installed or changed; Linux only: apt, dpkg, GNU find)', () => {
     const INSTALLED = '5.38.2-3.2ubuntu0.7';
     const CANDIDATE = '5.38.2-3.2ubuntu0.8';
     const PKG = 'perl-modules-5.38';
