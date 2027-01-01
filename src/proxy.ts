@@ -1,5 +1,5 @@
 import { connectClientBackend, createBuildBackend, listAllTools, loadClientClass, ownKeysOnce, readOnce, stoppedFailure } from './backend.js';
-import type { ClientBackend, ToolBackend } from './backend.js';
+import type { ClientBackend, ToolBackend } from './backend-types.js';
 import { readConfiguredTools } from './build.js';
 import { hasLoneSurrogate } from './canonical.js';
 import { escapeForDisplay } from './display.js';

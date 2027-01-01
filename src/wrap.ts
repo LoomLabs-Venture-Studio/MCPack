@@ -1,5 +1,5 @@
 import { createWrapBackend, snapshotToolDefinitions } from './backend.js';
-import type { WrappableServer } from './backend.js';
+import type { WrappableServer } from './backend-types.js';
 import { WRAP_CONFIG_KEYS, assemble, checkAtStartup, servingSurface, snapshotForStartup, startAssembled } from './serve.js';
 import type { AssembleInternals } from './serve.js';
 import type { MCPackConfig, MCPackServer, ToolDefinition } from './types.js';

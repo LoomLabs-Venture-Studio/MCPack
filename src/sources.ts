@@ -8,7 +8,7 @@
  * @since v2.0 (Phase 21)
  */
 import { ToolListPageError, toolListPageText } from './backend.js';
-import type { ClientBackend, ToolBackend } from './backend.js';
+import type { ClientBackend, ToolBackend } from './backend-types.js';
 import type { UpstreamMetrics } from './http-monitor.js';
 import type { ServerInput } from './serve.js';
 

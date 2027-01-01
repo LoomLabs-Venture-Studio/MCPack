@@ -4,7 +4,7 @@ import { filteredResult, isNotSent, toolFailure } from './backend.js';
 import { createAnswerCheck } from './engine/answer-check.js';
 import type { AnswerChecker } from './engine/answer-check.js';
 import { hasResponseHook } from './engine/response.js';
-import type { GateHandlerContext, ToolBackend } from './backend.js';
+import type { GateHandlerContext, ToolBackend } from './backend-types.js';
 import { RESERVED_TOOLS } from './contracts.js';
 import type { CallToolArguments, GateMode, Principal } from './contracts.js';
 import type { MCPackEngine } from './core.js';

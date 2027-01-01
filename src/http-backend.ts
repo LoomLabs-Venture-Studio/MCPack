@@ -19,7 +19,7 @@ import {
   connectClientBackend,
   loadClientClass,
 } from './backend.js';
-import type { ClientBackend } from './backend.js';
+import type { ClientBackend } from './backend-types.js';
 import { LoginGuard } from './http-login.js';
 import { UpstreamMonitor, withheldLine } from './http-monitor.js';
 import type { UpstreamMetrics } from './http-monitor.js';
