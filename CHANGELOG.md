@@ -28,6 +28,10 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 - **[The tool server with its own user](./docs/enforce-mode.md#the-tool-server-as-its-own-user) keeps its credential and private key only in memory,** in `/run/mcpack-tool`. The page had them in `/srv/mcpack-tool`, on the disk. If yours are there, make new ones and delete the old.
 - **To upgrade an enforce deployment:** put the files in memory, change the paths, add the statement and raise `deployment.generation` once. With the same keys and credentials no hold or plan ends ([keys at rest](./docs/enforce-mode.md#keys-at-rest)).
 
+### What the pages and one message claim
+
+- **The approver API's startup error no longer names `config.developerApprover`,** which approves nothing in 2.0. It asks for `identity.verifier` and `identity.resources.approver`.
+
 ### A plan must say how many calls where no cap does
 
 - **`declare_intent` refuses a plan with no `max_calls` for a tool that needs a plan and has no cap for the caller's role (`plan.no_limit`, breaking).** Before, it was held with a limit of 1,000,000,000 calls, so approving it set no limit in practice. The answer is the usual `Plan denied.`; no hold is made. Watch mode records it as a would-be denial (`plan_caps`). The tool's description now says to give `max_calls` for every tool.

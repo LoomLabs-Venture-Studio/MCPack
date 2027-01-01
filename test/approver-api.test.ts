@@ -1587,7 +1587,7 @@ describe('the served deployment: the queue on the handle, the hooks, the approve
       listener: false,
     });
     await expect(d.surface.createApproverListener()).rejects.toThrow(
-      'MCPack: the approver API needs identity.verifier and identity.resources.approver (its own audience), or config.developerApprover.',
+      'MCPack: the approver API needs identity.verifier and identity.resources.approver (its own audience).',
     );
   });
 });
