@@ -10,7 +10,8 @@
  * - **A turn** covers the reads, the judgement and the batch being queued,
  *   never the wait for the disk, an engine, a tool or an approver. So the
  *   next one is judged on what the last one wrote, and one flush carries
- *   them all.
+ *   them all. One exception: a hold that needs a new block of seals waits
+ *   in its turn for the flush that reserves it.
  * - **Order.** One person's requests go in the order they came, also when one
  *   has to try again. People go round: each gets one turn before anybody gets
  *   a second, so one person's many requests don't keep the others waiting.
