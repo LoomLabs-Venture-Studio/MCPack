@@ -41,7 +41,8 @@ import { runStartupSwitch } from '../../src/journal/switch.js';
 import type { SwitchReport } from '../../src/journal/switch.js';
 import { keyCheckValue } from '../../src/keys/provider.js';
 import type { LoadedKey, LoadedKeyRing } from '../../src/keys/provider.js';
-import { sweepPlans } from '../../src/plans/over-time.js';
+import { DEFAULT_UNUSED_BURST, everyLimit } from '../../src/plans/admission.js';
+import { sweepAdmission, sweepPlans } from '../../src/plans/over-time.js';
 import { snapshotRoleConfig } from '../../src/roles.js';
 import type { Rulebook } from '../../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../../src/rulebook/validate.js';
@@ -358,7 +359,8 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
       hanging.clear();
       for (const go of waiting.splice(0)) go();
     },
-    // As the gate's sweep (gate.ts): a dead letter is kept for its tool's retention; then the plans that have expired.
+    // As the gate's sweep (gate.ts): a dead letter is kept for its tool's retention; then the plans that have expired, and
+    // the admission records that limit nobody.
     async sweep() {
       const report = await createHoldStore({
         store,
@@ -369,6 +371,7 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
         deadLetterMs: (tool) => deadLetterRetentionMs(Object.hasOwn(rb.tools, tool) ? rb.tools[tool] : undefined),
       }).sweep();
       await sweepPlans(store, { now: clock.now() });
+      await sweepAdmission(store, { now: clock.now(), limits: everyLimit(rb), burst: DEFAULT_UNUSED_BURST });
       return report;
     },
     settled,

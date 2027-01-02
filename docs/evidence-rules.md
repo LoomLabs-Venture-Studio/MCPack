@@ -104,7 +104,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.required` | `denied` | The tool needs a plan, and the call has no `plan_handle`. |
 | `plan.seal_limit` | `plan` (deny) | Sealing the held plan's request failed: the request key's seal budget is used up, or the store failed. |
 | `plan.sensitive_without_targets` | `plan` (deny) | The plan includes a tool whose target is marked sensitive, without naming targets for it. |
-| `plan.store_contention` | `plan` (deny) | Creating the plan lost to other writes 8 times in a row. |
+| `plan.store_contention` | `plan` (deny) | The gate was too busy to create the plan; no limit refused it. Other writes came first 256 times, it took more than 10 seconds, or too many requests for plans and holds waited in this copy: 256 of one person, or 2,048 in all. |
 | `plan.store_refused` | `plan` (deny) | The store refused the batch that creates the plan. This record is written as best it can be. |
 | `plan.target_not_in_plan` | `denied` | The call's target, or one of its elements, isn't among the plan's targets for the tool. |
 | `plan.target_pattern` | `plan` (deny) | A target in the plan doesn't fit the tool's target rule: its pattern, its parts or its length, or it isn't a scalar. |
@@ -150,7 +150,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.rules_changed` | `completed`, `dead_letter` (deny) | A run on approval was refused: the rules no longer allow the call exactly as approved. With the rule that decided it (`rules.forbidden`, `rules.deny`, `rules.other_hold`, or a usage refusal). |
 | `hold.run` | `authorized` | A run on approval may go ahead. The record names the hold, carries the approval, and is on the disk before the tool sees the call. |
 | `hold.seal_limit` | `denied` | The call would be held, but the request key's seal budget can't supply the seals a hold needs. |
-| `hold.store_contention` | `denied` | Creating the hold lost to other writes 8 times in a row. |
+| `hold.store_contention` | `denied` | The gate was too busy to create the hold; no limit refused it. The bounds are those of `plan.store_contention`. |
 | `hold.store_refused` | `denied` | The store refused to create the hold, or taking seals failed. |
 | `hold.switch` | `uncertain` | A run on approval was still running when a content-key or hash-method switch closed what the old setting made. A switch runs at a start, with every other copy stopped, so the copy running it had stopped. It becomes a dead letter. With `hold.uncertain`. |
 | `hold.threshold` | `held` | The rulebook holds the call: its measure plus the person's usage in the window is over the tool's `approvalThreshold` (0 holds every call). |

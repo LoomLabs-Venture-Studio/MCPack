@@ -42,6 +42,12 @@
  *   stored position starts at the beginning of the outbox. A retry, a restart
  *   or another copy taking the duty can deliver an event again with the same
  *   `eventId`; subscribers deduplicate by it.
+ * - **Passing over.** A position also moves past events outside a
+ *   subscriber's scope, without a delivery, so that a subscriber with no holds
+ *   of its own doesn't hold them in the outbox for ever. It moves only while
+ *   the subscriber has nothing queued or in flight (a `missed` count waits
+ *   with queued events), to
+ *   the last event read (on disk): at most one commit per subscriber per read.
  *
  * Events carry no authority (TM-65): nothing here changes hold state.
  *
@@ -173,6 +179,7 @@ export interface HoldEventSubscriberStatus {
   readonly queued: number;
   /** Events dropped since the last delivery that carried a `missed` count. */
   readonly missed: number;
+  /** The position: acknowledged, or passed over because out of scope. */
   readonly ackedThroughSeq: number;
   readonly delivering: boolean;
   readonly delivered: number;
@@ -191,7 +198,7 @@ export interface HoldEventDeliveryStatus {
   readonly malformed: number;
   /** Outbox reads that failed (retried at the next poll). */
   readonly readFailures: number;
-  /** Acknowledged positions that could not be stored (stored again with the next acknowledgement). */
+  /** Acknowledged or passed-over positions that could not be stored (tried again later). */
   readonly cursorFailures: number;
   readonly subscribers: readonly HoldEventSubscriberStatus[];
 }
@@ -383,6 +390,8 @@ interface Lane {
   /** Events at or below this were acknowledged before this duty started. */
   from: number;
   acked: number;
+  /** The position known to be in the store. */
+  stored: number;
   queue: Queued[];
   missed: number;
   busy: boolean;
@@ -438,6 +447,7 @@ export function createHoldEventDelivery(
     cursorKey: `${CURSOR_PREFIX}${encodeURIComponent(subscriber.name)}`,
     from: 0,
     acked: 0,
+    stored: 0,
     queue: [],
     missed: 0,
     busy: false,
@@ -454,6 +464,8 @@ export function createHoldEventDelivery(
   /** Paused (plan 19-12): this copy lost the delivery duty. A send that finishes then hands nothing on. */
   let suspended = false;
   let readThrough = 0;
+  /** The highest `seq` of an event handed to the lanes or found to be in no one's scope. */
+  let lastEvent = 0;
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let loading: Promise<void> | undefined;
   let reading: Promise<void> = Promise.resolve();
@@ -469,27 +481,35 @@ export function createHoldEventDelivery(
   const loadCursors = async (): Promise<void> => {
     for (const lane of lanes) {
       try {
-        lane.from = lane.acked = storedSeq((await store.get(lane.cursorKey))?.value);
+        lane.from = lane.acked = lane.stored = storedSeq((await store.get(lane.cursorKey))?.value);
       } catch {
         // Unreadable: start at the beginning; subscribers deduplicate by event ID.
         counters.readFailures += 1;
       }
     }
     readThrough = Math.min(...lanes.map((l) => l.from));
+    lastEvent = 0;
   };
 
   const persist = async (lane: Lane): Promise<void> => {
     for (let attempt = 0; attempt < CURSOR_ATTEMPTS; attempt += 1) {
       const found = await store.get(lane.cursorKey, { fresh: true });
-      if (storedSeq(found?.value) >= lane.acked) return;
+      const seq = lane.acked;
+      if (storedSeq(found?.value) >= seq) {
+        lane.stored = storedSeq(found?.value);
+        return;
+      }
       // The duty's fence (plan 19-12): a copy that lost the duty stores no position.
       const fence = options.fence?.() ?? (options.fence === undefined ? {} : null);
       if (fence === null) throw new Error('not the delivery duty');
       const done = await store.commit({
         expect: { ...fence, [lane.cursorKey]: found?.version ?? 0 },
-        put: { [lane.cursorKey]: { v: 1, seq: lane.acked } },
+        put: { [lane.cursorKey]: { v: 1, seq } },
       });
-      if (done.ok) return;
+      if (done.ok) {
+        lane.stored = seq;
+        return;
+      }
       if (refusedOnFence(fence, done)) options.fenceRefused?.(fence);
     }
     throw new Error('conflict');
@@ -583,7 +603,22 @@ export function createHoldEventDelivery(
         if (item.seq > lane.from && covers(lane, audience)) enqueue(lane, item);
       }
     }
-    for (const lane of lanes) pump(lane);
+    lastEvent = Math.max(lastEvent, fresh.at(-1)?.seq ?? 0);
+    for (const lane of lanes) {
+      pump(lane);
+      passOver(lane);
+    }
+  };
+
+  /**
+   * A lane with nothing queued or in flight has nothing of its own up to the last event read: its position
+   * moves there, and is stored (again, if an earlier try failed).
+   */
+  const passOver = (lane: Lane): void => {
+    // A `missed` count waiting always has events queued behind it (the backlog keeps at least one).
+    if (lane.busy || lane.queue.length > 0) return;
+    lane.acked = Math.max(lane.acked, lastEvent);
+    if (lane.acked > lane.stored) saveCursor(lane);
   };
 
   const enqueue = (lane: Lane, item: Queued): void => {
@@ -777,7 +812,7 @@ export function createHoldEventDelivery(
  * their stored positions (`outbox-cursor/<name>`). A subscriber with no
  * stored position counts as 0; positions of subscribers no longer configured
  * are ignored. Events at or below `ackedThroughSeq` every configured
- * subscriber acknowledged. Events outside a subscriber's bounded backlog
+ * subscriber acknowledged or passed over. Events outside a subscriber's bounded backlog
  * (`backlog` events in its scope after its position) may be dropped too;
  * that needs each event's scope, which compaction reads with the hold
  * records it keeps.

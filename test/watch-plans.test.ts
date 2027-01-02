@@ -143,6 +143,7 @@ function fixture(options: Options = {}) {
     return out;
   };
   return {
+    ring,
     store, dispatched, watchPlans, enforcePlans, scan, advance: (ms: number) => void (time += ms),
     declareIn: (plans: ReturnType<typeof storeOf>, args: unknown, who = ALICE) => plans.declare({ decisionId: nextId(), principal: who, role: 'agent', args }),
     declare: (args: unknown, who = ALICE) => watchPlans.declare({ decisionId: nextId(), principal: who, role: 'agent', args }),
@@ -477,7 +478,7 @@ describe('WT plans: a watch copy\'s own admission (§2.3 row 7, A-16)', () => {
     const [[key, before]] = await f.scan<UserAdmission>(WATCH_USER_ADMISSION_PREFIX);
     const expiresAt = before.open[0]!.expiresAt;
     // The gate's time was at `mark` once, past the plan's expiry, and has gone back to `to`, before it.
-    expect(await expirePlansAtReset(f.store, { mark: expiresAt + 5_000, to: expiresAt - 5_000 })).toBe(1);
+    expect(await expirePlansAtReset(f.store, f.ring, { mark: expiresAt + 5_000, to: expiresAt - 5_000 })).toBe(1);
     expect(((await f.store.get<UserAdmission>(key, { fresh: true }))!.value).open[0]!.expiresAt).toBe(expiresAt - 5_000);
   });
 

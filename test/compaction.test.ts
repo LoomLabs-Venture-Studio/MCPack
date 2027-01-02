@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { holdStatement, jsonDigest, statementDigestOf } from '../src/approvals/statement.js';
 import { canonicalise } from '../src/canonical.js';
+import { createHoldEventDelivery } from '../src/events/delivery.js';
 import { SealCounter, SealLimitError, sealCounterKey } from '../src/crypto/seal.js';
 import { appendVerdict, checkpointDigest, readStartupAnchor } from '../src/evidence/checkpoint.js';
 import type { Checkpoint, CheckpointStore } from '../src/evidence/sink.js';
@@ -26,7 +27,7 @@ import { createFileDurably } from '../src/journal/dir.js';
 import { JournalWriter } from '../src/journal/writer.js';
 import type { WriteLock } from '../src/journal/wait.js';
 import { faultFs, sysError } from './support/fault-fs.js';
-import { textOf } from './support/counting-upstream.js';
+import { testRing, textOf } from './support/counting-upstream.js';
 import { firstCheckpoint, stateRecord } from './support/journal-builder.js';
 import {
   buildSnapshot,
@@ -2999,5 +3000,48 @@ describe('21A-19: a watch copy\'s admission record across a content-key switch a
     expect(await g.store.get('admission/deployment')).toBeUndefined();
     expect(approved(await declare(g))).toBe(true);
     await g.close();
+  });
+});
+
+describe('compaction: a hold-event subscriber that gets nothing', () => {
+  it('its position moves past the events, on two copies and across a restart, so compaction drops them', async () => {
+    const h = await home();
+    const first = storeOf(h);
+    await first.open();
+    await fill(first);
+    const ring = testRing();
+    const got: unknown[] = [];
+    const over = (store: FileStateStore) =>
+      createHoldEventDelivery(store, [{ name: 'w', scope: { tenant: 'corp/t1', roles: ['legal'] }, deliver: async (d) => (got.push(d), { ackedThroughSeq: 0 }) }], {
+        contentKey: () => ring,
+        now: () => store.clock.now(),
+        tail: { catchUp: () => store.catchUp(), readAfter: (seq, o) => store.readAfter(seq, o), untilOnDisk: (seq) => store.untilOnDisk(seq) },
+      });
+    const position = async (store: FileStateStore) => ((await store.get('outbox-cursor/w', { fresh: true }))?.value as { seq: number } | undefined)?.seq ?? 0;
+    const events = async (store: FileStateStore) => (await store.readAfter(0, { limit: 10_000 })).filter((r) => r.kind === 'event');
+
+    const a = over(first);
+    await a.start();
+    await a.stop();
+    const passed = await position(first);
+    const last = (await events(first)).at(-1)!;
+    expect(passed).toBe(last.kind === 'event' ? last.seq : 0);
+
+    // A second copy takes delivery over after more events: it goes on from the stored position.
+    const second = storeOf(h);
+    await second.open();
+    const event = { v: 0, seq: 0, eventId: 'evt_9', type: 'hold.created', holdId: 'hold_9', kind: 'call', status: 'pending', approverRole: 'finance', at: T0 };
+    expect(await second.commit({ put: { 'outbox/evt_9': event } })).toEqual({ ok: true });
+    const b = over(second);
+    await b.start();
+    await b.stop();
+    expect(await position(second)).toBeGreaterThan(passed);
+    expect(got).toEqual([]);
+
+    await sinkAcked(second);
+    dayLater(h);
+    await dutyOf(second, h, undefined, ['w']).tick();
+    expect(second.journalMetrics()).toMatchObject({ compactions: 1 });
+    expect(await events(second)).toEqual([]);
   });
 });

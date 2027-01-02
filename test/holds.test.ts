@@ -577,6 +577,51 @@ describe('seal accounting over the state store', () => {
   });
 });
 
+describe('turns at the admission records', () => {
+  it("a repeat that waits for the first hold's write keeps nobody waiting", async () => {
+    const f = holdFixture();
+    const [alice, bob] = [await f.plan(ALICE, ['push']), await f.plan(BOB, ['push'])];
+    await f.call(ALICE, 'push', { ...PUSH, plan_handle: alice });
+    // The line's own timer stands still: a turn held for the disk would never end.
+    vi.useFakeTimers({ toFake: ['setInterval'] });
+    const original = f.store.commit.bind(f.store);
+    let written!: () => void;
+    const disk = new Promise<void>((resolve) => (written = resolve));
+    const asked = vi.spyOn(f.store, 'commit').mockImplementation(async (batch, options) => {
+      if (Object.keys(batch.put).length === 0) await disk;
+      return original(batch, options);
+    });
+    try {
+      const repeat = f.call(ALICE, 'push', { ...PUSH, plan_handle: alice });
+      await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+      expect(heldOf((await f.call(BOB, 'push', { ...PUSH, plan_handle: bob })).result).status).toBe('held');
+      written();
+      expect(heldOf((await repeat).result).status).toBe('held');
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await callHolds(f)).toHaveLength(2);
+  });
+
+  it('a hold whose batch lost to other writers is written as it was made, under the seals it took once', async () => {
+    const f = holdFixture();
+    const plan = await f.plan(ALICE, ['push']);
+    const seals = vi.spyOn(f.holdStore, 'takeSeals');
+    const original = f.store.commit.bind(f.store);
+    const tried = new Set<string>();
+    let lost = 0;
+    vi.spyOn(f.store, 'commit').mockImplementation(async (batch, options) => {
+      const hold = Object.keys(batch.put).find((name) => name.startsWith('hold/'));
+      if (hold !== undefined) tried.add(hold);
+      if (hold !== undefined && (lost += 1) <= 5) return { ok: false, conflict: 'version:admission/deployment' };
+      return original(batch, options);
+    });
+    expect(heldOf((await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan })).result).status).toBe('held');
+    expect([lost, tried.size, seals.mock.calls.length]).toEqual([6, 1, 1]);
+    expect(await callHolds(f)).toHaveLength(1);
+  });
+});
+
 describe('store failures', () => {
   it('a store that keeps conflicting, refuses or throws gives the generic refusal and no hold', async () => {
     const f = holdFixture();
@@ -991,13 +1036,16 @@ describe('holds through the gate, and the hold sweep', () => {
     expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 0, skipped: 0 });
     expect(batches).toHaveLength(0);
     current = fence;
+    // And a person whom nothing limits any more.
+    expect((await g.memory.commit({ put: { 'admission/user/gone': { open: [], holds: [], aboveCap: [], unused: [], rate: { tokens: 20, at: 0 } } } })).ok).toBe(true);
     await g.tick(1000);
     expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 1, expired: 2, errors: 0 });
-    // The two holds, then their plan, which expired with them.
-    expect(batches).toHaveLength(3);
+    // The two holds, then their plan, which expired with them, and that person's record.
+    expect(batches).toHaveLength(4);
     for (const batch of batches) expect(batch.expect).toMatchObject(fence);
     expect(await statuses()).toEqual(['expired', 'expired']);
     expect(Object.values(batches[2]!.put)).toMatchObject([{ status: 'closed', tools: ['push'] }]);
+    expect(batches[3]!.put).toEqual({ 'admission/user/gone': null });
   });
 
   it('19-FIX-duties I-2: the fence reads null in the middle of a sweep: it stops there, and no error is counted', async () => {

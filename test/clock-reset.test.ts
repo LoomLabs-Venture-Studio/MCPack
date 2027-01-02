@@ -9,6 +9,9 @@
  *   next batch, then counted (D-19-18).
  * - `expirePlansAtReset`: plans and admission entries expiring between the
  *   reset's time and the old mark.
+ * - What people did during the jump limits them from the reset on, not until
+ *   the real clock gets there: the creation rate, above-cap requests, unused
+ *   plans and the deployment-wide count, through the real reset and a restart.
  * - FU-07: records written a day ahead leave every copy in the alarm; after
  *   `mcpack journal clock-reset` and a restart the alarm clears, plan-gated
  *   calls and approvals work, nothing that had expired at the old mark comes
@@ -32,10 +35,12 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend, type BuildToolDefinition } from '../src/backend.js';
+import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
 import { changingBatches, createGate } from '../src/gate.js';
 import { holdKeyOf, resultKeyOf } from '../src/holds/hold-store.js';
+import { CARRIED_KEY } from '../src/journal/chain.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
 import { createFileOps, nodeRawFs } from '../src/journal/fileops.js';
 import { CLOCK_RESET_KEY, clockResetIn, type ClockResetRequest } from '../src/journal/file-store.js';
@@ -45,15 +50,19 @@ import { COPY_RUNNING, MCPACK_EXIT, MCPACK_USAGE, noConfirmation, NOTHING_TO_RES
 import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
-import { sweepPlans } from '../src/plans/over-time.js';
-import { expirePlansAtReset, planKeyOf } from '../src/plans/plan-store.js';
+import { DEFAULT_UNUSED_BURST, everyLimit, giveBack, pruneUser, USER_ADMISSION_PREFIX, WATCH_USER_ADMISSION_PREFIX } from '../src/plans/admission.js';
+import type { UserAdmission } from '../src/plans/admission.js';
+import { sweepAdmission, sweepPlans } from '../src/plans/over-time.js';
+import { expirePlansAtReset, planKeyOf, userAdmissionKeyOf } from '../src/plans/plan-store.js';
 import { PLAN_HINT_TEXTS, CLOCK_UNAVAILABLE_TEXT } from '../src/pipeline/refusals.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { applyClockReset, clockJumpWarning, clockRecordsLostLine, clockResetLine, clockResetRefusal, startAssembled } from '../src/serve.js';
-import { assembleEnforcing } from './support/enforce.js';
+import { applyClockReset, clockJumpWarning, clockRecordsLostLine, clockResetLine, clockResetRefusal, assemble, startAssembled } from '../src/serve.js';
+import { testRing } from './support/counting-upstream.js';
+import { assembleEnforcing, HEALTHY_IO } from './support/enforce.js';
 import type { Assembled, JournalSetup, JournalSlot } from '../src/serve.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
+import { recordBytesOf } from '../src/state/records.js';
 import type { CommitBatch, CommitOptions, CommitResult, EvidenceRecord, StateStore } from '../src/state/store.js';
 import type { MCPackConfig } from '../src/types.js';
 import { faultFs } from './support/fault-fs.js';
@@ -268,9 +277,14 @@ const RULEBOOK = {
   tools: { pay: { needsPlan: true }, ping: { needsPlan: false } },
 } as unknown as Rulebook;
 
+/** The same, with every call of `send` held; and with room for 12 plans and holds deployment-wide. */
+const HOLDING = { ...RULEBOOK, tools: { ...RULEBOOK.tools, send: { needsPlan: false, effect: 'send a note', hold: { approvalThreshold: 0, approverRole: 'approver' } } } } as unknown as Rulebook;
+const SMALL = { ...RULEBOOK, admission: { openPlans: 32, pendingHolds: 32, perMinute: 60, burst: 40, deploymentWide: 12 } } as unknown as Rulebook;
+
 const TOOLS = (): BuildToolDefinition[] => [
   { name: 'pay', description: 'Pay a note', inputSchema: { type: 'object' }, handler: async () => 'paid' },
   { name: 'ping', description: 'Ping', inputSchema: { type: 'object' }, handler: async () => 'pong' },
+  { name: 'send', description: 'Send a note', inputSchema: { type: 'object', properties: { n: { type: 'integer' } } }, handler: async () => 'sent' },
 ];
 
 interface Copy {
@@ -289,34 +303,47 @@ interface Copy {
 interface Deployment {
   readonly dir: string;
   readonly path: string;
-  /** With `seam: false`, the operator log is the default (`console.warn` for a reset), not {@link Copy.log}. */
-  start(wall: number, options?: { readonly seam?: boolean; readonly raw?: RawFs; readonly writes?: WriteGate; readonly durableWaitTimeoutMs?: number }): Promise<Copy>;
+  /**
+   * With `seam: false`, the operator log is the default (`console.warn` for a reset), not {@link Copy.log}.
+   * `newContentKey`: this start and later ones change the content key.
+   */
+  start(wall: number, options?: { readonly seam?: boolean; readonly raw?: RawFs; readonly writes?: WriteGate; readonly durableWaitTimeoutMs?: number; readonly newContentKey?: boolean }): Promise<Copy>;
 }
 
+/** A watch copy, whose report reads the seam's healthy answers. */
+const watching: typeof assembleEnforcing = (config, input) => assemble(config, { ...input, enforceIo: HEALTHY_IO });
+
 /** Served build-mode copies of one deployment, in process, on one journal, each with its own system clock. */
-function deployment(): Deployment {
+function deployment(rulebook: Rulebook = RULEBOOK, mode: 'enforce' | 'watch' = 'enforce'): Deployment {
+  const tools = TOOLS().filter(({ name }) => Object.hasOwn(rulebook.tools, name));
   const root = freshDir('d');
   const table = lockTable();
   const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
-  const keys: DeploymentKeysConfig = { request: k('r1'), requestState: k('s1'), content: k('c1'), webhook: k('w1'), principal: k('p1') };
+  let keys: DeploymentKeysConfig = { request: k('r1'), requestState: k('s1'), content: k('c1'), webhook: k('w1'), principal: k('p1') };
   const file = join(root, 'manifest.json');
-  writeFileSync(
-    file,
-    JSON.stringify({
-      mcpackManifest: 1,
-      deployment: { id: 'clock-test', generation: 1 },
-      evidence: { profile: 'facts' },
-      hooks: { roleMapping: '1' },
-      rulebook: RULEBOOK,
-      tools: TOOLS().map((tool) => manifestToolEntry(tool, 'local')),
-    }),
-  );
+  const seal = (generation: number): void =>
+    writeFileSync(
+      file,
+      JSON.stringify({
+        mcpackManifest: 1,
+        deployment: { id: 'clock-test', generation },
+        evidence: { profile: 'facts' },
+        hooks: { roleMapping: '1' },
+        rulebook,
+        tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
+      }),
+    );
+  seal(1);
   const dir = join(root, 'journal');
   return {
     dir,
     path: join(dir, 'journal'),
     async start(wall, options = {}) {
       const log: string[] = [];
+      if (options.newContentKey === true) {
+        keys = { ...keys, content: { ...k('c2'), retired: [(keys as { content: { active: { id: string; key: Uint8Array } } }).content.active] } };
+        seal(2);
+      }
       const config: MCPackConfig = {
         roles: { agent: { tools: '*' }, approver: { tools: '*' } },
         defaultRole: 'agent',
@@ -325,10 +352,10 @@ function deployment(): Deployment {
         manifest: { file, hash: loadManifest(file).hash },
         journal: { dir, fsyncProbe: 'off', ...(options.durableWaitTimeoutMs === undefined ? {} : { durableWaitTimeoutMs: options.durableWaitTimeoutMs }) },
       };
-      const built = createBuildBackend(TOOLS());
+      const built = createBuildBackend(tools);
       const copy = { wall } as Copy;
       const assembled = await startAssembled(
-        assembleEnforcing(config, {
+        (mode === 'watch' ? watching : assembleEnforcing)(config, {
           backend: built.backend,
           toolDefinitions: built.toolDefinitions,
           serverInfo: { name: 'clock-test', version: '1.0.0' },
@@ -694,6 +721,10 @@ describe('openCreatedAfter: what a reset leaves with its later expiry (CTO decis
 // ── expirePlansAtReset ───────────────────────────────────────────────────────
 
 describe('expirePlansAtReset: plans and admission entries expiring between the reset and the old mark (19-14)', () => {
+  const keys = testRing();
+  const person = (name: string, ring = keys): string => userAdmissionKeyOf(ring, name);
+  const watched = userAdmissionKeyOf(keys, 'a', WATCH_USER_ADMISSION_PREFIX);
+
   it('moves every open plan and admission entry in (to, mark] to `to`, and leaves the rest; a conflicting write is left and not counted', async () => {
     const to = T0 + 2 * HOUR;
     const mark = T0 + DAY;
@@ -707,11 +738,14 @@ describe('expirePlansAtReset: plans and admission entries expiring between the r
         'plan/later': plan('approved', mark + 1),
         'plan/earlier': plan('approved', to),
         'plan/raced': plan('approved', T0 + 3 * HOUR),
-        'admission/user/a': { open: [{ key: 'plan/in', expiresAt: T0 + 6 * HOUR, auto: true }, { key: 'plan/later', expiresAt: mark + 1, auto: true }], holds: [T0 + 7 * HOUR, mark + 5], rate: { tokens: 1, at: mark }, aboveCap: [mark], unused: [] },
-        'admission/user/b': { open: [{ key: 'plan/earlier', expiresAt: to, auto: true }], holds: [], rate: { tokens: 1, at: T0 }, aboveCap: [], unused: [] },
+        [person('a')]: { open: [{ key: 'plan/in', expiresAt: T0 + 6 * HOUR, auto: true }, { key: 'plan/later', expiresAt: mark + 1, auto: true }], holds: [T0 + 7 * HOUR, mark + 5], rate: { tokens: 1, at: mark }, aboveCap: [mark], unused: [] },
+        [person('b')]: { open: [{ key: 'plan/earlier', expiresAt: to, auto: true }], holds: [], rate: { tokens: 1, at: T0 }, aboveCap: [], unused: [] },
+        // Of the bucket that ends at the mark nothing is left; of the next hour's, what the two people still have open; the last never grows.
+        'admission/deployment': { buckets: { [String(mark)]: 4, [String(mark + HOUR)]: 5, [String(mark + 2 * HOUR)]: 1 } },
+        [person('c')]: { open: [], holds: [mark + HOUR + 1, mark + HOUR + 2], rate: { tokens: 1, at: to }, aboveCap: [], unused: [] },
       },
     });
-    const before = await memory.get('admission/user/b');
+    const before = await memory.get(person('b'));
     // A store whose write of plan/raced conflicts, as when another copy changed it meanwhile.
     const store: StateStore = {
       durability: memory.durability,
@@ -723,7 +757,7 @@ describe('expirePlansAtReset: plans and admission entries expiring between the r
       scan: (prefix: string) => memory.scan(prefix),
       close: () => memory.close(),
     };
-    expect(await expirePlansAtReset(store, { mark, to })).toBe(2);
+    expect(await expirePlansAtReset(store, keys, { mark, to })).toBe(2);
     const value = async (key: string) => (await memory.get<Record<string, unknown>>(key))!.value;
     expect(await value('plan/in')).toMatchObject({ status: 'approved', expiresAt: to });
     expect(await value('plan/pending')).toMatchObject({ status: 'pending', expiresAt: to });
@@ -731,20 +765,72 @@ describe('expirePlansAtReset: plans and admission entries expiring between the r
     expect(await value('plan/later')).toMatchObject({ expiresAt: mark + 1 });
     expect(await value('plan/earlier')).toMatchObject({ expiresAt: to });
     expect(await value('plan/raced')).toMatchObject({ expiresAt: T0 + 3 * HOUR });
-    expect(await value('admission/user/a')).toEqual({
+    expect(await value(person('a'))).toEqual({
       open: [{ key: 'plan/in', expiresAt: to, auto: true }, { key: 'plan/later', expiresAt: mark + 1, auto: true }],
       holds: [to, mark + 5],
-      rate: { tokens: 1, at: mark },
-      aboveCap: [mark],
+      rate: { tokens: 1, at: to },
+      aboveCap: [[to, mark]],
       unused: [],
     });
-    expect(await memory.get('admission/user/b')).toEqual(before);
+    expect(await memory.get(person('b'))).toEqual(before);
+    expect(await value('admission/deployment')).toEqual({ buckets: { [String(mark + HOUR)]: 2, [String(mark + 2 * HOUR)]: 1 } });
+  });
+
+  it("a person's record: only times in (to, mark] move, the tokens stay, and a second reset to an earlier time moves them again", async () => {
+    const [to, mark] = [T0 + 2 * HOUR, T0 + DAY];
+    const memory = createMemoryStateStore();
+    const user = { open: [], holds: [], rate: { tokens: 0, at: to + 1, dry: true }, aboveCap: [T0, to, to + 1, mark], unused: [T0, to + 1, mark] };
+    const counts = { buckets: { [String(mark + HOUR)]: 1 } };
+    await memory.commit({ put: { [person('a')]: user, [watched]: { ...user, holds: [mark + 1] }, 'admission/watch/deployment': counts } });
+    const value = async (key: string) => (await memory.get<UserAdmission>(key))!.value;
+    await expirePlansAtReset(memory, keys, { mark, to });
+    const moved = { open: [], holds: [], rate: { tokens: 0, at: to, dry: true }, aboveCap: [T0, to, [to, to + 1], [to, mark]], unused: [T0, to, to] };
+    expect(await value(person('a'))).toEqual(moved);
+    expect(await value(watched)).toEqual({ ...moved, holds: [mark + 1] });
+    expect(await value('admission/watch/deployment')).toEqual(counts);
+    const once = await memory.get(person('a'));
+    await expirePlansAtReset(memory, keys, { mark, to });
+    expect(await memory.get(person('a'))).toEqual(once);
+
+    const earlier = T0 + HOUR;
+    await expirePlansAtReset(memory, keys, { mark, to: earlier });
+    const again = await value(person('a'));
+    expect(again).toEqual({ ...moved, rate: { tokens: 0, at: earlier, dry: true }, aboveCap: [T0, [earlier, to], [earlier, to + 1], [earlier, mark]], unused: [T0, earlier, earlier] });
+    // An ended item finds its own request by when it was made, and no other.
+    expect(giveBack(again, { aboveCapAt: mark }).aboveCap).toEqual([T0, [earlier, to], [earlier, to + 1]]);
+    for (const aboveCapAt of [earlier, mark - 1]) expect(giveBack(again, { aboveCapAt })).toBe(again);
+    expect(pruneUser(again, earlier + DAY - 1, () => true, DEFAULT_UNUSED_BURST).aboveCap).toHaveLength(3);
+    expect(pruneUser(again, earlier + DAY, () => true, DEFAULT_UNUSED_BURST).aboveCap).toEqual([]);
+  });
+
+  it('a record that would be too large for the journal keeps the times alone, so the start never fails on it', async () => {
+    const [to, mark] = [T0 + HOUR, T0 + DAY];
+    const memory = createMemoryStateStore();
+    const aboveCap = Array.from({ length: 1_000 }, (_, i) => mark - i);
+    await memory.commit({ put: { [person('a')]: { open: [], holds: [], rate: { tokens: 1, at: mark }, aboveCap, unused: [] } } });
+    await expirePlansAtReset(memory, keys, { mark, to });
+    const { value } = (await memory.get<UserAdmission>(person('a')))!;
+    expect(value).toEqual({ open: [], holds: [], rate: { tokens: 1, at: to }, aboveCap: aboveCap.map(() => to), unused: [] });
+    expect(recordBytesOf(person('a'), value)).toBeLessThan(PERSISTED_LIMITS.recordBytes);
   });
 
   it('reads malformed records without failing: no open list or hold list counts as empty', async () => {
     const memory = createMemoryStateStore();
-    await memory.commit({ put: { 'admission/user/odd': { rate: { tokens: 1, at: 0 } }, 'plan/odd': { v: 1 } } });
-    expect(await expirePlansAtReset(memory, { mark: T0 + DAY, to: T0 })).toBe(0);
+    await memory.commit({ put: { [person('odd')]: { rate: { tokens: 1, at: 0 } }, 'plan/odd': { v: 1 } } });
+    expect(await expirePlansAtReset(memory, keys, { mark: T0 + DAY, to: T0 })).toBe(0);
+  });
+
+  it('after a content-key change: what it carried moves; a record it left counts for nobody, takes no change and is left alone', async () => {
+    const [to, mark] = [T0 + HOUR, T0 + DAY];
+    const memory = createMemoryStateStore();
+    const old = { ...keys, active: { ...keys.active, id: 'old' } };
+    const user = { open: [], holds: [], rate: { tokens: 1, at: mark }, aboveCap: [], unused: [] };
+    const [carried, left] = [person('a', old), person('b', old)];
+    await memory.commit({ put: { [carried]: user, [left]: user, [CARRIED_KEY]: { v: 0, items: { [carried]: {} } } } });
+    const before = await memory.get(left);
+    await expirePlansAtReset(memory, keys, { mark, to });
+    expect((await memory.get<UserAdmission>(carried))!.value.rate).toEqual({ tokens: 1, at: to });
+    expect(await memory.get(left)).toEqual(before);
   });
 });
 
@@ -862,6 +948,151 @@ describe('FU-07: plans and the sweep around a clock jump', () => {
     }
     // Made during the jump: it keeps its later expiry, as before, and the sweep leaves it.
     expect(await b.call('pay', { plan_handle: during.plan_handle })).toBe('paid');
+    await b.stop();
+  });
+});
+
+describe("FU-07: a person's admission record and the sweep around a clock jump", () => {
+  /** Three above-cap requests at T0, a jump of `jump`, a sweep there, a reset to an hour after T0: the next request's answer. */
+  async function afterReset(jump: number): Promise<{ readonly swept: boolean; readonly answer: string }> {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const d = deployment();
+    const a = await d.start(T0);
+    for (let i = 0; i < 3; i += 1) expect((await a.declare(10, 3_600)).status).toBe('held');
+    a.wall = T0 + jump;
+    const store = a.assembled.journal!.store()!;
+    await sweepAdmission(store, { now: a.assembled.gate.now(), limits: everyLimit(undefined), burst: DEFAULT_UNUSED_BURST });
+    let left = 0;
+    for await (const _ of store.scan(USER_ADMISSION_PREFIX)) left += 1;
+    await store.commit({ put: { 'test/flushed': 1 } });
+    await a.stop();
+    expect((await cli(['journal', 'clock-reset', d.dir, '--yes'], T0 + HOUR)).code).toBe(MCPACK_EXIT.ok);
+    const b = await d.start(T0 + HOUR + SECOND);
+    const answer = plain(await b.call('declare_intent', { goal: 'pay a note', tools: ['pay'], limits: { pay: { max_calls: 10 } } }));
+    await b.stop();
+    return { swept: left === 0, answer: answer.startsWith('{') ? (JSON.parse(answer) as { status: string }).status : answer };
+  }
+
+  it("the day's above-cap requests still count after a jump of a month, the sweep and the reset", async () => {
+    expect(await afterReset(31 * DAY)).toEqual({ swept: false, answer: 'Plan denied.' });
+  });
+
+  it('a limit of 2.0: after a jump of more than a month they are gone, as an ended window is', async () => {
+    expect(await afterReset(32 * DAY)).toEqual({ swept: true, answer: 'held' });
+  });
+});
+
+describe('what people did during a clock jump limits them from the reset on, not until the real clock gets to the jump', () => {
+  const MINUTE = 60 * SECOND;
+  /** The time `clock-reset` runs: ten minutes after T0. */
+  const RESET = T0 + 10 * MINUTE;
+  const JUMPS = [['an hour', HOUR], ['a day', DAY], ['30 days', 30 * DAY]] as const;
+
+  /** A copy whose clock is `jump` ahead runs `during`; then the real CLI's reset, and a start a second later. */
+  async function restarted(d: Deployment, jump: number, during: (copy: Copy) => Promise<void>, newContentKey = false): Promise<Copy> {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const a = await d.start(T0);
+    a.wall = T0 + jump;
+    await during(a);
+    await a.stop();
+    expect((await cli(['journal', 'clock-reset', d.dir, '--yes'], RESET)).code).toBe(MCPACK_EXIT.ok);
+    return d.start(RESET + SECOND, { newContentKey });
+  }
+
+  /** `n` tries, one each `every` ms: `+` for a plan or a hold, `-` for the refusal. */
+  async function tries(copy: Copy, n: number, every: number, ask: (copy: Copy) => Promise<string>): Promise<string> {
+    let out = '';
+    for (let i = 0; i < n; i += 1) {
+      copy.wall += every;
+      const answer = await ask(copy);
+      out += answer.startsWith('{') ? '+' : '-';
+      if (out.endsWith('-')) expect(plain(answer)).toMatch(/^(Plan denied|Refused)\.$/);
+    }
+    return out;
+  }
+  const ask = (seconds: number, calls = 1) => (copy: Copy): Promise<string> =>
+    copy.call('declare_intent', { goal: 'pay a note', tools: ['pay'], limits: { pay: { max_calls: calls } }, expires_in_seconds: seconds });
+  const plan = ask(60);
+  const aboveCap = ask(60, 10);
+  let note = 0;
+  const send = (copy: Copy): Promise<string> => copy.call('send', { n: (note += 1) });
+  const refusals = (copy: Copy): Readonly<Record<string, number>> => copy.assembled.gate.planMetrics().refusals;
+
+  describe.each(JUMPS)('a jump of %s', (_name, jump) => {
+    it.each([
+      ['a plan', 1, 'enforce', plan],
+      ['ten plans', 10, 'enforce', plan],
+      ['twenty plans, every token', 20, 'enforce', plan],
+      ['twenty plans on a watch copy', 20, 'watch', plan],
+      ['twenty held calls, every token', 20, 'enforce', send],
+    ] as const)('the creation rate: after %s the tokens left are there, and refill from the reset on', async (_what, spent, mode, one) => {
+      const d = deployment(one === send ? HOLDING : RULEBOOK, mode);
+      const b = await restarted(d, jump, async (a) => expect(await tries(a, spent, 0, one)).toBe('+'.repeat(spent)));
+      // One token a second, and a second has passed.
+      const left = 20 - spent + 1;
+      expect(await tries(b, left + 2, 0, one)).toBe(`${'+'.repeat(left)}--`);
+      expect(await tries(b, 2, SECOND, one)).toBe('++');
+      expect(await tries(b, 4, MINUTE, one)).toBe('++++');
+      await b.stop();
+    });
+
+    it.each([[''], [', also those a content-key change at that start carries']])('above-cap requests count for a day from the reset, and the limit holds until then%s', async (carried) => {
+      const b = await restarted(deployment(), jump, async (a) => expect(await tries(a, 4, 0, aboveCap)).toBe('+++-'), carried !== '');
+      expect(await tries(b, 1, 0, aboveCap)).toBe('-');
+      b.wall = RESET + DAY - 1;
+      expect(await tries(b, 1, 0, aboveCap)).toBe('-');
+      expect(refusals(b)).toEqual({ 'plan.above_cap_limit': 2 });
+      b.wall = RESET + DAY;
+      expect(await tries(b, 4, 0, aboveCap)).toBe('+++-');
+      await b.stop();
+    });
+
+    it.each(['a waiting request', 'an approved one'])('%s above the caps, made in the jump and ended at a start, gives its place back', async (which) => {
+      const d = deployment();
+      const b = await restarted(d, jump, async (a) => {
+        const [ended] = [await a.declare(10, 3_600), await a.declare(10, 3_600), await a.declare(10, 3_600)];
+        if (which === 'an approved one') expect(await a.approve(ended!.hold_id!)).toMatchObject({ ok: true });
+        // As an earlier build wrote them: the next start ends them.
+        const store = a.assembled.journal!.store()!;
+        const content = a.assembled.keys!.content;
+        for (const key of [holdKeyOf(content, ended!.hold_id!), planKeyOf(content, ended!.plan_handle!)]) {
+          const { value, version } = (await store.get<object>(key, { fresh: true }))!;
+          expect(await store.commit({ expect: { [key]: version }, put: { [key]: { ...value, v: 1 } } })).toMatchObject({ ok: true });
+        }
+      });
+      expect(await tries(b, 2, 0, aboveCap)).toBe('+-');
+      expect(refusals(b)).toEqual({ 'plan.above_cap_limit': 1 });
+      await b.stop();
+    });
+
+    it.each([
+      ['in the hour the reset ends', 'enforce', 2 * MINUTE],
+      ['in an hour that had ended', 'enforce', 2 * HOUR],
+      ['in the hour the reset ends, on a watch copy', 'watch', 2 * MINUTE],
+    ] as const)('the deployment-wide count: plans that expired %s count no more; one still open does', async (_when, mode, later) => {
+      const d = deployment(SMALL, mode);
+      const b = await restarted(d, jump, async (a) => {
+        expect(await tries(a, 11, 0, plan)).toBe('+'.repeat(11));
+        expect(await tries(a, 2, 0, ask(4 * 3_600))).toBe('+-');
+        a.wall += later;
+        expect(await a.call('ping')).toBe('pong');
+      });
+      expect(await tries(b, 12, 0, plan)).toBe(`${'+'.repeat(11)}-`);
+      expect(refusals(b)).toEqual({ 'plan.deployment_limit': 1 });
+      await b.stop();
+    });
+  });
+
+  it.each(JUMPS.slice(1))('plans that expired unused in a jump of %s are in no burst two hours after the reset', async (_name, jump) => {
+    const b = await restarted(deployment(), jump, async (a) => {
+      expect(await tries(a, 6, 0, plan)).toBe('++++++');
+      // Found unused by the next declare.
+      expect(await tries(a, 1, 2 * MINUTE, plan)).toBe('+');
+    });
+    b.wall = RESET + 2 * HOUR;
+    expect(await tries(b, 4, 0, plan)).toBe('++++');
+    expect(await tries(b, 1, 2 * MINUTE, plan)).toBe('+');
+    expect(b.assembled.gate.planMetrics().unusedBursts).toBe(0);
     await b.stop();
   });
 });

@@ -39,6 +39,8 @@ export const ABOVE_CAP_WINDOW_MS = 24 * 3600 * 1000;
 export const DEFAULT_ABOVE_CAP_PER_DAY = 3;
 /** Deployment-wide counting granularity: an entry counts until the end of its hour. */
 const BUCKET_MS = 3600 * 1000;
+/** The bucket of an entry that counts until `until`. */
+const bucketOf = (until: number): string => String(Math.ceil(until / BUCKET_MS) * BUCKET_MS);
 
 /**
  * The FU-12 setting: `count` auto-approved plans expiring unused within
@@ -70,6 +72,15 @@ export interface OpenPlanEntry {
 }
 
 /**
+ * An above-cap request that created a hold: when it was made. One that a clock reset moved ({@link userAtReset}) has both,
+ * from when it counts and when it was made.
+ */
+export type AboveCapEntry = number | readonly [from: number, made: number];
+
+/** From when an above-cap request counts. */
+const countsFrom = (entry: AboveCapEntry): number => (typeof entry === 'number' ? entry : entry[0]);
+
+/**
  * A person's admission record.
  *
  * @since v2.0 (Phase 18)
@@ -83,8 +94,8 @@ export interface UserAdmission {
    * recorded; later ones write nothing until a token is taken again.
    */
   readonly rate: { readonly tokens: number; readonly at: number; readonly dry?: boolean };
-  /** Instants of above-cap requests that created a hold. */
-  readonly aboveCap: readonly number[];
+  /** Above-cap requests that created a hold. */
+  readonly aboveCap: readonly AboveCapEntry[];
   /** Expiry instants of auto-approved plans that expired unused (FU-12). */
   readonly unused: readonly number[];
 }
@@ -162,7 +173,7 @@ export function pruneUser(
     open,
     holds: user.holds.filter((until) => until > now),
     rate: user.rate,
-    aboveCap: user.aboveCap.filter((at) => at > now - ABOVE_CAP_WINDOW_MS),
+    aboveCap: user.aboveCap.filter((entry) => countsFrom(entry) > now - ABOVE_CAP_WINDOW_MS),
     unused,
   };
 }
@@ -180,7 +191,11 @@ export function pruneDeployment(deployment: DeploymentAdmission, now: number): {
   return { record: { buckets }, count };
 }
 
-/** Tokens in the bucket at `now`; a fresh record starts full. */
+/**
+ * Tokens in the bucket at `now`; a fresh record starts full. A request can be judged after one that came later (it waited
+ * for an engine, or lost to another copy): its older `now` refills nothing, and the record keeps the later time, so no
+ * moment refills the bucket twice.
+ */
 function tokensAt(user: UserAdmission, limits: AdmissionLimits, now: number): number {
   if (user.rate.tokens < 0) return limits.burst;
   const refill = ((now - user.rate.at) * limits.perMinute) / 60_000;
@@ -215,7 +230,7 @@ export function mergeAdmission(user: UserAdmission, older: readonly UserAdmissio
     const t = tokensAt(old, limits, now);
     if (t < tokens) {
       tokens = t;
-      rate = { tokens: t, at: now };
+      rate = { tokens: t, at: Math.max(now, rate.at, old.rate.at) };
     }
   }
   return {
@@ -258,7 +273,31 @@ export function withMergedBalance(own: UserAdmission, merged: UserAdmission): Us
  */
 export function takeToken(user: UserAdmission, limits: AdmissionLimits, now: number): UserAdmission | undefined {
   const tokens = tokensAt(user, limits, now);
-  return tokens < 1 ? undefined : { ...user, rate: { tokens: tokens - 1, at: now } };
+  return tokens < 1 ? undefined : { ...user, rate: { tokens: tokens - 1, at: Math.max(now, user.rate.at) } };
+}
+
+/**
+ * The limits of every role a person's record can be read with: the rulebook's own, and each role's. One person can come
+ * with another role tomorrow.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function everyLimit(rulebook: NormalisedRulebook | undefined): readonly AdmissionLimits[] {
+  return [undefined, ...Object.keys(rulebook?.admission.perRole ?? {})].map((role) => limitsFor(rulebook, role));
+}
+
+/**
+ * Whether the record limits nobody at `at`, nor at any later time: nothing in it counts, its last token was taken by then,
+ * and the bucket is full for each of `limits`. Every function here then answers as it does for no record
+ * ({@link EMPTY_USER}), so the record can be deleted. An auto-approved plan inside the unused-burst window keeps it, used or
+ * not: only the copy that saw the call knows. A bucket that never refills (`perMinute: 0`) keeps it for good.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function isSpentAdmission(user: UserAdmission, at: number, limits: readonly AdmissionLimits[], burst: UnusedBurstSetting): boolean {
+  const left = pruneUser(user, at, () => false, burst);
+  if (left.open.length + left.holds.length + left.aboveCap.length + left.unused.length > 0) return false;
+  return user.rate.at <= at && limits.every((limit) => tokensAt(user, limit, at) >= limit.burst);
 }
 
 /**
@@ -315,7 +354,7 @@ export function admit(
   let aboveCap = user.aboveCap;
   const buckets: Record<string, number> = { ...deployment.record.buckets };
   const count = (until: number): void => {
-    const end = String(Math.ceil(until / BUCKET_MS) * BUCKET_MS);
+    const end = bucketOf(until);
     buckets[end] = (buckets[end] ?? 0) + 1;
   };
   count(plan.expiresAt);
@@ -332,7 +371,7 @@ export function admit(
     user: {
       open: [...user.open, { key: plan.key, expiresAt: plan.expiresAt, auto: plan.auto ?? !plan.held }],
       holds,
-      rate: { tokens: tokens - 1, at: now },
+      rate: { tokens: tokens - 1, at: Math.max(now, user.rate.at) },
       aboveCap,
       unused: user.unused,
     },
@@ -380,9 +419,69 @@ export interface AdmissionReturn {
 export function giveBack(user: UserAdmission, item: AdmissionReturn): UserAdmission {
   const open = user.open.filter((entry) => entry.key !== item.planKey);
   const { holds } = item.until === undefined ? user : releaseHold(user, item.until);
-  const at = item.aboveCapAt === undefined ? -1 : user.aboveCap.indexOf(item.aboveCapAt);
+  const at = item.aboveCapAt === undefined ? -1 : user.aboveCap.findIndex((entry) => (typeof entry === 'number' ? entry : entry[1]) === item.aboveCapAt);
   if (open.length === user.open.length && holds === user.holds && at === -1) return user;
   return { ...user, open, holds, aboveCap: user.aboveCap.filter((_, i) => i !== at) };
+}
+
+/** What a clock reset takes back: the gate's time goes from `mark`, the old high-water mark, to no earlier than `to`. */
+export interface ResetRange {
+  readonly mark: number;
+  readonly to: number;
+}
+
+/**
+ * A person's record as a clock reset leaves it: every time in (`to`, `mark`] becomes `to`. A plan or hold that had ended by
+ * the mark stays ended, and what the person did during the jump limits them as if they had done it at `to`, not until the
+ * real clock gets to the jump's time: the creation rate refills from `to` on, with the tokens it had, and an above-cap
+ * request counts for a day from `to`. Times after the mark are those of plans and holds still open; they stay. The same
+ * object when nothing changes.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function userAtReset(user: UserAdmission, { mark, to }: ResetRange): UserAdmission {
+  const jumped = (at: number): boolean => at > to && at <= mark;
+  const low = (at: number): number => (jumped(at) ? to : at);
+  const times = [...user.open.map((entry) => entry.expiresAt), ...user.holds, user.rate.at, ...user.aboveCap.map(countsFrom), ...user.unused];
+  if (!times.some(jumped)) return user;
+  return {
+    ...user,
+    open: user.open.map((entry) => ({ ...entry, expiresAt: low(entry.expiresAt) })),
+    holds: user.holds.map(low),
+    rate: { ...user.rate, at: low(user.rate.at) },
+    // With when it was made, by which an item ended later finds it (`giveBack`).
+    aboveCap: user.aboveCap.map((entry) => (jumped(countsFrom(entry)) ? [to, typeof entry === 'number' ? entry : entry[1]] : entry)),
+    unused: user.unused.map(low),
+  };
+}
+
+/** The record with its above-cap requests as times alone: shorter, but {@link giveBack} no longer finds one that was moved. */
+export function withoutMade(user: UserAdmission): UserAdmission {
+  return { ...user, aboveCap: user.aboveCap.map(countsFrom) };
+}
+
+/**
+ * The deployment-wide record as a clock reset leaves it. An entry counts until the end of its hour, which would now come
+ * later by the whole jump, also for what had ended by the mark. So of each bucket stays what `people`, the records it
+ * counts, still have open after the mark. The same object when nothing changes.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function deploymentAtReset(deployment: DeploymentAdmission, people: readonly UserAdmission[], mark: number): DeploymentAdmission {
+  const open: Record<string, number> = {};
+  for (const user of people) {
+    for (const until of [...user.open.map((entry) => entry.expiresAt), ...user.holds]) {
+      if (until > mark) open[bucketOf(until)] = (open[bucketOf(until)] ?? 0) + 1;
+    }
+  }
+  const buckets: Record<string, number> = {};
+  let changed = false;
+  for (const [end, n] of Object.entries(deployment.buckets)) {
+    const left = Math.min(n, open[end] ?? 0);
+    if (left > 0) buckets[end] = left;
+    changed ||= left !== n;
+  }
+  return changed ? { buckets } : deployment;
 }
 
 /**

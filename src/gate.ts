@@ -31,7 +31,9 @@ import type { EvidenceProfile } from './evidence/profile.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
 import { beforeTry, D9_RULES, callArgHash, createQuotas, idempotencyKeyOf, lostToAnother } from './pipeline/reserve.js';
 import type { Quotas } from './pipeline/reserve.js';
-import { sweepPlans } from './plans/over-time.js';
+import { DEFAULT_UNUSED_BURST, everyLimit } from './plans/admission.js';
+import { sweepAdmission, sweepPlans } from './plans/over-time.js';
+import { createAdmissionLine } from './plans/admission-line.js';
 import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission, createHoldPrediction } from './holds/admit.js';
 import { createCheckBack, toConfirm } from './holds/check-back.js';
@@ -268,10 +270,11 @@ export interface GateOptions {
   /**
    * Internal: how often the hold sweep runs (expire pending holds, delete
    * results past retention and tombstones past their end, operation records
-   * past their retention and spent usage windows; then close expired plans
-   * and delete ended sessions), in ms; default 60,000; 0 disables it. Only with a rulebook or a risk engine: engine holds and
-   * MCPack-named operations exist without a rulebook too (R1-C-6). Phase 19
-   * moves sweeping onto the journal's compaction.
+   * past their retention and spent usage windows; then close expired plans,
+   * delete ended sessions and the admission records that limit nobody), in ms; default 60,000; 0 disables it. Only with a
+   * rulebook, a risk engine or a journal ({@link sweepFence}): engine holds and MCPack-named operations exist without a
+   * rulebook too (R1-C-6), and so do the plans in a journal. In any other gate `declare_intent` lets go of what it stores.
+   * Phase 19 moves sweeping onto the journal's compaction.
    */
   readonly holdSweepMs?: number | undefined;
   /** FU-12's burst setting for unused auto-approved plans; default 10 in one hour. */
@@ -1021,8 +1024,13 @@ export function createGate(opts: GateOptions): Gate {
       });
     },
   });
+  /** Whether the sweep below is this gate's: with holds, operations or a journal. */
+  const swept = rulebook !== undefined || opts.riskEngine !== undefined || opts.sweepFence !== undefined;
+  // New plans and new holds change the same records, so they stand in one line.
+  const line = createAdmissionLine();
   const planStore = createPlanStore({
     store,
+    line,
     contentKey,
     principalKey,
     evidenceProfile: profile,
@@ -1034,6 +1042,7 @@ export function createGate(opts: GateOptions): Gate {
     isVisible,
     toolNames,
     unusedBurst: opts.unusedBurst,
+    unswept: !swept,
     binding,
     now,
     clockRefuses,
@@ -1048,6 +1057,7 @@ export function createGate(opts: GateOptions): Gate {
     evidenceProfile: profile,
     roles: roles === undefined ? [] : Object.keys(roles),
     binding,
+    line,
   };
   const admitHold = createHoldAdmission(holdStore, holdAdmission);
   const checkBack = createCheckBack(holdStore);
@@ -1065,7 +1075,7 @@ export function createGate(opts: GateOptions): Gate {
   };
 
   // The hold sweep: one unref'd timer with a rulebook or a risk engine (whose holds and MCPack-named
-  // operations need it too; R1-C-6), one sweep at a time (Phase 19: the journal's compaction).
+  // operations need it too; R1-C-6) or a journal, one sweep at a time (Phase 19: the journal's compaction).
   const sweepCounts = { sweeps: 0, skipped: 0, errors: 0, expired: 0, uncertain: 0, deadLetters: 0, results: 0, tombstones: 0, operations: 0, windows: 0 };
   /** The sweep running now, settled once it has counted. */
   let sweeping: Promise<void> | undefined;
@@ -1080,8 +1090,9 @@ export function createGate(opts: GateOptions): Gate {
     sweepCounts.errors += report.errors;
   };
   const sweepMs = opts.holdSweepMs ?? DEFAULT_HOLD_SWEEP_MS;
+  const admissionLimits = everyLimit(rulebook);
   const sweepTimer =
-    (rulebook !== undefined || opts.riskEngine !== undefined) && sweepMs > 0
+    swept && sweepMs > 0
       ? setInterval(() => {
           // Plan 19-12: with several copies, only the sweep duty's holder sweeps; the others' ticks do nothing.
           const fence = opts.sweepFence;
@@ -1109,6 +1120,8 @@ export function createGate(opts: GateOptions): Gate {
               // Then the sessions that have ended (21C contracts §6.4), under the same fence.
               return sweepSessions(store, { now: at, ...duty, ...(opts.unreadableSessions === undefined ? {} : { unreadable: opts.unreadableSessions }) });
             })
+            // Then the admission records of people whom nothing limits any more.
+            .then(() => sweepAdmission(store, { now: at, limits: admissionLimits, burst: opts.unusedBurst ?? DEFAULT_UNUSED_BURST, ...duty }))
             .catch(() => {
               sweepCounts.errors += 1;
             })
@@ -1736,7 +1749,7 @@ export function createGate(opts: GateOptions): Gate {
       sweepCounts.sweeps += 1;
       countSweep(report);
       check(); // The sweep counts an error and goes on.
-      const expired = report.expired + (await expirePlansAtReset(guarded, { mark, to }));
+      const expired = report.expired + (await expirePlansAtReset(guarded, contentKey(), { mark, to }));
       if (await hasSessions(store)) {
         await lowerAnswers(store, contentKey(), { mark, to }, guard);
         await lowerSessions(store, { mark, to }, guard, log);

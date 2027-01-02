@@ -39,7 +39,7 @@ import { DEFAULT_APPROVER_RESOURCE, holdStatement, jsonDigest, statementDigestOf
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { GateMode, Principal } from '../contracts.js';
-import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
+import { DEFAULT_HASH_ALG, keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import type { SealedBlob } from '../crypto/seal.js';
 import { callerKeysOf, requestKeyOf } from '../holds/stored-keys.js';
@@ -62,8 +62,10 @@ import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, HoldEvent, Stat
 import {
   admit,
   DEFAULT_UNUSED_BURST,
+  deploymentAtReset,
   EMPTY_DEPLOYMENT,
   EMPTY_USER,
+  everyLimit,
   isUnusedBurst,
   limitsFor,
   mergeAdmission,
@@ -72,11 +74,17 @@ import {
   pruneUser,
   takeToken,
   USER_ADMISSION_PREFIX,
+  userAtReset,
   WATCH_DEPLOYMENT_ADMISSION_KEY,
   WATCH_USER_ADMISSION_PREFIX,
   withMergedBalance,
+  withoutMade,
 } from './admission.js';
-import type { DeploymentAdmission, UnusedBurstSetting, UserAdmission } from './admission.js';
+import type { DeploymentAdmission, ResetRange, UnusedBurstSetting, UserAdmission } from './admission.js';
+import { createAdmissionLine } from './admission-line.js';
+import type { AdmissionLine, AdmissionPlace } from './admission-line.js';
+import { createDeclared, isAdmission } from './over-time.js';
+import type { Declared } from './over-time.js';
 import {
   approvedResult,
   MAX_PLAN_LIMIT,
@@ -112,8 +120,6 @@ const ARGS_LABEL = 'mcpack-args-v1';
 /** The deployment-wide admission record (plans, plan holds and call holds). */
 export const DEPLOYMENT_ADMISSION_KEY = 'admission/deployment';
 const DEPLOYMENT_KEY = DEPLOYMENT_ADMISSION_KEY;
-/** Compare-and-set retries before a declare_intent gives up (Plan denied). */
-const CAS_ATTEMPTS = 8;
 /** Most used-plan keys kept for FU-12; the oldest is forgotten first. */
 const MAX_USED_TRACKED = 100_000;
 
@@ -312,6 +318,10 @@ export interface PlanStoreOptions {
   isVisible(tool: string, role: string | undefined): boolean;
   readonly toolNames: ReadonlySet<string>;
   readonly unusedBurst?: UnusedBurstSetting | undefined;
+  /** True in a gate without a sweep: each `declare_intent` then lets go of plans and admission records that have ended ({@link createDeclared}). */
+  readonly unswept?: boolean;
+  /** The turns at the admission records, which hold admission takes too ({@link createAdmissionLine}). Default: a line of its own. */
+  readonly line?: AdmissionLine | undefined;
   /** This copy's upstreams: every new plan and plan hold is bound to those of its tools, and stage 6 compares a plan with them (21B draft §5.5), read on every use. Default none (`null`). */
   binding?(): UpstreamBinding;
   /** Gate time; default `Date.now`. */
@@ -458,19 +468,20 @@ export function admissionKeyOfPerson(person: KeyedDigest, prefix: string = USER_
  * gate's time drops to `to`, unless the sweep has closed it already
  * (`sweepPlans`). Every plan (not closed) whose `expiresAt` is in
  * (`to`, `mark`] gets `expiresAt: to`, so it stays expired; the gate's time
- * after the reset is never below `to`. The admission records' open-plan
- * entries and pending-hold instants in that range move to `to` too, so a
- * person's open plans and pending holds are counted as they were at the
- * mark. Each write expects the version read; one that is lost is left: only
- * another copy that performs the same reset can have changed the record, and
- * it moved the same times to the same `to`. Resolves with the plans changed.
+ * after the reset is never below `to`. What counts toward people's limits on
+ * plans and holds moves with it ({@link userAtReset},
+ * {@link deploymentAtReset}): what is open is counted as it was at the mark,
+ * and nobody waits for the real clock to get to the jump's time. Each write
+ * expects the version read; one that is lost is left: only another copy that
+ * performs the same reset can have changed the record, and it moved the same
+ * times to the same `to`. Resolves with the plans changed.
  *
  * @throws When a write ends in any other way: the plan would be usable again
  *   after the reset, so the start stops, and the next one goes on.
  *
  * @since v2.0 (Phase 19)
  */
-export async function expirePlansAtReset(store: StateStore, range: { readonly mark: number; readonly to: number }): Promise<number> {
+export async function expirePlansAtReset(store: StateStore, ring: LoadedKeyRing, range: ResetRange): Promise<number> {
   const { mark, to } = range;
   const inRange = (at: unknown): at is number => typeof at === 'number' && at > to && at <= mark;
   const writes: [string, number, unknown][] = [];
@@ -479,19 +490,23 @@ export async function expirePlansAtReset(store: StateStore, range: { readonly ma
     if (plan.status !== 'closed' && inRange(plan.expiresAt)) writes.push([key, entry.version, { ...plan, expiresAt: to }]);
   }
   const plans = writes.length;
-  // A watch copy's records too (21A-19): its open-plan entries are bounded by the same instants.
-  for (const prefix of [USER_ADMISSION_PREFIX, WATCH_USER_ADMISSION_PREFIX]) {
-    for await (const [key, entry] of store.scan(prefix)) {
-      const user = entry.value as Partial<UserAdmission>;
-      const open = Array.isArray(user.open) ? user.open : [];
-      const holds = Array.isArray(user.holds) ? user.holds : [];
-      if (!open.some((o) => inRange(o.expiresAt)) && !holds.some(inRange)) continue;
-      writes.push([
-        key,
-        entry.version,
-        { ...user, open: open.map((o) => (inRange(o.expiresAt) ? { ...o, expiresAt: to } : o)), holds: holds.map((at) => (inRange(at) ? to : at)) },
-      ]);
+  // A record under a retired content key that the key change didn't carry counts for nobody, and the journal takes no change
+  // of it, only its deletion (19-15).
+  const carried = carriedIds((await store.get(CARRIED_KEY))?.value);
+  // A watch copy's records too (21A-19), which it counts under its own keys.
+  for (const [prefix, total] of [[USER_ADMISSION_PREFIX, DEPLOYMENT_KEY], [WATCH_USER_ADMISSION_PREFIX, WATCH_DEPLOYMENT_ADMISSION_KEY]] as const) {
+    const active = `${prefix}hmac-${DEFAULT_HASH_ALG}:${ring.active.id}:`;
+    const people: UserAdmission[] = [];
+    for await (const [key, { value: user, version }] of store.scan(prefix)) {
+      if (!isAdmission(user) || !(key.startsWith(active) || carried.has(key))) continue;
+      people.push(user);
+      const moved = userAtReset(user, range);
+      // A record the journal would refuse for its size would stop this start and every later one.
+      if (moved !== user) writes.push([key, version, recordBytesOf(key, moved) > PERSISTED_LIMITS.recordBytes ? withoutMade(moved) : moved]);
     }
+    const counted = await store.get<DeploymentAdmission>(total);
+    const left = counted === undefined ? undefined : deploymentAtReset(counted.value, people, mark);
+    if (counted !== undefined && left !== counted.value) writes.push([total, counted.version, left]);
   }
   let changed = 0;
   for (const [index, [key, version, value]] of writes.entries()) {
@@ -623,6 +638,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   const userPrefix = watching ? WATCH_USER_ADMISSION_PREFIX : USER_ADMISSION_PREFIX;
   const deploymentKey = watching ? WATCH_DEPLOYMENT_ADMISSION_KEY : DEPLOYMENT_KEY;
   const burst = opts.unusedBurst ?? DEFAULT_UNUSED_BURST;
+  const line = opts.line ?? createAdmissionLine();
+  const declared = opts.unswept === true ? createDeclared(store, { limits: everyLimit(rulebook), burst }) : undefined;
   let ownPrincipalRing: LoadedKeyRing | undefined;
   const principalRing = (): LoadedKeyRing => opts.principalKey?.() ?? (ownPrincipalRing ??= ephemeralKeyRing());
   const rawProfile = opts.evidenceProfile === 'raw';
@@ -859,12 +876,13 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
    * Record a denial: it takes a creation-rate token from the person's record
    * while one is left, so refusals use up the rate too (R1-B-15), and writes
    * its evidence record every time, in the same batch (board Q2 (a), which
-   * replaces R1-B-15's limit on recording; 19-05). Best effort: the answer
-   * is the same either way.
+   * replaces R1-B-15's limit on recording; 19-05). When it gets no turn at the
+   * records ({@link createAdmissionLine}), only the evidence record is written.
+   * Best effort: the answer is the same either way.
    */
   const deny = async (
     ring: LoadedKeyRing,
-    base: { decisionId: string; principal: Principal; role: string | undefined; now: number; argHash: KeyedDigest | null; canonical: string | null },
+    base: { decisionId: string; principal: Principal; role: string | undefined; now: number; argHash: KeyedDigest | null; canonical: string | null; place: AdmissionPlace },
     rule: string,
     also: readonly string[] = [],
   ): Promise<CallToolResult> => {
@@ -876,17 +894,18 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     // (`cut: ['args']`), so the refusal still leaves its record, as a call's does (`commitDenied`, T-S2; 20-RV-5).
     const record = full === undefined ? undefined : fitRecord(store, full, 'plan').record;
     try {
-      for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
+      while (await base.place.turn()) {
         const found = await store.get<UserAdmission>(userKey, { fresh: true });
         const own = found?.value ?? EMPTY_USER;
         // After a content-key switch the merged bucket is what is spent (21A-18): the carried counters' tokens count too.
         const older = pruneCarried(await carriedAdmission(store, ring, base.principal.userKey, userPrefix), base.now, burst);
         const charged = takeToken(older.length === 0 ? own : mergeAdmission(own, older, limits, base.now), limits, base.now);
         const next = charged === undefined ? undefined : withMergedBalance(own, charged);
-        const batch: CommitBatch = next === undefined ? { put: {} } : { expect: { [userKey]: found?.version ?? 0 }, put: { [userKey]: next } };
-        const committed = await store.commit(withRecords(batch, { evidence: record === undefined ? [] : [record] }));
-        if (committed.ok || !committed.conflict.startsWith('version:')) break;
+        const batch: CommitBatch = { expect: { [userKey]: found?.version ?? 0 }, put: next === undefined ? {} : { [userKey]: next } };
+        const committed = await store.commit(withRecords(batch, { evidence: record === undefined ? [] : [record] }), { onQueued: base.place.done });
+        if (committed.ok || !committed.conflict.startsWith('version:')) return planDenied(base.decisionId);
       }
+      if (record !== undefined) await commitDenied(store, record);
     } catch {
       // The store failed: the answer doesn't change.
     }
@@ -907,7 +926,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     return planDenied(base.decisionId);
   };
 
-  const declare: PlanStore['declare'] = async ({ decisionId, principal, role, args }) => {
+  const declareAt = async (place: AdmissionPlace, { decisionId, principal, role, args }: Parameters<PlanStore['declare']>[0]): Promise<CallToolResult> => {
     const now = clock();
     // D9 and a newer generation, before anything is read (draft 2.3 row 0).
     const blocked = opts.journalRefuses?.();
@@ -926,7 +945,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     const canonical = request === undefined ? null : canonicalise(request);
     // Its records' argument hash, and a held plan's content hash (holds need a rulebook or a risk engine, so evidence).
     const argHash = canonical === null || !recording ? null : keyedDigest(ring, ARGS_LABEL, utf8(canonical));
-    const base = { decisionId, principal, role, now, argHash, canonical };
+    const base = { decisionId, principal, role, now, argHash, canonical, place };
     if (request === undefined) return deny(ring, base, 'plan.invalid_request');
 
     const planned = draft(request, role, now);
@@ -1114,7 +1133,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
 
     const userKey = userAdmissionKeyOf(ring, principal.userKey, userPrefix);
     const limits = limitsFor(rulebook, role);
-    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
+    // A turn ends once the batch is queued: the disk is waited for outside it. A batch that another writer made stale is
+    // judged again, in a later turn.
+    while (await place.turn()) {
       const userRec = await store.get<UserAdmission>(userKey, { fresh: true });
       const deployRec = await store.get<DeploymentAdmission>(deploymentKey, { fresh: true });
       let user = pruneUser(userRec?.value ?? EMPTY_USER, now, wasUsed, burst);
@@ -1147,26 +1168,26 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       const result = judged !== undefined && !judged.ok ? judged : judged === undefined || !own.ok ? own : { ...own, user: withMergedBalance(own.user, judged.user) };
       const expect = { [userKey]: userRec?.version ?? 0, [deploymentKey]: deployRec?.version ?? 0 };
       if (!result.ok) {
-        refusals[result.rule] = (refusals[result.rule] ?? 0) + 1;
         // Nothing created; the refusal takes a creation-rate token while one is
         // left (R1-B-15), and its evidence, naming the limit, is written every
         // time (board Q2 (a); 19-05). A burst found on the way is recorded too,
-        // and the person's record then keeps its reset.
+        // and the person's record then keeps its reset. Its batch expects the
+        // counts it was judged on: when they never land, it is judged again.
         const taken = takeToken(merged, limits, now);
         const charged = taken === undefined ? undefined : withMergedBalance(user, taken);
         const records = recording ? [...extra, fitRecord(store, evidence({ ...base, outcome: 'deny', rulesFired: [result.rule] }), 'plan').record] : [];
         const kept = charged ?? (unusedBurst ? user : undefined);
-        const batch: CommitBatch =
-          kept === undefined ? { put: {} } : { expect: { [userKey]: userRec?.version ?? 0 }, put: { [userKey]: kept } };
+        const batch: CommitBatch = {
+          expect: result.rule === 'plan.deployment_limit' ? expect : { [userKey]: userRec?.version ?? 0 },
+          put: kept === undefined ? {} : { [userKey]: kept },
+        };
         const committed = await store
-          .commit(withRecords(batch, { evidence: records }))
+          .commit(withRecords(batch, { evidence: records }), { onQueued: place.done })
           .catch(() => ({ ok: false as const, conflict: 'error' }));
-        if (!committed.ok) {
-          if (unusedBurst) unusedBursts -= 1;
-          if (committed.conflict.startsWith('version:')) continue;
-          return planDenied(decisionId);
-        }
-        forgetPruned(userRec?.value, now);
+        if (!committed.ok && unusedBurst) unusedBursts -= 1;
+        if (!committed.ok && committed.conflict.startsWith('version:')) continue;
+        refusals[result.rule] = (refusals[result.rule] ?? 0) + 1;
+        if (committed.ok) forgetPruned(userRec?.value, now);
         return planDenied(decisionId);
       }
       // The person's record, measured as the writer measures it (20-RV-12): the lists the limits don't bound (above-cap
@@ -1202,8 +1223,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         );
       }
       const committed = await store
-        .commit(withRecords({ expect: batchExpect, put }, { evidence: admitted === undefined ? extra : [...extra, admitted], events }))
+        .commit(withRecords({ expect: batchExpect, put }, { evidence: admitted === undefined ? extra : [...extra, admitted], events }), { onQueued: place.done })
         .catch((error: unknown) => ({ ok: false as const, conflict: rejectionConflict(error) }));
+      place.done();
       if (!committed.ok) {
         if (unusedBurst) unusedBursts -= 1;
         if (committed.conflict.startsWith('version:')) continue;
@@ -1220,6 +1242,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         }
         return deny(ring, base, 'plan.store_refused');
       }
+      declared?.add(planKey);
       forgetPruned(userRec?.value, now);
       if (held) {
         plansHeld += 1;
@@ -1233,9 +1256,27 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     return deny(ring, base, 'plan.store_contention');
   };
 
+  /** A declare with its place in the line, which it has from its arrival on: no answer, and no error, leaves a turn behind. */
+  const declare: PlanStore['declare'] = async (input) => {
+    const place = line.join(input.principal.userKey);
+    try {
+      return await declareAt(place, input);
+    } finally {
+      place.done();
+    }
+  };
+
+  /** A declare, refused or not, then a look at what earlier ones left. What the look meets changes no answer. */
+  const declareAndLook = (kept: Declared): PlanStore['declare'] => async (input) => {
+    const answer = await declare(input);
+    kept.add(userAdmissionKeyOf(opts.contentKey(), input.principal.userKey, userPrefix));
+    await kept.look(clock()).catch(() => undefined);
+    return answer;
+  };
+
   return {
     check,
-    declare,
+    declare: declared === undefined ? declare : declareAndLook(declared),
     metrics: () =>
       Object.freeze({ refusals: Object.freeze({ ...refusals }), unusedBursts, plansApproved, plansHeld, plansWouldDeny, plansWouldHold, recordTooLargeAtDecision: planRecordTooLarge }),
   };
