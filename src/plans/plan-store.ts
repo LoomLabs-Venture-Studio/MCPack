@@ -64,6 +64,7 @@ import {
   DEFAULT_UNUSED_BURST,
   EMPTY_DEPLOYMENT,
   EMPTY_USER,
+  everyLimit,
   isUnusedBurst,
   limitsFor,
   mergeAdmission,
@@ -77,6 +78,8 @@ import {
   withMergedBalance,
 } from './admission.js';
 import type { DeploymentAdmission, UnusedBurstSetting, UserAdmission } from './admission.js';
+import { createDeclared } from './over-time.js';
+import type { Declared } from './over-time.js';
 import {
   approvedResult,
   MAX_PLAN_LIMIT,
@@ -312,6 +315,8 @@ export interface PlanStoreOptions {
   isVisible(tool: string, role: string | undefined): boolean;
   readonly toolNames: ReadonlySet<string>;
   readonly unusedBurst?: UnusedBurstSetting | undefined;
+  /** True in a gate without a sweep: each `declare_intent` then lets go of plans and admission records that have ended ({@link createDeclared}). */
+  readonly unswept?: boolean;
   /** This copy's upstreams: every new plan and plan hold is bound to those of its tools, and stage 6 compares a plan with them (21B draft §5.5), read on every use. Default none (`null`). */
   binding?(): UpstreamBinding;
   /** Gate time; default `Date.now`. */
@@ -623,6 +628,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   const userPrefix = watching ? WATCH_USER_ADMISSION_PREFIX : USER_ADMISSION_PREFIX;
   const deploymentKey = watching ? WATCH_DEPLOYMENT_ADMISSION_KEY : DEPLOYMENT_KEY;
   const burst = opts.unusedBurst ?? DEFAULT_UNUSED_BURST;
+  const declared = opts.unswept === true ? createDeclared(store, { limits: everyLimit(rulebook), burst }) : undefined;
   let ownPrincipalRing: LoadedKeyRing | undefined;
   const principalRing = (): LoadedKeyRing => opts.principalKey?.() ?? (ownPrincipalRing ??= ephemeralKeyRing());
   const rawProfile = opts.evidenceProfile === 'raw';
@@ -1220,6 +1226,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         }
         return deny(ring, base, 'plan.store_refused');
       }
+      declared?.add(planKey);
       forgetPruned(userRec?.value, now);
       if (held) {
         plansHeld += 1;
@@ -1233,9 +1240,17 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     return deny(ring, base, 'plan.store_contention');
   };
 
+  /** A declare, refused or not, then a look at what earlier ones left. What the look meets changes no answer. */
+  const declareAndLook = (kept: Declared): PlanStore['declare'] => async (input) => {
+    const answer = await declare(input);
+    kept.add(userAdmissionKeyOf(opts.contentKey(), input.principal.userKey, userPrefix));
+    await kept.look(clock()).catch(() => undefined);
+    return answer;
+  };
+
   return {
     check,
-    declare,
+    declare: declared === undefined ? declare : declareAndLook(declared),
     metrics: () =>
       Object.freeze({ refusals: Object.freeze({ ...refusals }), unusedBursts, plansApproved, plansHeld, plansWouldDeny, plansWouldHold, recordTooLargeAtDecision: planRecordTooLarge }),
   };

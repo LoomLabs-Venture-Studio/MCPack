@@ -45,7 +45,8 @@ import { COPY_RUNNING, MCPACK_EXIT, MCPACK_USAGE, noConfirmation, NOTHING_TO_RES
 import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
-import { sweepPlans } from '../src/plans/over-time.js';
+import { DEFAULT_UNUSED_BURST, everyLimit, USER_ADMISSION_PREFIX } from '../src/plans/admission.js';
+import { RESET_REACH_MS, sweepAdmission, sweepPlans } from '../src/plans/over-time.js';
 import { expirePlansAtReset, planKeyOf } from '../src/plans/plan-store.js';
 import { PLAN_HINT_TEXTS, CLOCK_UNAVAILABLE_TEXT } from '../src/pipeline/refusals.js';
 import { snapshotRoleConfig } from '../src/roles.js';
@@ -863,6 +864,36 @@ describe('FU-07: plans and the sweep around a clock jump', () => {
     // Made during the jump: it keeps its later expiry, as before, and the sweep leaves it.
     expect(await b.call('pay', { plan_handle: during.plan_handle })).toBe('paid');
     await b.stop();
+  });
+});
+
+describe("FU-07: a person's admission record and the sweep around a clock jump", () => {
+  /** Three above-cap requests at T0, a jump of `jump`, a sweep there, a reset to an hour after T0: the next request's answer. */
+  async function afterReset(jump: number): Promise<{ readonly swept: boolean; readonly answer: string }> {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const d = deployment();
+    const a = await d.start(T0);
+    for (let i = 0; i < 3; i += 1) expect((await a.declare(10, 3_600)).status).toBe('held');
+    a.wall = T0 + jump;
+    const store = a.assembled.journal!.store()!;
+    await sweepAdmission(store, { now: a.assembled.gate.now(), limits: everyLimit(undefined), burst: DEFAULT_UNUSED_BURST });
+    let left = 0;
+    for await (const _ of store.scan(USER_ADMISSION_PREFIX)) left += 1;
+    await store.commit({ put: { 'test/flushed': 1 } });
+    await a.stop();
+    expect((await cli(['journal', 'clock-reset', d.dir, '--yes'], T0 + HOUR)).code).toBe(MCPACK_EXIT.ok);
+    const b = await d.start(T0 + HOUR + SECOND);
+    const answer = plain(await b.call('declare_intent', { goal: 'pay a note', tools: ['pay'], limits: { pay: { max_calls: 10 } } }));
+    await b.stop();
+    return { swept: left === 0, answer: answer.startsWith('{') ? (JSON.parse(answer) as { status: string }).status : answer };
+  }
+
+  it("the day's above-cap requests still count after a jump of a month, the sweep and the reset", async () => {
+    expect(await afterReset(RESET_REACH_MS)).toEqual({ swept: false, answer: 'Plan denied.' });
+  });
+
+  it('a limit of 2.0: after a jump of more than a month they are gone, as an ended window is', async () => {
+    expect(await afterReset(RESET_REACH_MS + DAY)).toEqual({ swept: true, answer: 'held' });
   });
 });
 
