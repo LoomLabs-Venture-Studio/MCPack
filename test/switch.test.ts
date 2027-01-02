@@ -385,12 +385,22 @@ describe('holds and plans written before 21A, inside a content-key switch (21A-1
     expect(warning).toHaveLength(1);
     expect(warning[0]).toBe(
       'MCPack: warning: the hash or key switch ended 1 hold or plan written before this version without an evidence record ' +
-        '(the old content key "c1" isn\'t loaded, or the record couldn\'t be built).',
+        '(the old content key "c1" isn\'t loaded, they were made under a principal key older than "p1", or the record couldn\'t be built).',
     );
     expect(legacyUnrecordedSwitchWarning({ from: S384, to: { ...S384, contentKeyId: 'c2' }, closed: 3, closingBatches: 1, carried: 0, legacyUnrecorded: 2 })).toContain('ended 2 holds and plans written before this version');
     await second.handle.destroy({ timeoutMs: 0 });
     await second.journal?.close();
   }, 60_000);
+
+  it('with the principal key changed before this switch and every key loaded, the plans\' records can\'t be built (a plan keeps its old pseudonym): counted in legacyUnrecorded, and the line names that cause', async () => {
+    const h = await home();
+    await legacyJournal(h);
+    await (await startGate(h, { keys: principalSwitched() })).close();
+    const g = await startGate(h, { keys: { content: ring(C2, [C1]), principal: ring(P2, [P1]), request: ring(R1) } });
+    expect(g.switched).toMatchObject({ closed: 5, unrecorded: 0, legacyUnrecorded: 2 });
+    expect(legacyUnrecordedSwitchWarning(g.switched!)).toContain('(the old content key "c1" isn\'t loaded, they were made under a principal key older than "p2", or ');
+    await g.close();
+  });
 
   it('a switch stopped between its batches and continued ends each v: 1 item once', async () => {
     const h = await home();
@@ -680,6 +690,33 @@ describe('a run still going at a switch (20-FIX-1)', () => {
         '(the old content key "c1" isn\'t loaded, or the record couldn\'t be built).',
     );
   }, 60_000);
+
+  for (const loaded of [true, false]) {
+    it(`a run that an earlier change of the principal key left under the older one, at a switch of both keys: ${loaded ? 'recorded with the old principal key loaded' : 'closed without its record without it, and the line names that key'}`, async () => {
+      const h = await home();
+      const P3 = key('p3');
+      const R2 = key('r2');
+      const first = await startGate(h, { keys: before(), rulebook: LONG_RUN });
+      first.hang('issue_refund');
+      const running = await first.held('issue_refund', { invoice_id: 'inv-1', amount: 12_000, plan_handle: await first.planHandle() });
+      expect(await first.decide(BOB, running)).toEqual({ ok: true, status: 'executing' });
+      await first.crash();
+      // p1 to p2 without the request key: the hold's request can't be opened, so its pseudonym stays under p1.
+      const second = await startGate(h, { keys: { content: ring(C1), principal: ring(P2, [P1]), request: ring(R2) }, rulebook: LONG_RUN });
+      expect(second.switched).toMatchObject({ recomputed: 0, notRecomputed: 1 });
+      await second.close();
+      const third = await startGate(h, { keys: { content: ring(C2, [C1]), principal: loaded ? ring(P3, [P2]) : ring(P3), request: ring(R2, [R1]) }, rulebook: LONG_RUN });
+      await third.close();
+      first.release();
+      expect(third.switched).toMatchObject({ from: { contentKeyId: 'c1', principalKeyId: 'p2' }, to: { contentKeyId: 'c2', principalKeyId: 'p3' }, unrecorded: loaded ? 0 : 1 });
+      if (!loaded) {
+        expect(unrecordedSwitchWarning(third.switched!)).toBe(
+          'MCPack: warning: the hash or key switch closed 1 running hold without an evidence record ' +
+            '(the old content key "c1" or the old principal key "p2" isn\'t loaded, or the record couldn\'t be built).',
+        );
+      }
+    });
+  }
 
   it('the operator line counts the holds it names', () => {
     const report = { from: S384, to: { ...S384, contentKeyId: 'c2' }, closed: 3, closingBatches: 1, carried: 0 };

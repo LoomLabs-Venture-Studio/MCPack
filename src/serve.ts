@@ -2164,22 +2164,25 @@ export function unanchoredSwitchWarning(report: SwitchReport): string {
  * The startup warning when a switch closed running holds without their `uncertain` record (20-FIX-1;
  * {@link SwitchReport.unrecorded}): the old content key isn't loaded (neither active nor retired), or the record
  * couldn't be built (a hold ID that doesn't open, an execution that isn't running, a record that wouldn't fit the
- * old setting). The holds are dead letters all the same **[DOCUMENTED]**.
+ * old setting). The old principal key is named when the switch changed it too: a hold that an earlier change of that key
+ * left under a still older one needs it. The holds are dead letters all the same **[DOCUMENTED]**.
  *
  * @since v2.0 (Phase 20)
  */
 export function unrecordedSwitchWarning(report: SwitchReport): string {
   const n = report.unrecorded ?? 0;
+  const changedPrincipal = report.from.principalKeyId === report.to.principalKeyId ? '' : `or the old principal key "${report.from.principalKeyId}" `;
   return (
     `MCPack: warning: the hash or key switch closed ${n} running ${n === 1 ? 'hold' : 'holds'} without an evidence record ` +
-    `(the old content key "${report.from.contentKeyId}" isn't loaded, or the record couldn't be built).`
+    `(the old content key "${report.from.contentKeyId}" ${changedPrincipal}isn't loaded, or the record couldn't be built).`
   );
 }
 
 /**
  * The startup warning when a switch ended holds or plans written before 21A without their `hold.legacy` or
- * `plan.legacy` record (21A-16b; {@link SwitchReport.legacyUnrecorded}): the same causes as
- * {@link unrecordedSwitchWarning}. They are ended all the same **[DOCUMENTED]**.
+ * `plan.legacy` record (21A-16b; {@link SwitchReport.legacyUnrecorded}): the old content key isn't loaded, the item names
+ * its person under an older principal key than the journal's (a change of that key gives plans no new pseudonym), or the
+ * record couldn't be built. They are ended all the same **[DOCUMENTED]**.
  *
  * @since v2.0 (Phase 21)
  */
@@ -2187,7 +2190,8 @@ export function legacyUnrecordedSwitchWarning(report: SwitchReport): string {
   const n = report.legacyUnrecorded ?? 0;
   return (
     `MCPack: warning: the hash or key switch ended ${n} ${n === 1 ? 'hold or plan' : 'holds and plans'} written before this version ` +
-    `without an evidence record (the old content key "${report.from.contentKeyId}" isn't loaded, or the record couldn't be built).`
+    `without an evidence record (the old content key "${report.from.contentKeyId}" isn't loaded, they were made under a principal key ` +
+    `older than "${report.from.principalKeyId}", or the record couldn't be built).`
   );
 }
 
