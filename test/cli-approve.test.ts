@@ -796,6 +796,17 @@ describe('CLI-5: on Linux, over the socket or a loopback --url, the token file m
     expect(api.seen).toEqual([]);
   });
 
+  it('a refused permission to ask is said, and the file is refused', async () => {
+    const api = await fakeApi();
+    const file = await tokenFile();
+    expect(await cli(['list', '--socket', api.socketPath, '--token-file', file.path], linux(), () => ({ error: 'EACCES' }))).toEqual({
+      code: APPROVE_EXIT.refused,
+      stdout: '',
+      stderr: `mcpack-approve: ${file.path}: MCPack was refused permission to ask whether a file is in memory. See docs/approvals.md.\n`,
+    });
+    expect(api.seen).toEqual([]);
+  });
+
   it('a file in memory is read: tmpfs and ramfs', async () => {
     const api = await fakeApi();
     const file = await tokenFile();
@@ -921,7 +932,7 @@ describe('CLI-3: the static approver is refused over HTTP in enforce mode', { ti
     await expect(
       deployment({ identity: httpIdentity(), extra: { developerApprover: { principal: DEVELOPER, tokenFile: file.path } }, listener: false }),
     ).rejects.toThrow(
-      'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP in enforce mode (identity.resources.mcp is set); approvers there present verified tokens.',
+      'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP, in watch or enforce mode (identity.resources.mcp is set); approvers there present verified tokens.',
     );
   });
 

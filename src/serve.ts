@@ -733,8 +733,8 @@ export interface AssembleInput extends AssembleInternals {
  *    a tool that no server lists (21D);
  * 3. the role snapshot (RR-1 to RR-4), shared by the engine and the gate,
  *    then the rulebook (`config.rulebook` or `manifest.rulebook`) against the
- *    tools and roles (18-06; in enforce mode every tool needs an entry and
- *    `config.keys` must be set); then the manifest's tool pins against the
+ *    tools and roles (18-06; in watch and enforce mode every tool needs an
+ *    entry and `config.keys` must be set); then the manifest's tool pins against the
  *    served tools (§5.4 step 4), under each `input.upstream`'s ID, else
  *    `input.toolUpstream`, else `'local'`;
  * 4. `defaultRole` together with `identity` (ambiguous; refused);
@@ -778,8 +778,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   if (manifestConfig !== undefined && config.rulebook !== undefined) throw new Error(RULEBOOK_BESIDE_MANIFEST);
   const sealed = manifestConfig === undefined ? undefined : sealManifest(manifestConfig, { enforce: mode === 'enforce' });
   const rulebookSource = config.rulebook ?? sealed?.manifest.rulebook ?? undefined;
-  // The journal (19-07; board Q1 (b), Q7 (a)): required in enforce mode with a rulebook or a risk engine,
-  // unless a store is injected (tests); never on native Windows. Then the store guard (D-18-07) for an
+  // The journal (19-07; board Q1 (b), Q7 (a)): required with a rulebook or a risk engine, in watch and
+  // enforce mode, unless a store is injected (tests); never on native Windows. Then the store guard (D-18-07) for an
   // injected store, then sealing, then what a journal needs.
   const journalConfig = readJournalConfig(config.journal);
   const gated = (input.rulebook ?? rulebookSource ?? config.riskEngine) !== undefined;
@@ -1403,7 +1403,7 @@ function readDeveloperApprover(value: unknown, roles: RoleConfig | undefined, id
   const options = readOptions(value, ['principal', 'tokenFile'], 'config.developerApprover');
   if (identity.resources.mcp !== undefined) {
     throw new Error(
-      'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP in enforce mode ' +
+      'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP, in watch or enforce mode ' +
         '(identity.resources.mcp is set); approvers there present verified tokens.',
     );
   }
@@ -1938,7 +1938,7 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
 
 /** §11.1 "Journal missing" (board Q1 (b)). @since v2.0 (Phase 19) */
 export const JOURNAL_REQUIRED =
-  'MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.';
+  'MCPack: config.journal.dir is required when a rulebook or a risk engine is configured, in watch and enforce mode: quotas, holds and evidence are kept on disk.';
 
 /** `config.evidence.enableCheckpointsAtSeq` with a sink that keeps no checkpoints (19-13). @since v2.0 (Phase 19) */
 export const ENABLE_CHECKPOINTS_NEEDS_STORE =

@@ -230,6 +230,8 @@ const METADATA_PREFLIGHT: Answer = Object.freeze({
 });
 const UNSUPPORTED_MEDIA_TYPE = jsonAnswer(415, UNSUPPORTED_MEDIA_TYPE_BODY, true);
 const TOO_LARGE = jsonAnswer(413, TOO_LARGE_BODY, true);
+/** A request with more than one `Host` line (RFC 9112 3.2): the bare 400 Node's own parser gives for none. */
+const REPEATED_HOST: Answer = Object.freeze({ status: 400, headers: Object.freeze({ 'content-length': '0', connection: 'close' }), body: '' });
 const EMPTY_REQUEST = jsonAnswer(400, EMPTY_REQUEST_BODY, false);
 const UNREADABLE_REQUEST = jsonAnswer(400, UNREADABLE_REQUEST_BODY, false);
 const PARSE_ERROR = jsonAnswer(400, PARSE_ERROR_BODY, false);
@@ -654,6 +656,11 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
     if (left !== undefined) res.once('close', left);
     closeWithConnection(req, res);
     try {
+      // `headers.host` keeps only the first line, so a second is looked for before anything reads it.
+      if ((req.headersDistinct?.host?.length ?? 0) > 1) {
+        answerBeforeBody(req, res, REPEATED_HOST);
+        return;
+      }
       const target = req.url;
       const refusal = checkHead({
         method: String(req.method),

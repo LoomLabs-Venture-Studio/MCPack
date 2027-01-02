@@ -80,7 +80,7 @@ const listener = await server.createApproverListener();
   - The socket's directory is created with mode `0700` when missing. An existing one must be a real directory (not a symlink), owned by the process user, with no group or other permission bits; anything else refuses startup. Node can't see which user connects to a socket, so the directory's permissions decide who can.
   - The socket is set to `0600` and removed on `close()`.
   - A file already at the path is removed only if it is a socket nobody answers on (a leftover). Without a journal, a live socket or any other file refuses startup and is left alone, so two processes can't share one socket path. With a journal, the copies of a deployment share it (below).
-- **Loopback TCP only when asked for**: `createApproverListener({ tcp: { host: '127.0.0.1', port: 0 } })` (`127.x.x.x`, `::1` or `localhost`). `Host` and `Origin` are checked (default: the loopback names). Any local process can take a loopback port before you do (TM-62), so prefer the socket.
+- **Loopback TCP only when asked for**: `createApproverListener({ tcp: { host: '127.0.0.1', port: 0 } })` (`127.x.x.x`, `::1` or `localhost`). `Host` and `Origin` are checked (default: the loopback names). Any local process can take a loopback port before you do (TM-62) and collect the approver tokens sent to it, so prefer the socket.
 - **Anything else is refused.** To serve approvers over a network, put a TLS-terminating proxy in front of a loopback listener and name its public host in `allowedHosts` (and `allowedOrigins`). Write every entry in lower case: an entry with a capital letter is refused at startup, so the same configuration means the same on every SDK. Direct TLS on the listener is not in this release.
 - **POSIX only** in this release. On Windows, `createApproverListener` refuses to start (named pipes are planned).
 - Options: `maxBodyBytes` (default 64 KiB), `requestTimeoutMs` (30,000), `headersTimeoutMs` (15,000).
@@ -109,6 +109,7 @@ A deployment with a journal may run as several copies on one machine: Claude Des
 Every request needs `Authorization: Bearer <token>`. Cookies are never read.
 
 - **Verified approvers.** The token is checked by `identity.verifier` for the approver API's own audience, `identity.resources.approver`. A token must carry exactly that one audience: an agent's token for the MCP endpoint is refused here (401), and an approver's token is refused at the MCP endpoint. `roleMapping` turns the approver's principal into a role.
+- **A person who signs in at two issuers counts as two.** Self-approval and per-person limits go by issuer and person together.
 - **Rule AR** decides which holds an approver sees and may decide: the hold's tenant must be the approver's; the approver's role must be the hold's `approverRole`, one of its `alsoApprovedBy` roles, or, for a plan hold, one of its `approverRoles` (each of which must approve). Nobody approves their own call (`self_approval`). For agents that sign in as themselves, see [agents with their own identity](agent-identity.md).
 - **The developer approver**, for local development only (below).
 
@@ -132,7 +133,7 @@ A decision body is `{ "decision": "approve" | "deny", "statementDigest": "…", 
 | Status | When |
 |---|---|
 | 200 | Done, including an approval whose run was refused at its checks (`status: 'refused'`) |
-| 400 | `attestation_invalid`; a malformed body, action or query (`invalid_request`) |
+| 400 | `attestation_invalid`; a malformed body, action or query, or more than one `Host` line on TCP (`invalid_request`) |
 | 401 | A missing, malformed or refused token (`invalid_token`) |
 | 403 | `self_approval`, `override_required`; a refused `Host` or `Origin` |
 | 404 | `not_found`: unknown, or not this approver's; an unknown path |
@@ -282,7 +283,7 @@ rulebook: {
 - **`settle_not_done` without confirmed proof is an override**: only the tool's `overrideRole` may do it, and only with a written `reason` (at most 500 characters). It is recorded as an override. `overrideRole` must differ from `role`.
 - **In proxy mode, after the tool server, its address or its credential changed,** the `ProofVerifier` isn't asked: it would look at the new account, find nothing and confirm wrongly. Check the old account yourself. "Not done" then needs the override, so for a tool without an `overrideRole` only "done" can be recorded until you add one and start again. With the old server and credential back, the verifier is asked again. MCPack can't see a change behind an own tool, a wrapped server, or the same address and credential. Then the verifier is asked, may look at the new account, find nothing and confirm wrongly: check the old account yourself.
 - **Settle a tool's dead letters before you take its rule away.** Nobody can see or settle a dead letter whose tool isn't served any more, or whose rule has lost its `deadLetter`. In enforce mode each start says how many there are ([the line](journal.md#messages)). A call that was still going when its copy stopped is a dead letter only later, so the first start may not count it.
-- **`redispatch`**: run it again, naming the latest execution, which must be `uncertain`; it carries the same idempotency key. At most 8 attempts per hold. Rules on the person's session count what the call's own earlier run added, so a rule on a data class that the tool itself reaches can refuse the run again (`rules_changed`): settle the dead letter. The agent's next call meets the same rule: with the rule in `hold.when` it is held and runs once approved, with `denyIf` it is refused until the [session](sessions.md) ends.
+- **`redispatch`**: run it again, naming the latest execution, which must be `uncertain`; it carries the same idempotency key. A tool server or handler that ignores the key can apply the call twice. At most 8 attempts per hold. Rules on the person's session count what the call's own earlier run added, so a rule on a data class that the tool itself reaches can refuse the run again (`rules_changed`): settle the dead letter. The agent's next call meets the same rule: with the rule in `hold.when` it is held and runs once approved, with `denyIf` it is refused until the [session](sessions.md) ends.
 - **A run that was never sent doesn't count as the latest.** When MCPack can't reach or verify the tool server (proxy mode; one that MCPack started and that has gone counts too), or a `redispatch` is [recorded too late](#after-a-503-journal_unavailable), the run's execution is `failed` with `notSent: true`, its usage is given back, and the hold is the same dead letter as before. Run it again by naming the same execution as the first time. Each such run counts toward the 8.
 - **`httpStatus` on an execution** is the HTTP status the tool server answered with instead of a result. It doesn't prove that nothing happened: a gateway can send one after the work was done.
 
@@ -495,6 +496,8 @@ async function onButton(buttonId: string, presser: ChatUser): Promise<void> {
 ```
 
 The connector's token decides with the connector's approver role. If different people in the channel must approve with their own identities, give each decision that person's own approver token (`createApproverClient` per person) rather than one shared token, so MCPack's evidence names who approved.
+
+**A shared token hides self-approval.** MCPack compares the identity of the token that decides with the caller's, not the person who pressed the button. With one shared token, a person can approve their own agent's call: the connector has to check that, or use each person's own token.
 
 ## The developer CLI: `mcpack-approve`
 

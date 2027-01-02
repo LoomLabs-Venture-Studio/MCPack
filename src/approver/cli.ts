@@ -447,7 +447,7 @@ async function run(argv: readonly string[], io: ApproveCliIo, fail: Fail): Promi
 function refuseDisk(fd: number, path: string, io: Parameters<typeof storageOf>[1]): void {
   const storage = storageOf(fd, io);
   if (storage === 'memory') return;
-  const why = storage === 'disk' ? `the approver token file ${showPath(path)} ${ON_DISK}` : cannotTell(path);
+  const why = storage === 'disk' ? `the approver token file ${showPath(path)} ${ON_DISK}` : cannotTell(path, storage === 'denied' ? storage : 'untold');
   throw new Error(`MCPack: ${why}. See docs/approvals.md.`);
 }
 

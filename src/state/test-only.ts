@@ -49,7 +49,7 @@ export function assertStoreAllowed(input: {
   if (store !== undefined && TEST_STORES.has(store)) return;
   if (store === undefined || store.durability === 'memory' || store.sharing === 'process') {
     throw new Error(
-      'MCPack: the in-memory state store is for tests only; enforce mode needs the durable journal (Phase 19).',
+      'MCPack: the in-memory state store is for tests only; a gate needs the durable journal, in watch and enforce mode (Phase 19).',
     );
   }
 }
