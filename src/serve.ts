@@ -1917,7 +1917,7 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
 
 /** §11.1 "Journal missing" (board Q1 (b)). @since v2.0 (Phase 19) */
 export const JOURNAL_REQUIRED =
-  'MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.';
+  'MCPack: config.journal.dir is required when a rulebook or a risk engine is configured, in watch and enforce mode: quotas, holds and evidence are kept on disk.';
 
 /** `config.evidence.enableCheckpointsAtSeq` with a sink that keeps no checkpoints (19-13). @since v2.0 (Phase 19) */
 export const ENABLE_CHECKPOINTS_NEEDS_STORE =
