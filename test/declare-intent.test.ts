@@ -18,6 +18,7 @@ import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
 import { createGate } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
+import { ADMISSION_TRIES } from '../src/plans/admission-line.js';
 import { DECLARE_INTENT_DEFINITION, parsePlanRequest, PLAN_HELD_TEXT } from '../src/plans/declare.js';
 import type { PlanHoldRecord, PlanRecord } from '../src/plans/plan-store.js';
 import { createPlanStore, DEFAULT_PLAN_EXPIRES_SECONDS } from '../src/plans/plan-store.js';
@@ -800,8 +801,10 @@ describe('declare_intent: the configured engine and the store', () => {
     expect(norm(textOf(await declare(AGENT, { goal: 'g', tools: ['delete_rows'] })))).toBe(PLAN_DENIED);
     commit.mockResolvedValueOnce({ ok: false, conflict: 'version:x' }).mockRejectedValueOnce(new Error('io'));
     expect(norm(textOf(await declare(AGENT, { goal: 'g', tools: ['delete_rows'] })))).toBe(PLAN_DENIED);
-    for (let i = 0; i < 8; i++) commit.mockResolvedValueOnce({ ok: false, conflict: 'version:x' });
+    for (let i = 0; i < ADMISSION_TRIES; i++) commit.mockResolvedValueOnce({ ok: false, conflict: 'version:x' });
     expect(norm(textOf(await declare(AGENT, { goal: 'g', tools: ['delete_rows'] })))).toBe(PLAN_DENIED);
+    // The refusal is on record, although it got no turn to take a token.
+    expect((await records(store, 'evidence/')).map((record) => (record as CallerEvidenceRecord).rulesFired)).toContainEqual(['plan.store_contention']);
     commit.mockRestore();
     expect(await records(store, 'plan/')).toEqual([]);
     expect(bodyOf(await declare(AGENT, { goal: 'g', tools: ['delete_rows'] })).status).toBe('approved');

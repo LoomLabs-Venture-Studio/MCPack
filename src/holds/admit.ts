@@ -65,6 +65,7 @@ import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { NONCE_BYTES, seal, sealAd, SealLimitError, TAG_BYTES } from '../crypto/seal.js';
+import type { SealedBlob } from '../crypto/seal.js';
 import { escapeForDisplay, hasNonAscii, isMixedScript } from '../display.js';
 import type { Decision } from '../engine/risk-engine.js';
 import type { AdmissionLimits } from '../rulebook/types.js';
@@ -80,6 +81,8 @@ import {
   EMPTY_USER,
 } from '../plans/admission.js';
 import type { DeploymentAdmission, UserAdmission } from '../plans/admission.js';
+import { createAdmissionLine } from '../plans/admission-line.js';
+import type { AdmissionLine, AdmissionPlace } from '../plans/admission-line.js';
 import {
   carriedAdmission,
   DEPLOYMENT_ADMISSION_KEY as DEPLOYMENT_KEY,
@@ -119,8 +122,6 @@ import type { CallHoldRecord, DedupeEntry, EngineRun, HoldStore, ReadHold, Store
 
 /** Default hold lifetime when nobody decides it; never later than the plan's expiry. */
 export const DEFAULT_HOLD_TTL_MS = 24 * 3600 * 1000;
-/** Compare-and-set attempts before the generic refusal. */
-const CAS_ATTEMPTS = 8;
 const BUCKET_MS = 3600 * 1000;
 
 /**
@@ -171,6 +172,8 @@ export interface HoldAdmissionOptions {
   readonly roles?: readonly string[];
   /** This copy's upstreams: every new hold is bound to its tool's (21B draft §5.5), read on every use. Default none (`null`). */
   binding?(): UpstreamBinding;
+  /** The turns at the admission records, which plans take too ({@link createAdmissionLine}). Default: a line of its own. */
+  readonly line?: AdmissionLine;
 }
 
 const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
@@ -404,7 +407,7 @@ export function admitCallHold(
   const buckets = { ...deployment.record.buckets, [end]: (deployment.record.buckets[end] ?? 0) + 1 };
   return {
     ok: true,
-    user: { ...user, holds: [...holds, hold.expiresAt], rate: { tokens: tokens - 1, at: now } },
+    user: { ...user, holds: [...holds, hold.expiresAt], rate: { tokens: tokens - 1, at: Math.max(now, user.rate.at) } },
     deployment: { buckets },
   };
 }
@@ -633,16 +636,16 @@ export function createHoldAdmission(
   const ttl = opts.holdTtlMs ?? DEFAULT_HOLD_TTL_MS;
   const resource = opts.approverResource ?? DEFAULT_APPROVER_RESOURCE;
   const { check, callerOf, metaOf } = createHoldChecks(holds, opts);
+  const line = opts.line ?? createAdmissionLine();
 
-  /** The `denied` evidence record; best effort, the answer is the same either way. */
-  const deny = async (
+  const deniedRecord = (
     call: StagedCall,
     rule: string,
     facts: Record<string, string | number | boolean> | null,
-    also: readonly string[] = [],
-  ): Promise<CallToolResult> => {
+    also: readonly string[],
+  ): CallerEvidenceRecord => {
     const ring = holds.contentKey();
-    const record = buildCallerEvidence({
+    return buildCallerEvidence({
       ts: call.now,
       phase: 'denied',
       decisionId: call.decisionId,
@@ -656,11 +659,20 @@ export function createHoldAdmission(
       facts,
       ...metaOf(call),
     });
-    await commitDenied(store, record);
+  };
+
+  /** The `denied` evidence record; best effort, the answer is the same either way. */
+  const deny = async (
+    call: StagedCall,
+    rule: string,
+    facts: Record<string, string | number | boolean> | null,
+    also: readonly string[] = [],
+  ): Promise<CallToolResult> => {
+    await commitDenied(store, deniedRecord(call, rule, facts, also));
     return genericRefusal(call.decisionId);
   };
 
-  return async (call, decision, runs) => {
+  const admitAt = async (place: AdmissionPlace, call: StagedCall, decision: Decision, runs?: readonly EngineRun[]): Promise<CallToolResult> => {
     const checked = check(call, decision, runs);
     if (checked.refused === true) return deny(call, checked.rule, checked.facts, checked.also);
     const { ran, approverRole, alsoApprovedBy, facts, ring, planId, contentHash, fittedHeld, guardRole } = checked;
@@ -670,46 +682,18 @@ export function createHoldAdmission(
     const dedupeKey = dedupeKeyOf(ring, call.principal.quotaKey, planId, contentHash);
     const userKey = userAdmissionKeyOf(ring, call.principal.userKey);
     const limits = limitsFor(rulebook, call.role);
-
-    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
-      // Dedupe: an identical pending call returns the same hold.
-      const entry = await store.get<DedupeEntry>(dedupeKey, { fresh: true });
-      let stale: ReadHold | undefined;
-      if (entry !== undefined) {
-        const existing = await holds.readByKey(entry.value.holdKey, { fresh: true });
-        if (existing !== undefined && existing.record.status === 'pending') {
-          const existingId = holds.holdIdOf(existing.key, existing.record);
-          if (now < existing.record.expiresAt) {
-            // A hold that is only queued, or that another copy hasn't flushed, can still be lost: then it never was.
-            const standing = await whetherOnDisk(store, { [existing.key]: existing.version });
-            // A repeat is told the first answer's decision, which has the `held` record; none is written for this one.
-            if (standing === 'on_disk') return heldResult(existingId, entry.value.decisionId ?? call.decisionId, existing.record.expiresAt);
-            if (standing === 'unavailable') return unavailable(call.decisionId);
-            continue;
-          }
-          stale = existing;
-        }
-      }
-
-      const userRec = await store.get<UserAdmission>(userKey, { fresh: true });
-      const deployRec = await store.get<DeploymentAdmission>(DEPLOYMENT_KEY, { fresh: true });
-      const deployment = pruneDeployment(deployRec?.value ?? EMPTY_DEPLOYMENT, now);
-      // Q5 (a), 19-15: after a content-key switch, the person's carried counters under a retired key count too, until
-      // they end; only the active key's record is written.
-      // Each is pruned at `now` first (every carried plan used), and the merged bucket is what is spent (21A-18).
-      const older = pruneCarried(await carriedAdmission(store, ring, call.principal.userKey), now, DEFAULT_UNUSED_BURST);
-      const own = userRec?.value ?? EMPTY_USER;
-      const merged = older.length === 0 ? undefined : admitCallHold(mergeAdmission(own, older, limits, now), deployment, limits, { expiresAt, now });
-      if (merged !== undefined && !merged.ok) return deny(call, merged.rule, facts);
-      const judged = admitCallHold(own, deployment, limits, { expiresAt, now });
-      if (!judged.ok) return deny(call, judged.rule, facts);
-      const admitted = { ...judged, user: merged === undefined ? judged.user : withMergedBalance(judged.user, merged.user) };
-
+    /** A limit's refusal, or undefined when the counts it was judged on (`expect`) never landed: then it is judged again. */
+    const overLimit = async (rule: string, expect: Readonly<Record<string, number>>): Promise<CallToolResult | undefined> => {
+      const committed = await commitDenied(store, deniedRecord(call, rule, facts, []), expect, (batch) => store.commit(batch, { onQueued: place.done }));
+      return committed?.ok === false && committed.conflict.startsWith('version:') ? undefined : genericRefusal(call.decisionId);
+    };
+    /** The sealed request and the hold's record, or the rule that refuses them. */
+    const make = async (): Promise<{ readonly rule: string } | { readonly rule?: undefined; readonly holdId: string; readonly holdKey: string; readonly sealedRequest: SealedBlob; readonly record: CallHoldRecord }> => {
       let seals;
       try {
         seals = await holds.takeSeals(2 + PERSISTED_LIMITS.attempts);
       } catch (error) {
-        return deny(call, error instanceof SealLimitError ? 'hold.seal_limit' : 'hold.store_refused', facts);
+        return { rule: error instanceof SealLimitError ? 'hold.seal_limit' : 'hold.store_refused' };
       }
 
       const holdId = mintHoldId();
@@ -769,8 +753,62 @@ export function createHoldAdmission(
         recordBytesOf(holdKey, worstHold(record, guardRole)) > PERSISTED_LIMITS.recordBytes ||
         recordBytesOf(requestKeyOf(holdKey), sealedRequest) > PERSISTED_LIMITS.recordBytes
       ) {
-        return deny(call, 'record_too_large', facts);
+        return { rule: 'record_too_large' };
       }
+      return { holdId, holdKey, sealedRequest, record };
+    };
+    // Made once, in the first turn that gets past the limits: a further try writes the same hold.
+    let made: Awaited<ReturnType<typeof make>> | undefined;
+
+    // A turn ends once the batch is queued: the disk is waited for outside it. A batch that another writer made stale is
+    // judged again, in a later turn.
+    while (await place.turn()) {
+      // Dedupe: an identical pending call returns the same hold.
+      const entry = await store.get<DedupeEntry>(dedupeKey, { fresh: true });
+      let stale: ReadHold | undefined;
+      if (entry !== undefined) {
+        const existing = await holds.readByKey(entry.value.holdKey, { fresh: true });
+        if (existing !== undefined && existing.record.status === 'pending') {
+          const existingId = holds.holdIdOf(existing.key, existing.record);
+          if (now < existing.record.expiresAt) {
+            // A hold that is only queued, or that another copy hasn't flushed, can still be lost: then it never was.
+            place.done();
+            const standing = await whetherOnDisk(store, { [existing.key]: existing.version });
+            // A repeat is told the first answer's decision, which has the `held` record; none is written for this one.
+            if (standing === 'on_disk') return heldResult(existingId, entry.value.decisionId ?? call.decisionId, existing.record.expiresAt);
+            if (standing === 'unavailable') return unavailable(call.decisionId);
+            continue;
+          }
+          stale = existing;
+        }
+      }
+
+      const userRec = await store.get<UserAdmission>(userKey, { fresh: true });
+      const deployRec = await store.get<DeploymentAdmission>(DEPLOYMENT_KEY, { fresh: true });
+      const deployment = pruneDeployment(deployRec?.value ?? EMPTY_DEPLOYMENT, now);
+      // Q5 (a), 19-15: after a content-key switch, the person's carried counters under a retired key count too, until
+      // they end; only the active key's record is written.
+      // Each is pruned at `now` first (every carried plan used), and the merged bucket is what is spent (21A-18).
+      const older = pruneCarried(await carriedAdmission(store, ring, call.principal.userKey), now, DEFAULT_UNUSED_BURST);
+      const own = userRec?.value ?? EMPTY_USER;
+      const merged = older.length === 0 ? undefined : admitCallHold(mergeAdmission(own, older, limits, now), deployment, limits, { expiresAt, now });
+      const judged = merged?.ok === false ? merged : admitCallHold(own, deployment, limits, { expiresAt, now });
+      if (!judged.ok) {
+        const refused = await overLimit(
+          judged.rule,
+          judged.rule === 'hold.deployment_limit' ? { [DEPLOYMENT_KEY]: deployRec?.version ?? 0 } : { [userKey]: userRec?.version ?? 0 },
+        );
+        if (refused === undefined) continue;
+        return refused;
+      }
+      const admitted = { ...judged, user: merged?.ok === true ? withMergedBalance(judged.user, merged.user) : judged.user };
+
+      made ??= await make();
+      if (made.rule !== undefined) {
+        place.done();
+        return deny(call, made.rule, facts);
+      }
+      const { holdId, holdKey, sealedRequest, record } = made;
 
       const expect: Record<string, number> = {
         [holdKey]: 0,
@@ -809,8 +847,9 @@ export function createHoldAdmission(
         }),
       );
       const committed = await store
-        .commit(withRecords({ expect, put, notAfter: expiresAt }, { evidence, events }))
+        .commit(withRecords({ expect, put, notAfter: expiresAt }, { evidence, events }), { onQueued: place.done })
         .catch((error: unknown) => ({ ok: false as const, conflict: rejectionConflict(error) }));
+      place.done();
       if (committed.ok) return heldResult(holdId, call.decisionId, expiresAt);
       if (committed.conflict.startsWith('version:')) continue;
       // A batch that may still land (a timed-out durable wait, a failed journal): neither a refusal nor a hold, no
@@ -820,5 +859,14 @@ export function createHoldAdmission(
       return deny(call, committed.conflict === 'record_too_large' ? 'record_too_large' : (neverWrittenRule(committed.conflict) ?? 'hold.store_refused'), facts);
     }
     return deny(call, 'hold.store_contention', facts);
+  };
+
+  return async (call, decision, runs) => {
+    const place = line.join(call.principal.userKey);
+    try {
+      return await admitAt(place, call, decision, runs);
+    } finally {
+      place.done();
+    }
   };
 }

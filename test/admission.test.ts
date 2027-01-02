@@ -461,7 +461,8 @@ describe('review round 1 (R1-B): refusal batches', () => {
     f.throwNext(1);
     expect(statusOf(await f.declare(me, { goal: 'g', tools: [] }))).toBe('denied');
     expect((await evidenceRules(f.store)).filter((r) => r === 'plan.invalid_request')).toHaveLength(1);
-    expect(f.plans.metrics().refusals).toMatchObject({ 'plan.above_cap_limit': 3, 'plan.invalid_request': 2 });
+    // Each refused request counts once, however often its batch was tried.
+    expect(f.plans.metrics().refusals).toMatchObject({ 'plan.above_cap_limit': 2, 'plan.invalid_request': 2 });
   });
 });
 

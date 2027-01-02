@@ -180,7 +180,11 @@ export function pruneDeployment(deployment: DeploymentAdmission, now: number): {
   return { record: { buckets }, count };
 }
 
-/** Tokens in the bucket at `now`; a fresh record starts full. */
+/**
+ * Tokens in the bucket at `now`; a fresh record starts full. A request can be judged after one that came later (it waited
+ * for an engine, or lost to another copy): its older `now` refills nothing, and the record keeps the later time, so no
+ * moment refills the bucket twice.
+ */
 function tokensAt(user: UserAdmission, limits: AdmissionLimits, now: number): number {
   if (user.rate.tokens < 0) return limits.burst;
   const refill = ((now - user.rate.at) * limits.perMinute) / 60_000;
@@ -215,7 +219,7 @@ export function mergeAdmission(user: UserAdmission, older: readonly UserAdmissio
     const t = tokensAt(old, limits, now);
     if (t < tokens) {
       tokens = t;
-      rate = { tokens: t, at: now };
+      rate = { tokens: t, at: Math.max(now, rate.at, old.rate.at) };
     }
   }
   return {
@@ -258,7 +262,7 @@ export function withMergedBalance(own: UserAdmission, merged: UserAdmission): Us
  */
 export function takeToken(user: UserAdmission, limits: AdmissionLimits, now: number): UserAdmission | undefined {
   const tokens = tokensAt(user, limits, now);
-  return tokens < 1 ? undefined : { ...user, rate: { tokens: tokens - 1, at: now } };
+  return tokens < 1 ? undefined : { ...user, rate: { tokens: tokens - 1, at: Math.max(now, user.rate.at) } };
 }
 
 /**
@@ -356,7 +360,7 @@ export function admit(
     user: {
       open: [...user.open, { key: plan.key, expiresAt: plan.expiresAt, auto: plan.auto ?? !plan.held }],
       holds,
-      rate: { tokens: tokens - 1, at: now },
+      rate: { tokens: tokens - 1, at: Math.max(now, user.rate.at) },
       aboveCap,
       unused: user.unused,
     },

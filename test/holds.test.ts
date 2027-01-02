@@ -577,6 +577,51 @@ describe('seal accounting over the state store', () => {
   });
 });
 
+describe('turns at the admission records', () => {
+  it("a repeat that waits for the first hold's write keeps nobody waiting", async () => {
+    const f = holdFixture();
+    const [alice, bob] = [await f.plan(ALICE, ['push']), await f.plan(BOB, ['push'])];
+    await f.call(ALICE, 'push', { ...PUSH, plan_handle: alice });
+    // The line's own timer stands still: a turn held for the disk would never end.
+    vi.useFakeTimers({ toFake: ['setInterval'] });
+    const original = f.store.commit.bind(f.store);
+    let written!: () => void;
+    const disk = new Promise<void>((resolve) => (written = resolve));
+    const asked = vi.spyOn(f.store, 'commit').mockImplementation(async (batch, options) => {
+      if (Object.keys(batch.put).length === 0) await disk;
+      return original(batch, options);
+    });
+    try {
+      const repeat = f.call(ALICE, 'push', { ...PUSH, plan_handle: alice });
+      await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+      expect(heldOf((await f.call(BOB, 'push', { ...PUSH, plan_handle: bob })).result).status).toBe('held');
+      written();
+      expect(heldOf((await repeat).result).status).toBe('held');
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await callHolds(f)).toHaveLength(2);
+  });
+
+  it('a hold whose batch lost to other writers is written as it was made, under the seals it took once', async () => {
+    const f = holdFixture();
+    const plan = await f.plan(ALICE, ['push']);
+    const seals = vi.spyOn(f.holdStore, 'takeSeals');
+    const original = f.store.commit.bind(f.store);
+    const tried = new Set<string>();
+    let lost = 0;
+    vi.spyOn(f.store, 'commit').mockImplementation(async (batch, options) => {
+      const hold = Object.keys(batch.put).find((name) => name.startsWith('hold/'));
+      if (hold !== undefined) tried.add(hold);
+      if (hold !== undefined && (lost += 1) <= 5) return { ok: false, conflict: 'version:admission/deployment' };
+      return original(batch, options);
+    });
+    expect(heldOf((await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan })).result).status).toBe('held');
+    expect([lost, tried.size, seals.mock.calls.length]).toEqual([6, 1, 1]);
+    expect(await callHolds(f)).toHaveLength(1);
+  });
+});
+
 describe('store failures', () => {
   it('a store that keeps conflicting, refuses or throws gives the generic refusal and no hold', async () => {
     const f = holdFixture();

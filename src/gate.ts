@@ -33,6 +33,7 @@ import { beforeTry, D9_RULES, callArgHash, createQuotas, idempotencyKeyOf, lostT
 import type { Quotas } from './pipeline/reserve.js';
 import { DEFAULT_UNUSED_BURST, everyLimit } from './plans/admission.js';
 import { sweepAdmission, sweepPlans } from './plans/over-time.js';
+import { createAdmissionLine } from './plans/admission-line.js';
 import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission, createHoldPrediction } from './holds/admit.js';
 import { createCheckBack, toConfirm } from './holds/check-back.js';
@@ -1025,8 +1026,11 @@ export function createGate(opts: GateOptions): Gate {
   });
   /** Whether the sweep below is this gate's: with holds, operations or a journal. */
   const swept = rulebook !== undefined || opts.riskEngine !== undefined || opts.sweepFence !== undefined;
+  // New plans and new holds change the same records, so they stand in one line.
+  const line = createAdmissionLine();
   const planStore = createPlanStore({
     store,
+    line,
     contentKey,
     principalKey,
     evidenceProfile: profile,
@@ -1053,6 +1057,7 @@ export function createGate(opts: GateOptions): Gate {
     evidenceProfile: profile,
     roles: roles === undefined ? [] : Object.keys(roles),
     binding,
+    line,
   };
   const admitHold = createHoldAdmission(holdStore, holdAdmission);
   const checkBack = createCheckBack(holdStore);

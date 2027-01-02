@@ -35,6 +35,7 @@ import {
   WATCH_USER_ADMISSION_PREFIX,
 } from '../src/plans/admission.js';
 import type { UserAdmission } from '../src/plans/admission.js';
+import { ADMISSION_TURN_MS } from '../src/plans/admission-line.js';
 import { DECLARE_LOOKS, RESET_REACH_MS, SWEEP_PLANS, sweepAdmission } from '../src/plans/over-time.js';
 import { createPlanStore, DEPLOYMENT_ADMISSION_KEY, userAdmissionKeyOf } from '../src/plans/plan-store.js';
 import { snapshotRoleConfig } from '../src/roles.js';
@@ -379,7 +380,10 @@ describe('a gate without a rulebook or a risk engine', () => {
       },
     }) as StateStore);
     const first = g.declare('a');
-    for (let i = 0; i < 5; i += 1) await g.declare('b', { goal: 'refused' });
+    // Its turn is over when it has taken too long; the others then go on without it.
+    const others = Promise.all(Array.from({ length: 5 }, () => g.declare('b', { goal: 'refused' })));
+    await vi.advanceTimersByTimeAsync(2 * ADMISSION_TURN_MS);
+    await others;
     release();
     expect(await first).toContain('approved');
     g.advance(3 * HOUR);
@@ -392,8 +396,7 @@ describe('a gate without a rulebook or a risk engine', () => {
     const answers: string[] = [];
     for (let i = 0; i < 20; i += 1) answers.push(...(await Promise.all(Array.from({ length: 10 }, (_, j) => g.declare(`p-${i}-${j}`)))));
     const approved = answers.filter((text) => text.includes('approved')).length;
-    // Declares at the same moment compete for the deployment's record, and a few may lose every try.
-    expect(approved).toBeGreaterThan(100);
+    expect(approved).toBe(200);
     expect(await g.left()).toMatchObject({ plans: approved });
     g.advance(3 * HOUR);
     for (let i = 0; i < 400 / DECLARE_LOOKS + 1; i += 1) await g.declare('last', { goal: 'refused' });

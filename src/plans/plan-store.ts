@@ -78,6 +78,8 @@ import {
   withMergedBalance,
 } from './admission.js';
 import type { DeploymentAdmission, UnusedBurstSetting, UserAdmission } from './admission.js';
+import { createAdmissionLine } from './admission-line.js';
+import type { AdmissionLine, AdmissionPlace } from './admission-line.js';
 import { createDeclared } from './over-time.js';
 import type { Declared } from './over-time.js';
 import {
@@ -115,8 +117,6 @@ const ARGS_LABEL = 'mcpack-args-v1';
 /** The deployment-wide admission record (plans, plan holds and call holds). */
 export const DEPLOYMENT_ADMISSION_KEY = 'admission/deployment';
 const DEPLOYMENT_KEY = DEPLOYMENT_ADMISSION_KEY;
-/** Compare-and-set retries before a declare_intent gives up (Plan denied). */
-const CAS_ATTEMPTS = 8;
 /** Most used-plan keys kept for FU-12; the oldest is forgotten first. */
 const MAX_USED_TRACKED = 100_000;
 
@@ -317,6 +317,8 @@ export interface PlanStoreOptions {
   readonly unusedBurst?: UnusedBurstSetting | undefined;
   /** True in a gate without a sweep: each `declare_intent` then lets go of plans and admission records that have ended ({@link createDeclared}). */
   readonly unswept?: boolean;
+  /** The turns at the admission records, which hold admission takes too ({@link createAdmissionLine}). Default: a line of its own. */
+  readonly line?: AdmissionLine | undefined;
   /** This copy's upstreams: every new plan and plan hold is bound to those of its tools, and stage 6 compares a plan with them (21B draft §5.5), read on every use. Default none (`null`). */
   binding?(): UpstreamBinding;
   /** Gate time; default `Date.now`. */
@@ -628,6 +630,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   const userPrefix = watching ? WATCH_USER_ADMISSION_PREFIX : USER_ADMISSION_PREFIX;
   const deploymentKey = watching ? WATCH_DEPLOYMENT_ADMISSION_KEY : DEPLOYMENT_KEY;
   const burst = opts.unusedBurst ?? DEFAULT_UNUSED_BURST;
+  const line = opts.line ?? createAdmissionLine();
   const declared = opts.unswept === true ? createDeclared(store, { limits: everyLimit(rulebook), burst }) : undefined;
   let ownPrincipalRing: LoadedKeyRing | undefined;
   const principalRing = (): LoadedKeyRing => opts.principalKey?.() ?? (ownPrincipalRing ??= ephemeralKeyRing());
@@ -865,12 +868,13 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
    * Record a denial: it takes a creation-rate token from the person's record
    * while one is left, so refusals use up the rate too (R1-B-15), and writes
    * its evidence record every time, in the same batch (board Q2 (a), which
-   * replaces R1-B-15's limit on recording; 19-05). Best effort: the answer
-   * is the same either way.
+   * replaces R1-B-15's limit on recording; 19-05). When it gets no turn at the
+   * records ({@link createAdmissionLine}), only the evidence record is written.
+   * Best effort: the answer is the same either way.
    */
   const deny = async (
     ring: LoadedKeyRing,
-    base: { decisionId: string; principal: Principal; role: string | undefined; now: number; argHash: KeyedDigest | null; canonical: string | null },
+    base: { decisionId: string; principal: Principal; role: string | undefined; now: number; argHash: KeyedDigest | null; canonical: string | null; place: AdmissionPlace },
     rule: string,
     also: readonly string[] = [],
   ): Promise<CallToolResult> => {
@@ -882,17 +886,18 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     // (`cut: ['args']`), so the refusal still leaves its record, as a call's does (`commitDenied`, T-S2; 20-RV-5).
     const record = full === undefined ? undefined : fitRecord(store, full, 'plan').record;
     try {
-      for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
+      while (await base.place.turn()) {
         const found = await store.get<UserAdmission>(userKey, { fresh: true });
         const own = found?.value ?? EMPTY_USER;
         // After a content-key switch the merged bucket is what is spent (21A-18): the carried counters' tokens count too.
         const older = pruneCarried(await carriedAdmission(store, ring, base.principal.userKey, userPrefix), base.now, burst);
         const charged = takeToken(older.length === 0 ? own : mergeAdmission(own, older, limits, base.now), limits, base.now);
         const next = charged === undefined ? undefined : withMergedBalance(own, charged);
-        const batch: CommitBatch = next === undefined ? { put: {} } : { expect: { [userKey]: found?.version ?? 0 }, put: { [userKey]: next } };
-        const committed = await store.commit(withRecords(batch, { evidence: record === undefined ? [] : [record] }));
-        if (committed.ok || !committed.conflict.startsWith('version:')) break;
+        const batch: CommitBatch = { expect: { [userKey]: found?.version ?? 0 }, put: next === undefined ? {} : { [userKey]: next } };
+        const committed = await store.commit(withRecords(batch, { evidence: record === undefined ? [] : [record] }), { onQueued: base.place.done });
+        if (committed.ok || !committed.conflict.startsWith('version:')) return planDenied(base.decisionId);
       }
+      if (record !== undefined) await commitDenied(store, record);
     } catch {
       // The store failed: the answer doesn't change.
     }
@@ -913,7 +918,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     return planDenied(base.decisionId);
   };
 
-  const declare: PlanStore['declare'] = async ({ decisionId, principal, role, args }) => {
+  const declareAt = async (place: AdmissionPlace, { decisionId, principal, role, args }: Parameters<PlanStore['declare']>[0]): Promise<CallToolResult> => {
     const now = clock();
     // D9 and a newer generation, before anything is read (draft 2.3 row 0).
     const blocked = opts.journalRefuses?.();
@@ -932,7 +937,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     const canonical = request === undefined ? null : canonicalise(request);
     // Its records' argument hash, and a held plan's content hash (holds need a rulebook or a risk engine, so evidence).
     const argHash = canonical === null || !recording ? null : keyedDigest(ring, ARGS_LABEL, utf8(canonical));
-    const base = { decisionId, principal, role, now, argHash, canonical };
+    const base = { decisionId, principal, role, now, argHash, canonical, place };
     if (request === undefined) return deny(ring, base, 'plan.invalid_request');
 
     const planned = draft(request, role, now);
@@ -1120,7 +1125,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
 
     const userKey = userAdmissionKeyOf(ring, principal.userKey, userPrefix);
     const limits = limitsFor(rulebook, role);
-    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
+    // A turn ends once the batch is queued: the disk is waited for outside it. A batch that another writer made stale is
+    // judged again, in a later turn.
+    while (await place.turn()) {
       const userRec = await store.get<UserAdmission>(userKey, { fresh: true });
       const deployRec = await store.get<DeploymentAdmission>(deploymentKey, { fresh: true });
       let user = pruneUser(userRec?.value ?? EMPTY_USER, now, wasUsed, burst);
@@ -1153,26 +1160,26 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       const result = judged !== undefined && !judged.ok ? judged : judged === undefined || !own.ok ? own : { ...own, user: withMergedBalance(own.user, judged.user) };
       const expect = { [userKey]: userRec?.version ?? 0, [deploymentKey]: deployRec?.version ?? 0 };
       if (!result.ok) {
-        refusals[result.rule] = (refusals[result.rule] ?? 0) + 1;
         // Nothing created; the refusal takes a creation-rate token while one is
         // left (R1-B-15), and its evidence, naming the limit, is written every
         // time (board Q2 (a); 19-05). A burst found on the way is recorded too,
-        // and the person's record then keeps its reset.
+        // and the person's record then keeps its reset. Its batch expects the
+        // counts it was judged on: when they never land, it is judged again.
         const taken = takeToken(merged, limits, now);
         const charged = taken === undefined ? undefined : withMergedBalance(user, taken);
         const records = recording ? [...extra, fitRecord(store, evidence({ ...base, outcome: 'deny', rulesFired: [result.rule] }), 'plan').record] : [];
         const kept = charged ?? (unusedBurst ? user : undefined);
-        const batch: CommitBatch =
-          kept === undefined ? { put: {} } : { expect: { [userKey]: userRec?.version ?? 0 }, put: { [userKey]: kept } };
+        const batch: CommitBatch = {
+          expect: result.rule === 'plan.deployment_limit' ? expect : { [userKey]: userRec?.version ?? 0 },
+          put: kept === undefined ? {} : { [userKey]: kept },
+        };
         const committed = await store
-          .commit(withRecords(batch, { evidence: records }))
+          .commit(withRecords(batch, { evidence: records }), { onQueued: place.done })
           .catch(() => ({ ok: false as const, conflict: 'error' }));
-        if (!committed.ok) {
-          if (unusedBurst) unusedBursts -= 1;
-          if (committed.conflict.startsWith('version:')) continue;
-          return planDenied(decisionId);
-        }
-        forgetPruned(userRec?.value, now);
+        if (!committed.ok && unusedBurst) unusedBursts -= 1;
+        if (!committed.ok && committed.conflict.startsWith('version:')) continue;
+        refusals[result.rule] = (refusals[result.rule] ?? 0) + 1;
+        if (committed.ok) forgetPruned(userRec?.value, now);
         return planDenied(decisionId);
       }
       // The person's record, measured as the writer measures it (20-RV-12): the lists the limits don't bound (above-cap
@@ -1208,8 +1215,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         );
       }
       const committed = await store
-        .commit(withRecords({ expect: batchExpect, put }, { evidence: admitted === undefined ? extra : [...extra, admitted], events }))
+        .commit(withRecords({ expect: batchExpect, put }, { evidence: admitted === undefined ? extra : [...extra, admitted], events }), { onQueued: place.done })
         .catch((error: unknown) => ({ ok: false as const, conflict: rejectionConflict(error) }));
+      place.done();
       if (!committed.ok) {
         if (unusedBurst) unusedBursts -= 1;
         if (committed.conflict.startsWith('version:')) continue;
@@ -1238,6 +1246,16 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       return planResultToWire(approvedResult(request, handle, planned.expiresAt));
     }
     return deny(ring, base, 'plan.store_contention');
+  };
+
+  /** A declare with its place in the line, which it has from its arrival on: no answer, and no error, leaves a turn behind. */
+  const declare: PlanStore['declare'] = async (input) => {
+    const place = line.join(input.principal.userKey);
+    try {
+      return await declareAt(place, input);
+    } finally {
+      place.done();
+    }
   };
 
   /** A declare, refused or not, then a look at what earlier ones left. What the look meets changes no answer. */
