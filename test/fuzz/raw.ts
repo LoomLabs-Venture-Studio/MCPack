@@ -374,7 +374,8 @@ function checksOf(q: HttpRequest, bytes: Buffer, declared: number | undefined, u
   const refuse = (status: number, body: string, closes: Expected['closes'] = 'now', signedIn = false): Expected => ({ status, body: exactly(body), closes, signedIn });
   const plain = (status: number, text: string): Expected => refuse(status, signedBody(-32000, text));
   const [hosts, origins, auths] = [lines(q, 'Host'), lines(q, 'Origin'), lines(q, 'Authorization')];
-  // A second `Host` line: only the first is settled here.
+  // A second `Host` line is refused before anything else is looked at, on every path (RFC 9112 3.2).
+  if (hosts.length > 1) return refuse(400, '');
   if (HOSTS[hosts[0]!] !== true) return refuse(403, FORBIDDEN_ANSWER);
   if (q.target === METADATA && q.method === 'GET') return refuse(200, DOCUMENT, false);
   if (q.target === METADATA) return q.method === 'OPTIONS' ? refuse(204, '', false) : plain(405, 'Method not allowed');
@@ -402,19 +403,14 @@ function checksOf(q: HttpRequest, bytes: Buffer, declared: number | undefined, u
 }
 
 /**
- * {@link checksOf}, with what a repeated header also allows. RFC 9112 3.2 asks for 400 on a second `Host` line, which
- * the Node face doesn't answer today: a refusal (400 or 403) is right, and the usual answer only when the first line is
- * an allowed host. Two origins that are both allowed may be served or refused. The metadata path asks for no origin.
+ * {@link checksOf}, with what a repeated `Origin` also allows: two origins that are both allowed may be served or
+ * refused. The metadata path asks for no origin.
  */
 function expected(q: HttpRequest, bytes: Buffer, declared: number | undefined, unreadable = false): Expected {
   const e = checksOf(q, bytes, declared, unreadable);
-  const hosts = lines(q, 'Host').length > 1;
-  const origins = q.target !== METADATA && lines(q, 'Origin').length > 1;
+  if (lines(q, 'Host').length > 1 || q.target === METADATA || lines(q, 'Origin').length < 2) return e;
   const forbidden: Expected = { status: 403, body: exactly(FORBIDDEN_ANSWER), closes: 'now', signedIn: false };
-  // The 400 has no signed text.
-  const bad: Expected = { status: 400, body: /(?:)/, closes: 'now', signedIn: false };
-  const more = [...(hosts || origins ? [forbidden] : []), ...(hosts ? [bad] : [])];
-  return more.length === 0 ? e : { ...e, also: [...(e.also ?? []), ...more] };
+  return { ...e, also: [...(e.also ?? []), forbidden] };
 }
 
 /** Whether the message is a plain call of `probe`, which must run; the SDK judges any other. */

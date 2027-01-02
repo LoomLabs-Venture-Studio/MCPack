@@ -51,6 +51,8 @@ interface Ask extends Readonly<Record<'method' | 'target' | 'host' | 'origin' | 
   readonly chunked: boolean;
   /** The client leaves before the last bytes of the body. */
   readonly short: boolean;
+  /** A second `Host` line, before or after the first. */
+  readonly again?: { readonly host: string; readonly before: boolean };
   /** Where the head is split. */
   readonly cuts: readonly number[];
 }
@@ -142,7 +144,7 @@ function makeAsk(r: Random, c: Pick<ApproverCase, 'holds' | 'people'>, on?: numb
     auth: r.chance(0.94) ? 'good' : r.pick(['list', 'caller', 'both', 'near', 'none', 'bare', 'basic', 'cookie', 'junk', 'stranger']),
     method: r.chance(0.98) ? (verb === undefined ? 'GET' : 'POST') : r.pick(['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS']),
     target, body,
-    host: mostly(HOSTS, '127.0.0.1'), origin: mostly(ORIGINS, ''), type: mostly(TYPES, 'application/json'),
+    host: mostly(HOSTS, '127.0.0.1'), ...(r.chance(0.03) ? { again: { host: r.pick(['127.0.0.1', r.pick(Object.keys(HOSTS))]), before: r.chance(0.5) } } : {}), origin: mostly(ORIGINS, ''), type: mostly(TYPES, 'application/json'),
     pad, chunked: r.chance(0.1), short: pad === 0 && r.chance(0.02),
     cuts: r.chance(0.9) ? [] : cuts(r, 400),
   };
@@ -354,7 +356,10 @@ async function send(c: ApproverCase, s: State, ask: Ask): Promise<Sent> {
     Host: ask.host, Origin: ask.origin, 'Content-Type': ask.type, Authorization: authorization, Cookie: ask.auth === 'cookie' ? `token=${token}` : '', Connection: 'close',
     ...(chunked ? { 'Transfer-Encoding': 'chunked' } : { 'Content-Length': `${body.length}` }),
   };
-  const head = `${ask.method} ${target} HTTP/1.1\r\n${Object.entries(headers).filter(([, value]) => value !== '').map(([name, value]) => `${name}: ${value}\r\n`).join('')}\r\n`;
+  const lines = Object.entries(headers).filter(([, value]) => value !== '');
+  // `Host` is the first line, and never empty.
+  if (ask.again !== undefined) lines.splice(ask.again.before ? 0 : 1, 0, ['Host', ask.again.host]);
+  const head = `${ask.method} ${target} HTTP/1.1\r\n${lines.map(([name, value]) => `${name}: ${value}\r\n`).join('')}\r\n`;
   const parts = [body.subarray(0, body.length >> 1), body.subarray(body.length >> 1)].filter((part) => part.length > 0);
   const framed = chunked ? [...parts.flatMap((part) => [Buffer.from(`${part.length.toString(16)}\r\n`), part, Buffer.from('\r\n')]), Buffer.from('0\r\n\r\n')] : [body];
   const bytes = Buffer.concat([Buffer.from(head, 'latin1'), ...framed]);
@@ -365,12 +370,12 @@ async function send(c: ApproverCase, s: State, ask: Ask): Promise<Sent> {
   const answer = answers[0] ?? NONE;
   const good = ask.auth === 'good' || ask.auth === 'list' ? who : undefined;
   check(!JSON.stringify(answer).includes(TOKEN), 'no answer holds a token', answer);
-  return { request: { via: c.via, method: ask.method, target, host: ask.host, origin: ask.origin, type: ask.type, body, short, who: good }, answer };
+  return { request: { via: c.via, method: ask.method, target, host: ask.host, origin: ask.origin, type: ask.type, body, short, twoHosts: ask.again !== undefined, who: good }, answer };
 }
 
 function fits(answer: Answer, { status, body }: Outcome): boolean {
   if (answer.status !== status) return false;
-  if (body === undefined) return answer.body === '';
+  if (body === undefined || answer.body === '') return body === undefined && answer.body === '';
   const value = JSON.parse(answer.body) as unknown;
   return typeof body === 'function' ? (body as (value: unknown) => boolean)(value) : isDeepStrictEqual(value, body);
 }
