@@ -744,6 +744,8 @@ The time the gate resets to (the record's `wall`) is the system clock, but never
 - look at the evidence records from before and during the jump, to see what was used;
 - until one period has passed since the reset, lower the cap, or the tool's approval threshold, in the rulebook. That is a configuration change: a new manifest hash and a higher generation.
 
+**A limit of 2.0: a jump ends sessions and `unscreened` marks early.** A clock that jumps ahead ends sessions and `unscreened` marks early, so rules on `reached` and `unscreened` stop applying to that person until the data is read again, or another answer goes unchecked. A reset doesn't bring them back: it deletes the sessions that had ended by the old gate time, and the marks that had.
+
 **A limit of 2.0: plans and holds created during the jump keep their later expiry.** A plan declared while the clock was a day ahead was given an expiry a day ahead too, and a reset doesn't shorten it: after the reset it stays usable for up to the size of the jump longer than its requested lifetime. The same goes for a hold made then. So the copy that performs the reset lists every such plan and hold that is still open, by count and ID only:
 
 ```

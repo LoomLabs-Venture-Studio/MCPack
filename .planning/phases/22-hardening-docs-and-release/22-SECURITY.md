@@ -2,9 +2,9 @@
 phase: 22
 slug: hardening-docs-and-release
 status: draft
-threats_total: 188
+threats_total: 191
 threats_covered: 154
-threats_limit: 34
+threats_limit: 37
 threats_planned: 0
 threats_open: 0
 created: 2026-12-27
@@ -12,7 +12,7 @@ created: 2026-12-27
 
 # Phase 22: the threat list, Phases 17 to 21D
 
-One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and for each new one since: what stops it, the code, and the test or the accepted limit. Checked against `main` at `563672f`; TM-02, TM-03, TM-07, TM-15, TM-31, TM-57, TM-63, TM-107 and TM-116 again at `6cb3d0a`, TM-117 at `6566e70`; TM-214 to TM-216 with 21B PR 12. TM-13, TM-114, TM-115, TM-118, TM-120, TM-122 to TM-129 and the 21B rows that changed were read against `beb76cd`. TM-170 to TM-195, TM-301 to TM-318, TM-401 to TM-414, and TM-48, TM-53, TM-110, TM-126, TM-163, TM-208, TM-217, TM-218 and TM-221 were written or corrected against `ded41cfa`. The final audit comes later (release step 3 of `22-PLAN.md`).
+One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and for each new one since: what stops it, the code, and the test or the accepted limit. Checked against `main` at `563672f`; TM-02, TM-03, TM-07, TM-15, TM-31, TM-57, TM-63, TM-107 and TM-116 again at `6cb3d0a`, TM-117 at `6566e70`; TM-214 to TM-216 with 21B PR 12. TM-13, TM-114, TM-115, TM-118, TM-120, TM-122 to TM-129 and the 21B rows that changed were read against `beb76cd`. TM-170 to TM-195, TM-301 to TM-318, TM-401 to TM-414, and TM-48, TM-53, TM-110, TM-126, TM-163, TM-208, TM-217, TM-218 and TM-221 were written or corrected against `ded41cfa`. TM-120 was corrected, and TM-196, TM-197 and TM-319 were added, on 2027-01-02. The final audit comes later (release step 3 of `22-PLAN.md`).
 
 **Check it:** `node scripts/check-threats.mjs`. It fails when a threat has no row or two, a named test doesn't exist, is skipped or is expected to fail, or a named limit isn't in the public docs. A named test that runs only under a condition (a platform) is listed. With `--release` it also fails while a row is planned or open. It can't tell whether a test proves its row.
 
@@ -133,7 +133,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-117 | A settlement is lost to a slow disk or lock | One held up past the durable wait goes on without its caller: if its batch loses to another copy's, it is made again, once. What is left, at a shutdown, keeps usage reserved, never given back twice | `src/pipeline/reserve.ts` | `test/settlement.test.ts` › "a late reservation's uncertain record is itself held up"; `test/settlement.test.ts` › "two copies that hold each other up in turn"; Limit: `CHANGELOG.md` › "A few settlements can stay reserved when a copy shuts down" | mutation | limit |
 | TM-118 | Docker Desktop's shared folders pass the filesystem check | `statfs` type `fakeowner` is refused as a virtual filesystem (Linux) | `src/journal/fs-check.ts` | `test/journal-io.test.ts` › "IO-4: statfs type %i is refused"; `test/journal-io.test.ts` › "IO-4: the magic numbers are linux/magic.h's". The test fakes `statfs`. That Docker Desktop reports this number was measured by hand, on one version on a Mac; no test or CI job mounts such a folder | read | covered |
 | TM-119 | 2.0 is published before enforce mode is proven | A release switch only the board sets | `scripts/release-guard.mjs` | `test/release-guard.test.ts` › "the repository itself is refused until Phase 21" | mutation | covered |
-| TM-120 | Evidence files are moved while MCPack runs | A newest file replaced under its name is opened again at the next write. Other changes by hand are not promised to be noticed | `src/evidence/file-sink.ts` | `test/evidence-number-reuse.test.ts` › "a newest file replaced under its name"; Limit: `docs/enforce-mode.md` › "the sink doesn't notice a replaced file and keeps appending to the old one". That sentence is older than the reopening, and says more than is now true | read | limit |
+| TM-120 | Evidence files are moved while MCPack runs | A newest file replaced under its name is opened again at the next write. Other changes by hand are not promised to be noticed | `src/evidence/file-sink.ts` | `test/evidence-number-reuse.test.ts` › "a newest file replaced under its name"; Limit: `docs/enforce-mode.md` › "other changes by hand aren't promised to be noticed" | read | limit |
 | TM-121 | A newer version and older copies write one journal, or what the older ones had in flight is lost when it takes over | One more lock: a newer version holds it until it is alone; every older copy finishes, records and leaves, and none starts meanwhile | `src/journal/handover.ts`, `src/serve.ts` | `test/multi-copy/handover.multi.ts` › "%s: every answered call has its records"; `test/handover.test.ts` › "a running copy leaves: no new call"; Limit: `docs/journal.md` › "Whoever can write in the journal's directory can take the lock, and so make every copy leave." | mutation | covered |
 
 ### New since the model: watch mode (21A)
@@ -232,6 +232,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-316 | Data that was read leaves in other words, or through a tool nobody labelled | Nothing: a rule goes by the tools that were used | - | Limit: `docs/sessions.md` › "**Copied data isn't recognised.** 2.0 goes by what was reached, not by what a later call says." | - | limit |
 | TM-317 | The journal says what a named person's agents have used | A session is kept under a keyed digest of the person | `src/session/store.ts` | `test/session-record.test.ts` › "on the journal: a queued session is said to be queued" | mutation | covered |
 | TM-318 | An evidence record of a kind this version doesn't know is acted on, dropped, or written by it | Readers keep it in the chain, do nothing with it, and `journal verify` counts it; the writer refuses one | `src/journal/format.ts`, `src/evidence/verify.ts`, `src/journal/tool.ts` | `test/unknown-phases.test.ts` › "its nextHash switches nothing"; `test/unknown-phases.test.ts` › "no writer of this version writes one"; `test/unknown-phases.test.ts` › "any changed byte: of its frame" | mutation | covered |
+| TM-319 | A clock that jumps ahead ends a person's session or `unscreened` mark early, and a rule on it stops applying | Nothing: the session goes by gate time, and a clock reset deletes what had ended | `src/session/record.ts` | Limit: `docs/sessions.md` › "**A clock that jumps ahead ends sessions and `unscreened` marks early,**" | - | limit |
 
 ### Several tool servers behind one gate (21D: section 11 of its design, then what came with it)
 
@@ -268,6 +269,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-179 | The host or the cluster that hands out the keys keeps them in plain text | Nothing: it is their word | - | Limit: `docs/enforce-mode.md` › "This rests on its word: you can't see how it keeps them."; Limit: `docs/enforce-mode.md` › "**The cluster's own store holds the Secret in plain text unless encryption at rest is on**" | - | limit |
 | TM-180 | The keys are lost, with a dead chip or a restart | Nothing in MCPack: only a copy kept off the machine brings them back | - | Limit: `docs/enforce-mode.md` › "Without a copy a lost `keys.json` can't be made again: what the journal holds sealed stays closed, and the deployment needs a new journal." | - | limit |
 | TM-181 | A key has leaked, and older records and backups are read with it | Nothing for what is already written; new keys protect what comes after | - | Limit: `docs/journal.md` › "They don't protect older records" | - | limit |
+| TM-197 | Someone with the whole machine starts another system on it and opens files bound to the security chip alone | Nothing MCPack can see; a disk or firmware password, or binding to PCR 7, helps in part | - | Limit: `docs/enforce-mode.md` › "**Bound to the chip alone, whoever has the whole machine and can start another system on it may be able to open them.**" | - | limit |
 
 ### Operator commands, protocol 2025-11-25, plans, connectors, agents' identities and search
 
@@ -287,6 +289,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-193 | One issuer signs in agents and people, and an agent gets the approver role | Nothing by itself: the operator keeps the approver audience from agents and names a claim that only people carry | `src/identity/role-mapping.ts` | `packages/mcpack-oidc/test/agent-identity.test.ts` › "one issuer for agents and people"; Limit: `docs/agent-identity.md` › "It could then approve another agent's hold." | - | limit |
 | TM-194 | Agents that share `sub` and client ID use each other's plans and holds | Nothing: to MCPack they are one caller | `src/identity/principal.ts` | `packages/mcpack-oidc/test/agent-identity.test.ts` › "1: agents that share sub and client ID"; Limit: `docs/agent-identity.md` › "each can use the others' plans and check back on the others' holds" | - | limit |
 | TM-195 | The results of a search, or their order, show that a hidden tool exists | Only the tools the caller's role may see are scored and ranked | `src/core.ts` | `test/search-visible-tools.test.ts` › "%s: hidden tools can be taken away" | mutation | covered |
+| TM-196 | A person approves their own agent's call through a connector that decides with one shared token | Nothing: MCPack sees the token's identity, not the person who pressed | `src/approvals/rule-ar.ts` | Limit: `docs/approvals.md` › "With one shared token, a person can approve their own agent's call" | - | limit |
 
 ## Accepted limits
 
@@ -310,5 +313,6 @@ The rows with status `limit`, and the words after "Limit:" in the others. Each i
 | 2026-12-29 | 130 | 121 | 9 | TM-214 to TM-216, with 21B PR 12 (an agent; no human read it) |
 | 2027-01-02 | 188 | 179 | 9 | 21C, 21D, keys at rest and what else came after the list (an agent; no human read it) |
 | 2027-01-02 | 188 | 188 | 0 | The nine open rows closed with the sentences of `docs/limits.md` (an agent; no human read it) |
+| 2027-01-02 | 191 | 191 | 0 | TM-196, TM-197 and TM-319 added as limits, TM-120 corrected (an agent; no human read it) |
 
 **Approval:** pending

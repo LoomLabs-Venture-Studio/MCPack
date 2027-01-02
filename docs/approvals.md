@@ -497,6 +497,8 @@ async function onButton(buttonId: string, presser: ChatUser): Promise<void> {
 
 The connector's token decides with the connector's approver role. If different people in the channel must approve with their own identities, give each decision that person's own approver token (`createApproverClient` per person) rather than one shared token, so MCPack's evidence names who approved.
 
+**A shared token hides self-approval.** MCPack compares the identity of the token that decides with the caller's, not the person who pressed the button. With one shared token, a person can approve their own agent's call: the connector has to check that, or use each person's own token.
+
 ## The developer CLI: `mcpack-approve`
 
 `mcpack-approve` is a command that ships in the package. It lists, shows and decides holds through the approver API, with the same client as an approval connector (`createApproverClient`), so it sees and decides exactly what its token's approver may. There are two ways to use it, by the token in its token file:

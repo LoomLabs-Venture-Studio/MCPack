@@ -62,6 +62,7 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 ## Calls, plans, holds and approvals
 
 - **A changed rulebook, so also an added server, blocks everything that waits under the old one** ([what ends waiting approvals](proxy.md#what-ends-waiting-approvals-and-plans), [when the rulebook changes](approvals.md#when-the-rulebook-changes)).
+- **A connector that decides with one shared token hides self-approval.** MCPack compares the identity of the token that decides with the caller's, not the person who pressed the button. With one shared token, a person can approve their own agent's call: the connector has to check that, or use each person's own token. See [approvals](approvals.md).
 - **MCPack ships no approval screen.** It ships the [pieces a screen is built on](approvals.md).
 - **Argument order depends on the tool.** In enforce mode a tool with a rulebook entry receives its arguments with keys sorted. Don't depend on key order. <!-- changelog: Argument order depends on the tool. -->
 - **A tool name over 128 bytes** (build and wrap mode) can make a tool with a rulebook entry refuse calls with many targets. <!-- changelog: Tool names over 128 bytes. -->
@@ -84,6 +85,7 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 - **Low disk space skips compaction,** with a warning. With under 64 MiB free, gated calls are refused ([evidence](evidence.md#the-buffer-and-when-evidence-cant-be-written-d9)). <!-- changelog: Low disk space skips compaction, -->
 - **`journal.kept` is kept past its deadline** while its evidence isn't sent, and no compaction runs meanwhile. A deadline never removes evidence that wasn't sent. <!-- changelog: Evidence before deadlines. -->
 - **A clock that jumps ahead** makes plans and holds created during the jump expire later, and the gate's clock reset can't bring back a window the jump ended ([recovering](journal.md#recovering-from-a-clock-jump)). An operator can't close an approved plan. <!-- changelog: A clock reset leaves plans and holds made during the jump with their later expiry, -->
+- **A clock that jumps ahead ends sessions and `unscreened` marks early,** so rules on `reached` and `unscreened` stop applying to that person until the data is read again, or another answer goes unchecked. A clock reset deletes those sessions ([recovering](journal.md#recovering-from-a-clock-jump), [sessions](sessions.md#limits)).
 - **A heartbeat file a copy can't write** stops that copy taking over that duty until it can. <!-- changelog: A heartbeat file a copy can't write -->
 - **A copy resumed after a pause** acts as a duty's holder until its next retry (at most 5 s). Its journal writes are refused meanwhile. <!-- changelog: A copy resumed after a pause -->
 - **The duty fence warning comes only from a refused write,** once per claim. <!-- changelog: The fence warning comes only from a refused write. -->
@@ -95,6 +97,7 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 - **After a principal-key change, keep the old key in `retired`** until the holds made under it are gone: a caller collects an older answer only while it is loaded ([switching keys](journal.md#switching-keys-or-the-hash-method)). <!-- changelog: After a principal-key change, keep the old key in `retired`. -->
 - **A content-key change closes pending holds and approved ones not yet running.** Nothing runs; each `held` record remains in the evidence, with no closing record. <!-- changelog: A content-key or hash-method switch closes pending holds, and approved ones not yet running, without a closing record. -->
 - **In enforce mode, key files in memory are gone after a reboot,** and the gate doesn't start until they are back. The `secrets` check is `declared`, never `pass`, for a deployment with a key or credential: MCPack sees that a file is in memory, not where it came from ([keys at rest](enforce-mode.md#keys-at-rest)).
+- **Files bound to the security chip alone** (`--tpm2-pcrs=`): another chip can't open them, but whoever has the whole machine and can start another system on it may be able to. This wasn't tried ([keys at rest](enforce-mode.md#keys-at-rest)).
 - **The hash method is SHA-384** and can't be configured. <!-- changelog: The hash method is SHA-384 -->
 
 ## Evidence and startup
