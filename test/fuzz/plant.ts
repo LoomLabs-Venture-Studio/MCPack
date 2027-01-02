@@ -77,7 +77,7 @@ const FAULTS: readonly Fault[] = [
   { name: 'threshold: what a target had before is not counted', file: 'engine/rule-engine', from: 'measure + used > threshold', to: 'measure > threshold', found: JUDGED },
   { name: "plan: another person's handle is good", file: 'plans/plan-store', from: 'record === undefined || !samePrincipal(principalRing(), query.principal, record.principalKey)', to: 'record === undefined', found: JUDGED },
   { name: 'plan: one of several targets is enough', file: 'plans/plan-store', from: '!target.keys.every((k) => named.includes(k))', to: 'false', found: JUDGED },
-  { name: 'plan: an expired one is good', file: 'plans/plan-store', from: "if (query.now >= record.expiresAt) return { ok: false, hint: 'expired', rule: 'plan.expired' };", to: '', found: JUDGED },
+  { name: 'plan: an expired one is good', file: 'plans/plan-store', from: "if (closed || query.now >= record.expiresAt) return { ok: false, hint: 'expired', rule: 'plan.expired' };", to: '', found: JUDGED },
   { name: 'secret: a cap answers like a limit the agent asked for', file: 'plans/plan-store', from: "rule: 'plan.over_cap_limit', generic: true", to: "rule: 'plan.over_cap_limit', generic: false", found: JUDGED },
   { name: 'hidden: a search names tools of other roles', file: 'core', from: 'return scoreAndRank(query, visible, Infinity).slice(0, limit);', to: 'return scoreAndRank(query, this.index, Infinity).slice(0, limit);', found: /holds nothing hidden|only the tools of the role/ },
   { name: 'record: an unknown tool leaves none', file: 'gate', from: "await recordDenied({ principal: caller, role, decisionId, tool: name, known: false, rulesFired: ['tool.unknown'] });", to: '', found: /leaves the record/ },
