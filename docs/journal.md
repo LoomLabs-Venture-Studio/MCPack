@@ -244,7 +244,7 @@ A copy with a higher `deployment.generation` (a new manifest) can start beside r
 MCPack: generation 8 started; this copy (generation 7) stops taking new calls, finishes 1 run in flight, and exits.
 ```
 
-It refuses new calls with the generic refusal (its `denied` records name the rule `journal.superseded`), refuses approver reads with 503 and decisions with `journal_unavailable`, gives up its duties at once, finishes the runs it has in flight (their final records wait at most 5 s plus `durableWaitTimeoutMs` for the disk), lets its callers read their answers, and **exits with code 75** (`EX_TEMPFAIL`), so a process supervisor restarts it with the current configuration. A desktop client sees its server exit: restart the client.
+It refuses new calls with the generic refusal (its `denied` records name the rule `journal.superseded`), refuses approver reads with 503 and decisions with `journal_unavailable`, gives up its duties at once, finishes the runs it has in flight (their final records wait at most 5 s plus `durableWaitTimeoutMs` for the disk), lets its callers read their answers, and **exits with code 75** (`EX_TEMPFAIL`), so a process supervisor restarts it with the current configuration. When the disk doesn't answer, it ends by `SIGKILL` instead ([why](#when-the-process-ends-during-a-write)). A desktop client sees its server exit: restart the client.
 
 **A tool that never answers delays the exit, for a limited time.** The copy waits until every call and run it started has an outcome: the tool's answer, or its timeout (`handlerTimeoutMs`, 30 s by default). A tool that still hasn't answered then has 5 s plus `durableWaitTimeoutMs` more, so that a late answer is recorded; after that the copy exits. The call stays as its timeout recorded it: `uncertain` and charged, or, for a tool with `sideEffects: 'none'`, failed and given back (its late answer changes nothing, but the copy waits the same time). An answer after the exit is not recorded.
 
@@ -380,11 +380,30 @@ Without a compaction in progress, both fit a 10-second stop grace (Docker's defa
 MCPack: at shutdown, closing the journal failed (it didn't finish within the shutdown's bound, as when the disk doesn't answer; this copy keeps the journal's locks until it does, or until the process ends); the shutdown went on.
 ```
 
-Until then no other copy can write, as beside [any copy that is stuck](#how-copies-share-the-journal). So end the process with `kill -9`, as a supervisor does when its stop grace runs out: `process.exit()` alone may not end it, because Node waits there for a file operation still in flight. The system frees the locks once the process is gone, which can take until the disk answers.
+Until then no other copy can write, as beside [any copy that is stuck](#how-copies-share-the-journal). So end the process then, as the example above does.
 
-A compaction that is running is the exception: it is waited for to its end. On a disk that doesn't answer it has none, so `destroy()` doesn't resolve then and logs nothing. End the process with `kill -9` in that case too.
+`destroy()` itself doesn't resolve on such a disk in two cases, and logs nothing:
 
-A process that exits right after calling `destroy()` without awaiting it cuts the later steps short. That is safe (the operating system frees the locks, and the next start repairs a torn last batch), but runs on approval cut short become dead letters, and the sink and the checkpoint store fall behind until a copy runs again.
+- **A compaction is running.** It is waited for to its end.
+- **The disk answers nothing at all, and this copy holds a [single duty](#single-duties),** as a lone copy always does. The duties' heartbeat is a file time that MCPack sets every second with a call that waits for the disk, and the whole process stops in it.
+
+End the process with `kill -9` then, as a supervisor does when its stop grace runs out. That is safe for the journal.
+
+### When the process ends during a write
+
+A process can end while its copy has a write to the journal in flight: by `process.exit()`, by MCPack's own exit with code 75, or by an uncaught error. So that the system keeps the write lock until that write is over, a process that holds the lock as it exits ends by `SIGKILL` instead. It logs, after the error if there was one:
+
+```
+MCPack: this process was ending with exit code 0 while it held the journal's write lock, so a write may still be in flight. It ends by SIGKILL instead: no other copy can write before that write is over.
+```
+
+On a disk that doesn't answer, the process can stay until the disk answers, and the other copies wait as long. What this means for your program:
+
+- **Its exit code is lost,** 75 too: a supervisor sees `SIGKILL` (137 in a container). Let it restart the copy after that as after code 75. To keep your code, await `destroy()` before you exit: once the journal is closed, every process ends with its own code. Without that, an exit that falls into a flush loses it, and so does the exit of a copy that stopped writing, which keeps the write lock on purpose.
+- **Your own `exit` listeners** don't run then if you added them after MCPack opened the journal. One you added before must not throw or call `process.exit()` itself: Node then skips the listeners after it, MCPack's too.
+- **Run the gate in your program's main thread.** In a worker thread MCPack can't do this.
+
+A process that exits right after calling `destroy()` without awaiting it cuts the later steps short. That is safe (the next start repairs a torn last batch), but runs on approval cut short become dead letters, and the sink and the checkpoint store fall behind until a copy runs again.
 
 ## The gate's clock
 
@@ -423,6 +442,7 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | The same (`mcpack journal restore`, `accept-truncation`, `clock-reset`; exit 1) | `mcpack: a newer version of MCPack is taking over this journal: let it finish or stop it, then run this again with the version that runs on the journal; nothing was changed` |
 | A copy stopped writing (at run time) | `MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: …` |
 | A shutdown that couldn't close the journal in time | `MCPack: at shutdown, closing the journal failed (it didn't finish within the shutdown's bound, as when the disk doesn't answer; …); the shutdown went on.` [What to do](#stopping-a-copy) |
+| A process that ends while its copy may be writing | `MCPack: this process was ending with exit code 0 while it held the journal's write lock, so a write may still be in flight. It ends by SIGKILL instead: no other copy can write before that write is over.` [What it means](#when-the-process-ends-during-a-write) |
 | A duty taken over (at run time) | `MCPack: took over the drain duty at epoch 4 from writer 2, whose heartbeat hadn't moved for 15.2 s.` (`from a copy with no epoch record`, or `from writer unknown`, when the record doesn't name one) |
 | A duty lost (at run time) | `MCPack: lost the drain duty: its epoch 3 was replaced by epoch 4 (writer 3); this copy stops its work and stands by.`, or `… its epoch 3 is no longer in the journal; …` |
 | A duty given up (at run time) | `MCPack: gave up the drain duty at epoch 3: the journal couldn't be read (…); this copy stops its work and takes no duty until it can read the journal again.` |
