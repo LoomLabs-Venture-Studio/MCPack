@@ -39,6 +39,8 @@ export interface Call {
   generic?: true;
   decision?: string;
   hold?: string;
+  /** The text of an answer that is `strange`, which may quote the call: for `--details` only. */
+  odd?: string;
   /** What the approver was told after deciding. */
   approver?: 'approve' | 'deny';
 }
@@ -256,6 +258,7 @@ export class Load {
     call.ms = Math.max(call.ms, now - due);
     call.late ||= now - sent >= most;
     call.told = now - sent >= most ? 'no answer' : read(text, isError, call.ref);
+    if (call.told === 'strange') call.odd = text.slice(0, 300);
     if (/^Refused\. /.test(text)) call.generic = true;
     call.decision = decisionOf(text) ?? call.decision;
     call.hold ??= /\bhold_[\w-]{22,}/.exec(text)?.[0];

@@ -188,7 +188,7 @@ export async function judge(accounts: Accounts): Promise<Verdict> {
     const id = call.decision ?? one?.decision;
     if (call.late) fault('no answer', id, `${call.ref} ${call.tool}`);
     const ran = (one?.arrived ?? 0) > 0;
-    if (call.told === 'strange' || (ran && DID_NOT_RUN.has(call.told)) || (RAN.has(call.told) && one?.passed !== true)) fault('told otherwise', one?.decision ?? id, `${call.ref} ${call.told}`);
+    if (call.told === 'strange' || (ran && DID_NOT_RUN.has(call.told)) || (RAN.has(call.told) && one?.passed !== true)) fault('told otherwise', one?.decision ?? id, `${call.ref} ${call.told} ${call.odd ?? ''}`);
     if (!ran && RAN.has(call.told) && one === undefined) fault('lost', id, call.ref);
     if (call.told === 'refused' && call.decision !== undefined && !refused.has(call.decision)) unrecordedRefusals += 1;
   }
