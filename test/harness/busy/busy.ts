@@ -25,7 +25,7 @@ const MiB = 1024 * 1024;
  * shows whenever it was taken, in the warm-up too.
  */
 const LIVE_BOUND = 128 * MiB;
-/** The plan's bound on a copy's growth after the warm-up, as the system sees it. Judged where the warm-up had its two minutes: before that a healthy process still grows. */
+/** The plan's bound on a copy's growth after the warm-up, as the system sees it. Judged where the warm-up had its two minutes and the machine had enough: before that, and under a backlog, a healthy process still grows. */
 const MEMORY_BOUND = 256 * MiB;
 const WARM_UP_S = 120;
 /** About what one call leaves on the disk, without its text; each byte of text is on it twice. */
@@ -286,7 +286,7 @@ async function judgeRun(root: string, was: Run, allCalls: readonly Call[], chang
   const verdict = await judge({
     calls, plans: run.plans, arrivals, records, usage: left.usage, copies: run.copies, stalls: run.stalls, unused: readUnused(folders.arrived), excused,
     chain: () => (left.damage === undefined ? evidence.chain() : `the journal is damaged: ${left.damage}`),
-    memory: load !== undefined && live > LIVE_BOUND ? `${mib(live)} more in use at the end than at the start` : warmed && rss > MEMORY_BOUND ? `${mib(rss)} more than after the warm-up` : undefined,
+    memory: load !== undefined && live > LIVE_BOUND ? `${mib(live)} more in use at the end than at the start` : warmed && !starved && rss > MEMORY_BOUND ? `${mib(rss)} more than after the warm-up` : undefined,
     journal: load === undefined ? undefined : journal.lateMs > COMPACTION_LATE_MS ? `a due compaction had not run after ${ms(journal.lateMs)}` : journal.end > explained ? `the journal ended at ${mib(journal.end)}, and what it keeps explains ${mib(explained)}` : undefined,
   });
 
