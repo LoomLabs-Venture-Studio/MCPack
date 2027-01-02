@@ -307,6 +307,7 @@ function selfTest(list) {
   const limit = rowWith('limit');
   const planned = rowWith('planned');
   const swap = (from, to) => list.replace(from, () => to);
+  const wrong = countsOf(rowsOf(list)).planned + countsOf(rowsOf(list)).open + 1;
   const cases = [
     ['a row removed', swap(`${rowsOf(list)[0].id} |`, 'TM-999 |'), /: no row$/m],
     ["the row of 21C's last threat removed", swap('| TM-306 |', '| TM-998 |'), /^TM-306: no row$/m],
@@ -318,7 +319,7 @@ function selfTest(list) {
     ['a covered row without its test', swap(covered, covered.replace(/`[^`]+` › "[^"]+"/g, 'none')), /: covered, but it names no test/m],
     ['a limit the docs don\'t state', swap(limit, limit.replace(/(\.md` › ")/, '$1words no page has ')), /: the docs don't say it: /m],
     ['a limit without its page', swap(limit, limit.replace(/`[^`]+` › "[^"]+"/g, 'none')), /: a limit, but it names no public page/m],
-    ['a wrong count', swap(/^threats_open: \d+$/m, 'threats_open: 0'), /^threats_open is 0 /m],
+    ['a wrong count', swap(/^threats_open: \d+$/m, `threats_open: ${wrong}`), new RegExp(`^threats_open is ${wrong} `, 'm')],
   ];
   if (planned !== undefined) {
     cases.push(['an unknown planned test', swap(planned, planned.replace(/HU-[A-Z]\d+|TU-\d+/, 'HU-Z99')), /: HU-Z99 isn't a test/m]);
