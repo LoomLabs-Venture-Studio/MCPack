@@ -7,6 +7,11 @@
  *   takes the queue, writes it as one journal batch and `fsync`s once. The
  *   next flush starts as soon as the last `fsync` returns, so batches queued
  *   during a flush share the next one.
+ * - **Turns.** An exclusive section ({@link JournalWriter.exclusive}:
+ *   compaction, the deletion of `journal.kept`) gets the turn after the batch
+ *   in flight, however much is queued. Several wait in the order they were
+ *   asked for; what is queued when one ends gets one flush before the next.
+ *   Neither side can hold the other up.
  * - **`durable: false` batches** (post-dispatch records) never start a flush:
  *   they ride the next durable one, or an idle timer ({@link IDLE_FLUSH_MS})
  *   flushes them.
@@ -236,6 +241,14 @@ export function decisionsFirst<T extends Pick<WriterEntry, 'decides' | 'keys'>>(
   return out;
 }
 
+/** An exclusive section that waits for its turn ({@link JournalWriter.exclusive}). */
+interface WaitingSection {
+  /** Its turn: runs it as the work in flight. */
+  start(): void;
+  /** It gets no turn any more (the copy failed or closes). */
+  giveUp(): void;
+}
+
 /** Why the queue was given up when {@link JournalWriter.drain}'s bound passed. */
 const DRAIN_BOUND_ERROR = 'MCPack: the journal closed before these records were written: the write lock stayed busy.';
 
@@ -252,7 +265,13 @@ export class JournalWriter {
   readonly #lock: WriteLock;
   readonly #abort = new AbortController();
   #queue: WriterEntry[] = [];
+  /** The work in flight: a flush or an exclusive section. While a section waits, there is some: its end gives the next turn. */
   #flushing: Promise<void> | null = null;
+  #sections: WaitingSection[] = [];
+  /** The last turn was a section's: what is queued goes before the next one. */
+  #sectionLast = false;
+  /** {@link drain} has begun: no section starts any more. */
+  #closing = false;
   #idle: ReturnType<typeof setTimeout> | undefined;
   #failure: { readonly error: unknown } | null = null;
   #stopped = false;
@@ -372,18 +391,18 @@ export class JournalWriter {
 
   /**
    * Run `body` under the write lock, serialised with this copy's flushes
-   * (19-15: compaction, ADR-001 §4.7 item 9). It waits for the flush in
-   * flight, takes the lock with the wait strategy, runs the catch-up
+   * (19-15: compaction, ADR-001 §4.7 item 9). It waits for its turn (module
+   * comment), takes the lock with the wait strategy, runs the catch-up
    * (`beforeWrite`, whose repaired tail's `gap` is written first), then
    * `body`, and releases the lock, unless the copy entered the failed state.
    * Batches queued meanwhile wait and are flushed after. Resolves `undefined`
-   * without running `body` when the lock can't be had (the writer stopped)
-   * or the copy is in the failed state. `afterRelease` (19-15 option B) runs
+   * without running `body` when the lock can't be had, the copy is in the
+   * failed state, or {@link drain} began before its turn. Rejects with what
+   * `body` threw. `afterRelease` (19-15 option B) runs
    * synchronously right after the lock is released, when `body` completed.
    */
   async exclusive<T>(body: () => Promise<T>, afterRelease?: (result: T) => void): Promise<T | undefined> {
-    while (this.#flushing !== null) await this.#flushing.catch(() => undefined);
-    if (this.#failure !== null || this.#halted) return undefined;
+    if (this.#closing) return undefined;
     let result: T | undefined;
     let completed = false;
     const run = async (): Promise<void> => {
@@ -431,12 +450,16 @@ export class JournalWriter {
         }
       }
     };
-    const flushing = run().finally(() => {
-      this.#flushing = null;
-      if (!this.#stopped) this.#schedule();
+    await new Promise<void>((resolve, reject) => {
+      const start = (): void => {
+        const turn = run().finally(() => this.#turnEnded());
+        // What `body` throws is its caller's, not of those who wait for this turn to end (`drain`).
+        this.#flushing = turn.catch(() => undefined);
+        turn.then(resolve, reject);
+      };
+      this.#sections.push({ start, giveUp: resolve });
+      this.#schedule();
     });
-    this.#flushing = flushing;
-    await flushing;
     return result;
   }
 
@@ -456,12 +479,15 @@ export class JournalWriter {
 
   /**
    * Flush everything queued, `durable: false` batches included, and stop:
-   * later batches fail. Resolves once the last flush is done. With
+   * later batches fail. A section that runs is waited for; one that still
+   * waits for its turn is given up. Resolves once the last flush is done. With
    * `timeoutMs`, a write lock that stays busy (another process holds it, or
    * is stopped) is waited for no longer: what is still queued then fails,
    * never written (19-07 carry: close never waits forever).
    */
   async drain(options: { readonly timeoutMs?: number } = {}): Promise<void> {
+    this.#closing = true;
+    this.#giveUpSections();
     clearTimeout(this.#idle);
     this.#idle = undefined;
     const bound = options.timeoutMs === undefined ? undefined : setTimeout(() => this.#halt(), options.timeoutMs);
@@ -486,9 +512,31 @@ export class JournalWriter {
     this.#abort.abort();
   }
 
+  #giveUpSections(): void {
+    for (const section of this.#sections.splice(0)) section.giveUp();
+  }
+
+  /** The work in flight is done: whoever is next starts now, before anything else of this copy runs. */
+  #turnEnded(): void {
+    this.#flushing = null;
+    if (!this.#stopped) this.#schedule();
+  }
+
+  /** Gives the next turn, when no work is in flight (module comment, "Turns"). */
   #schedule(): void {
-    if (this.#flushing !== null || this.#failure !== null || this.#halted || this.#queue.length === 0) return;
-    if (this.#queue.some((entry) => entry.durable)) {
+    if (this.#flushing !== null) return;
+    if (this.#failure !== null || this.#halted) {
+      this.#giveUpSections();
+      return;
+    }
+    const waiting = this.#sections.length > 0;
+    if (waiting && !(this.#sectionLast && this.#queue.length > 0)) {
+      this.#sectionLast = true;
+      this.#sections.shift()!.start();
+      return;
+    }
+    if (this.#queue.length === 0) return;
+    if (waiting || this.#queue.some((entry) => entry.durable)) {
       clearTimeout(this.#idle);
       this.#idle = undefined;
       void this.#flush(false);
@@ -503,15 +551,16 @@ export class JournalWriter {
     }
   }
 
-  /** Flush while durable batches wait (or once, for `all`); one flush in flight. */
+  /** Flush while durable batches wait (`all`: any batch), at least once, and only once while a section waits; one flush in flight. */
   #flush(all: boolean): Promise<void> {
+    this.#sectionLast = false;
     const run = async (): Promise<void> => {
       let first = true;
       while (
         this.#failure === null &&
         !this.#halted &&
         this.#queue.length > 0 &&
-        (first || all || this.#queue.some((entry) => entry.durable))
+        (first || (this.#sections.length === 0 && (all || this.#queue.some((entry) => entry.durable))))
       ) {
         first = false;
         await this.#o.beforeLock?.();
@@ -555,10 +604,7 @@ export class JournalWriter {
         }
       }
     };
-    const flushing = run().finally(() => {
-      this.#flushing = null;
-      if (!this.#stopped) this.#schedule();
-    });
+    const flushing = run().finally(() => this.#turnEnded());
     this.#flushing = flushing;
     return flushing;
   }
