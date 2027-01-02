@@ -965,7 +965,7 @@ describe('startup with a journal', () => {
       createMCPackServer({ name: 'x', version: '1', tools, allowAll: true, riskEngine: engine, keys: d.keys, manifest: d.manifest(1, { rulebook: null, hooks: { riskEngine: '1' } }) } as never),
     ).rejects.toThrow(JOURNAL_REQUIRED);
     expect(JOURNAL_REQUIRED).toBe(
-      'MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.',
+      'MCPack: config.journal.dir is required when a rulebook or a risk engine is configured, in watch and enforce mode: quotas, holds and evidence are kept on disk.',
     );
   });
 

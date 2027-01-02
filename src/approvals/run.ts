@@ -25,8 +25,8 @@
  * 5. The gate still serves the tool, and it is visible to the role the current role mapping gives the
  *    stored principal, and in the plan with its target (`tool_not_available`).
  * 6. The plan's limits and the person's rolling caps have room
- *    (`over_limits`); the reservation charges the hold's plan only. Caps stay
- *    secret (D-18-41): the approver is told `over_limits`, but when a rolling
+ *    (`over_limits`); the reservation charges the hold's plan only. No answer names
+ *    a cap (D-18-41): the approver is told `over_limits`, but when a rolling
  *    cap or a limit the agent didn't request refused it, the agent's
  *    check-back gets the generic refusal, never the over-limits hint.
  * 7. **The current rules still allow it** (`rules_changed`): the static hard
