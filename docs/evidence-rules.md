@@ -187,7 +187,7 @@ Each decision an approver makes on a hold is an `approval` record, and so is eac
 
 ### `dead_letter.*`: operators' actions
 
-A run whose outcome is unknown is a dead letter, which only an operator settles or runs again. Each action, and each action MCPack refuses, is a `dead_letter` record. A refused action changes nothing, and is recorded only when the operator is a usable principal.
+A run whose outcome is unknown is a dead letter, which only an operator settles or runs again. Each action, and each action MCPack refuses, is a `dead_letter` record. On `approval` and `dead_letter` records, `outcome` `allow` means the decision or action was taken, and `deny` means a denial or a refusal; `dead_letter.retention_ended` is `deny`. A refused action changes nothing, and is recorded only when the operator is a usable principal.
 
 | Rule ID | Records | Meaning |
 |---|---|---|
