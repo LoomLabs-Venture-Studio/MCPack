@@ -31,6 +31,7 @@ import type { EvidenceProfile } from './evidence/profile.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
 import { beforeTry, D9_RULES, callArgHash, createQuotas, idempotencyKeyOf, lostToAnother } from './pipeline/reserve.js';
 import type { Quotas } from './pipeline/reserve.js';
+import { sweepPlans } from './plans/over-time.js';
 import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission, createHoldPrediction } from './holds/admit.js';
 import { createCheckBack, toConfirm } from './holds/check-back.js';
@@ -1101,6 +1102,10 @@ export function createGate(opts: GateOptions): Gate {
             .sweep(duty)
             .then((report) => {
               countSweep(report);
+              // Then the plans that have expired (ADR-003 §3): after the holds, so that a plan's own hold is ended first.
+              return sweepPlans(store, { now: at, ...duty });
+            })
+            .then(() => {
               // Then the sessions that have ended (21C contracts §6.4), under the same fence.
               return sweepSessions(store, { now: at, ...duty, ...(opts.unreadableSessions === undefined ? {} : { unreadable: opts.unreadableSessions }) });
             })
