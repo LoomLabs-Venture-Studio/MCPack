@@ -251,17 +251,26 @@ function onRequest(socket: TLSSocket, head: string, text: string): void {
   play(socket, script.steps[step]![at]!.reply, sid, id, []);
 }
 
-const certificates = makeCertificates();
-const server = createServer({ cert: certificates.good.cert, key: certificates.good.key, noDelay: true }, (socket) => {
-  let got = '';
-  socket.setEncoding('latin1').on('error', () => undefined).on('data', (data: string) => {
-    got += data;
-    const [head, ...rest] = got.split('\r\n\r\n');
-    const body = rest.join('\r\n\r\n');
-    if (rest.length > 0 && body.length === Number(/^content-length: *(\d+)$/im.exec(head!)?.[1] ?? 0)) onRequest(socket, head!, Buffer.from(body, 'latin1').toString());
+/** The server, once a case needs it: making its certificates takes a second, and a run of another target needs none. */
+let started: ReturnType<typeof startServer> | undefined;
+async function startServer() {
+  const certificates = makeCertificates();
+  const server = createServer({ cert: certificates.good.cert, key: certificates.good.key, noDelay: true }, (socket) => {
+    let got = '';
+    socket.setEncoding('latin1').on('error', () => undefined).on('data', (data: string) => {
+      got += data;
+      const [head, ...rest] = got.split('\r\n\r\n');
+      const body = rest.join('\r\n\r\n');
+      if (rest.length > 0 && body.length === Number(/^content-length: *(\d+)$/im.exec(head!)?.[1] ?? 0)) onRequest(socket, head!, Buffer.from(body, 'latin1').toString());
+    });
   });
-});
-await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const close = async (): Promise<void> => {
+    certificates.remove();
+    await new Promise((resolve) => server.close(resolve));
+  };
+  return { ca: certificates.ca, port: (server.address() as AddressInfo).port, close };
+}
 
 // ─── Running it ────────────────────────────────────────────────────────────────
 
@@ -290,13 +299,14 @@ function fits(tool: string, value: Worth, reply: Reply): boolean {
 }
 
 async function runCase(script: RemoteCase): Promise<void> {
+  const { ca, port } = await (started ??= startServer());
   now = { script, arrived: [], opened: 0 };
   const replies = [...script.opens.flatMap(({ initialize, list }) => [initialize, list]), ...script.steps.flat().map(({ reply }) => reply)];
   const stalls = replies.some(({ end }) => end === 'stall');
   const lines: string[] = [];
   let clock = 0;
-  const upstream = { id: ID, url: `https://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`, headers: [], secretHeaders: [{ name: 'Authorization', scheme: 'Bearer', file: '/key' }], idleTimeoutMs: stalls ? 400 : 300_000 };
-  const files = { ca: [certificates.ca], secretHeaders: [{ name: 'Authorization', scheme: 'Bearer', value: CREDENTIAL }] };
+  const upstream = { id: ID, url: `https://127.0.0.1:${port}/mcp`, headers: [], secretHeaders: [{ name: 'Authorization', scheme: 'Bearer', file: '/key' }], idleTimeoutMs: stalls ? 400 : 300_000 };
+  const files = { ca: [ca], secretHeaders: [{ name: 'Authorization', scheme: 'Bearer', value: CREDENTIAL }] };
   let backend: HttpBackend;
   const [first] = script.opens;
   const usable = [first!.initialize, first!.list].every((reply, id) => 'result' in Object(worth(reply, script.session, id))) && !/ |y{1025}|credential/.test(script.session);
@@ -360,8 +370,5 @@ export const remote = {
   secrets: ['canary'],
   generate,
   run: runCase,
-  close: async (): Promise<void> => {
-    certificates.remove();
-    await new Promise((resolve) => server.close(resolve));
-  },
+  close: async (): Promise<void> => (await started)?.close(),
 };
