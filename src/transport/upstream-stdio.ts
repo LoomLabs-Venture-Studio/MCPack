@@ -21,9 +21,13 @@
  *   `onerror` with a fixed text, never its content, and skipped;
  * - closes by ending the child's stdin, then `SIGTERM` after
  *   {@link UPSTREAM_CLOSE_GRACE_MS}, then `SIGKILL` after
- *   {@link UPSTREAM_TERM_GRACE_MS}, and resolves only once the child has
- *   exited, so its PID is gone when `close()` resolves, also when it is
- *   called while the child starts;
+ *   {@link UPSTREAM_TERM_GRACE_MS}, and resolves once the child has exited,
+ *   so its PID is gone when `close()` resolves, also when it is called while
+ *   the child starts. A child that hasn't exited
+ *   {@link UPSTREAM_KILL_GRACE_MS} after `SIGKILL` (one MCPack may not
+ *   signal, such as a server that runs as another user) is given up: a line
+ *   names its process ID, it may still run, and it no longer keeps this
+ *   process alive;
  * - reports the child's own exit through `onclose`, once, after the rest of
  *   its output has been read (bounded by the close grace, in case another
  *   process still holds its stdout);
@@ -66,6 +70,14 @@ export const UPSTREAM_CLOSE_GRACE_MS = 2_000;
  */
 export const UPSTREAM_TERM_GRACE_MS = 2_000;
 
+/**
+ * How long `close()` waits for the child to exit after `SIGKILL`, sent or
+ * refused, before it gives the child up.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export const UPSTREAM_KILL_GRACE_MS = 2_000;
+
 const NEWLINE = 0x0a;
 const CARRIAGE_RETURN = 0x0d;
 /** First capacity of the pending-line buffer; a larger one is released once its message ends. */
@@ -99,6 +111,10 @@ export interface UpstreamStdioOptions {
    * messages for another reason (a write to it failed, or it sent a message over the limit and is being stopped).
    */
   readonly onGone?: (exited: boolean) => void;
+  /** The server's ID, which that line names when given. */
+  readonly upstream?: string;
+  /** The operator log, for the line about a child that `close()` gave up; default `console.error`. */
+  readonly log?: (line: string) => void;
 }
 
 /**
@@ -261,7 +277,8 @@ export class UpstreamStdioTransport implements Transport {
 
   /**
    * Stops the child (stdin end, then `SIGTERM`, then `SIGKILL`) and resolves
-   * once it has exited. Calls `onclose` once. Safe to call more than once.
+   * once it has exited, or once it is given up ({@link UPSTREAM_KILL_GRACE_MS}).
+   * Calls `onclose` once. Safe to call more than once.
    */
   close(): Promise<void> {
     this.closing ??= this.stop();
@@ -282,13 +299,25 @@ export class UpstreamStdioTransport implements Transport {
         child.kill('SIGTERM');
         if (!(await this.exitsWithin(this.termGraceMs))) {
           child.kill('SIGKILL');
-          await this.exited;
+          if (!(await this.exitsWithin(UPSTREAM_KILL_GRACE_MS))) this.giveUp(child);
         }
       }
     }
     child?.stdin?.destroy();
     child?.stdout?.destroy();
     this.finish();
+  }
+
+  /** The child outlived `SIGKILL`, or could not be sent it: say so, and stop holding this process for it. */
+  private giveUp(child: ChildProcess): void {
+    child.unref();
+    const log = this.options.log ?? ((line: string) => console.error(line));
+    const { upstream } = this.options;
+    const whose = upstream === undefined ? '' : `upstream ${JSON.stringify(upstream)}: `;
+    log(
+      `MCPack: ${whose}a tool server it started (process ${child.pid}) did not exit after SIGKILL, or MCPack may not signal it. ` +
+        'It may still be running: stop it yourself.',
+    );
   }
 
   /** True once the child has exited, false if `ms` passed first. */

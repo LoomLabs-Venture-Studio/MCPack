@@ -18,6 +18,8 @@ import { fileURLToPath } from 'node:url';
 interface Fault {
   readonly name: string;
   readonly file: string;
+  /** The target that must find it, when the file's own isn't it. */
+  readonly target?: string;
   /** The code taken out, which must be there exactly once, and what is put in. */
   readonly from: string;
   readonly to: string;
@@ -35,6 +37,11 @@ const MODEL_OR_CALLER = new RegExp(`${MODEL.source}|runs for its own caller`);
 const RESET = /taken, not reset/;
 /** The same for the whole gate: on the answer to a call or a plan, or on the run of an approved call. */
 const JUDGED = /every answer is one the rules allow|an approved call runs once/;
+/** A reply of the remote server is taken for more than it is worth, or holds a secret. */
+const WORTH = /the answer is what the reply is worth/;
+const LEAKED = new RegExp(`${WORTH.source}|holds nothing secret|a log line holds a secret`);
+/** A damaged journal is taken for a whole one. */
+const DAMAGE = /a damaged journal is not accepted|finds the damage there is/;
 const FAULTS: readonly Fault[] = [
   { name: 'depth: one level too many passes', file: 'transport/raw-scan', from: 'open.length >= maxDepth', to: 'open.length > maxDepth', found: MODEL },
   { name: 'names: the first 16 are forgotten when an object grows', file: 'transport/raw-scan', from: 'for (let k = base; k < spans.length; k += 2) set.add(', to: 'for (let k = base; k < base; k += 2) set.add(', found: MODEL },
@@ -98,7 +105,46 @@ const FAULTS: readonly Fault[] = [
   { name: 'record: an approved run starts without its approval', file: 'approvals/run', from: 'evidence: input.parts.evidence,', to: 'evidence: [],', found: /leaves its records and no other/ },
   { name: 'record: a run ends twice', file: 'pipeline/reserve', from: '[record(got.value, next)]), ...(added?.evidence ?? [])];', to: '[record(got.value, next)]), ...(added?.evidence ?? []), ...(added?.evidence ?? [])];', found: /leaves its records and no other/ },
   { name: 'holds: one more may wait than the limit', file: 'holds/admit', from: 'holds.length + 1 > limits.pendingHolds', to: 'holds.length > limits.pendingHolds', found: JUDGED },
+  // ── Remote answers ──
+  { name: 'secret: a credential in the name of a member is not seen', file: 'transport/upstream-secrets', from: 'open.push(key, value[key])', to: 'open.push(value[key])', found: LEAKED },
+  { name: 'secret: an answer that repeats the credential goes on', file: 'transport/upstream-secrets', from: "if (this.repeatsCredential(value)) return 'credential';", to: '', found: LEAKED },
+  { name: 'secret: an answer that repeats the session ID goes on', file: 'transport/upstream-secrets', from: 'session ||= this.#sessions.areIn(value);', to: '', found: LEAKED },
+  { name: 'secret: a list of tools that holds the credential is used', file: 'transport/upstream-http', from: "else if (question.method === 'tools/call') this.end(undefined, withheldAnswer(question.id, message.raw));", to: "else if (question.method === 'tools/list') this.end(undefined, forClient(message));\n    else if (question.method === 'tools/call') this.end(undefined, withheldAnswer(question.id, message.raw));", found: /a start takes only answers it can use/ },
+  { name: 'twice: a call that met the end of its session is sent again', file: 'http-sessions', from: 'const result = await session.backend.call(name, args, ctx, callerKeys);', to: 'let result = await session.backend.call(name, args, ctx, callerKeys); if (httpStatusOf(result) === 404) result = await session.backend.call(name, args, ctx, callerKeys);', found: /reaches the tool server once/ },
+  { name: "answer: another request's is taken", file: 'transport/upstream-messages', from: 'raw.id !== id', to: 'String(raw.id) !== String(id)', found: LEAKED },
+  { name: 'answer: one level too deep is read', file: 'transport/upstream-messages', from: '++depth > levels', to: '++depth > levels + 1', found: WORTH },
+  { name: 'events: one of another type counts', file: 'transport/upstream-messages', from: "(this.type === '' || this.type === 'message')", to: 'true', found: WORTH },
+  { name: 'events: one that the end cut off counts', file: 'transport/upstream-messages', from: "isn't given. */\n  end(): Buffer[] {\n    return [];", to: 'is given. */\n  end(): Buffer[] {\n    return this.data.size > 1 ? [this.data.first(this.data.size - 1)] : [];', found: WORTH },
+  { name: 'events: a carriage return ends no line', file: 'transport/upstream-messages', from: 'if (byte !== LINE_FEED && byte !== CARRIAGE_RETURN) continue;', to: 'if (byte !== LINE_FEED) continue;', found: WORTH },
+  { name: "meta: a host's sign-in key comes back", file: 'meta/result', from: ' || isHostActionMetaKey(key);', to: ';', found: WORTH },
+  // ── The response hook and sessions ──
+  { name: 'refused: the engine is not shown the highest score', file: 'session/record', from: '} else if (score > had) {', to: '} else if (score > 0 && score !== had) {', found: /highest score of each name|refuses does not run/ },
+  { name: "refused: what the engine refuses runs, and its result is handed out", target: 'answers', file: 'engine/risk-engine', from: ': engine.evaluateCall(ctx as CallContext, controller.signal),', to: ": { ...engine.evaluateCall(ctx as CallContext, controller.signal), outcome: 'allow', rulesFired: [] },", found: /refuses does not run/ },
+  { name: 'refused: a rule on unchecked answers never fires', target: 'answers', file: 'engine/rule-engine', from: ': session.unscreened.length > 0;', to: ': false;', found: /refuses does not run/ },
+  { name: 'mark: an answer that has no copy leaves none', file: 'engine/answer-check', from: "if (copy === undefined) return uncheckedAnswer('response_error');", to: 'if (copy === undefined) return { scores: {}, rules: [] };', found: /recorded once with what the hook found/ },
+  { name: 'mark: a hook that held the thread past its time counts', file: 'engine/response', from: 'check !== undefined && performance.now() - started < RESPONSE_TIMEOUT_MS', to: 'check !== undefined', found: /recorded once with what the hook found/ },
+  { name: 'mark: an output with an outcome counts', target: 'answers', file: 'engine/risk-engine', from: 'if (outcome !== undefined || hold !== undefined) refuse(ENGINE_OUTPUT_PROBLEMS.decides);', to: '', found: /recorded once with what the hook found/ },
+  { name: 'session: it ends an hour early', file: 'session/record', from: 'return now > sessionEndsAt(record);', to: 'return now > sessionEndsAt(record) - 3_600_000;', found: /the session has|refuses does not run/ },
+  { name: 'projection: a cut text is called whole', file: 'engine/projection', from: 'if (parts.length < list.length) truncated = true;', to: '', found: /left something out says so/ },
+  { name: 'projection: it is twice its size', file: 'engine/projection', from: 'budgetBytes: 65_536', to: 'budgetBytes: 131_072', found: /a projection is bounded/ },
+  // ── Damaged journals ──
+  { name: 'journal: a record that was changed is accepted', file: 'journal/chain', from: 'if (hash !== l.hash) return fail(', to: 'if (false) return fail(', found: DAMAGE },
+  { name: 'journal: batches after the damage are cut', file: 'journal/recover', from: "else if (batches.length > 0) why = 'valid batches follow it';", to: '', found: DAMAGE },
+  { name: 'journal: a snapshot that is cut short is repaired', file: 'journal/recover', from: 'else if (chain.snapshotProblem !== null) why = chain.snapshotProblem;', to: '', found: DAMAGE },
+  { name: 'journal: a snapshot that ends early is whole', file: 'journal/recover', from: 'if (cut === null) return null;', to: 'if (cut === null || cut !== null) return null;', found: DAMAGE },
+  { name: 'journal: a first batch that is damaged is cut', file: 'journal/recover', from: "if (at === 0) why = 'no valid batch comes before it';\n    else if", to: 'if', found: DAMAGE },
+  { name: 'journal: a newer format is damage', file: 'journal/recover', from: 'return format > FORMAT_VERSION && format >>> 8 < TEXT_BYTE_MIN;', to: 'return false && format > FORMAT_VERSION;', found: /names a newer format|documented text/ },
+  { name: 'journal: the gap record names other bytes', file: 'journal/recover', from: 'discardedBytes: verdict.bytes, quarantineFile', to: 'discardedBytes: verdict.bytes - 1, quarantineFile', found: /names what was cut/ },
+  { name: 'journal: what is cut leaves no record', file: 'journal/recover', from: "status: 'repaired', chain, gap }", to: "status: 'repaired', chain, gap: null }", found: /has one gap record/ },
 ];
+
+/** The target that looks at a file. */
+function targetOf(file: string): string {
+  if (/^transport\/upstream|^http-|^meta\//.test(file)) return 'remote';
+  if (/^session\/|^engine\/(?:response|answer-check|projection)$/.test(file)) return 'answers';
+  if (file.startsWith('journal/')) return 'journal';
+  return file.startsWith('transport/') ? 'raw' : /^approver\/|rule-ar$|queue$/.test(file) ? 'approver' : 'gate';
+}
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const wanted = FAULTS.filter(({ name }) => name.includes(process.argv[2] ?? ''));
@@ -111,12 +157,11 @@ try {
   rmSync(join(copy, 'test/fuzz/saved'), { recursive: true });
   mkdirSync(join(copy, 'test/fuzz/saved'));
   symlinkSync(join(root, 'node_modules'), join(copy, 'node_modules'));
-  for (const { name, file, from, to, found } of wanted) {
+  for (const { name, file, from, to, found, target = targetOf(file) } of wanted) {
     const path = join(copy, 'src', `${file}.ts`);
     const text = readFileSync(path, 'utf8');
     if (text.split(from).length !== 2) throw new Error(`"${from}" is not in src/${file}.ts exactly once: bring the fault "${name}" up to date`);
     writeFileSync(path, text.replace(from, () => to));
-    const target = file.startsWith('transport/') ? 'raw' : /^approver\/|rule-ar$|queue$/.test(file) ? 'approver' : 'gate';
     const { status, stderr } = spawnSync(process.execPath, ['--import', 'tsx', 'test/fuzz/run.ts', '--target', target, '--quiet'], { cwd: copy, encoding: 'utf8', maxBuffer: 1 << 28 });
     writeFileSync(path, text);
     const ok = status === 1 && found.test(/^rule: (.*)$/m.exec(stderr)?.[1] ?? '');

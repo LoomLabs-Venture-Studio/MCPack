@@ -183,5 +183,5 @@ Give `config.enforce` and raise the manifest's generation, as [enforce mode](enf
 
 - Charging quotas in watch: a watch call charges nothing.
 - Predicting plan admission or hold admission's stored limits.
-- Screening a tool's response.
+- Changing or blocking a tool's response. A risk engine of your own can [score and mark an answer](contracts.md#35-the-response-hook-public-stable); watch mode and enforce mode decide on the request ([limits](limits.md#what-the-gate-doesnt-cover)).
 - A guard against a same-user agent. See the top of this page.
