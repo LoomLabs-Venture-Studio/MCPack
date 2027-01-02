@@ -135,8 +135,7 @@ describe('a whole batch that this version cannot read, behind a broken one, is d
     const flagged = forged(last, (x) => x.writeUInt16LE(8, 6));
     for (const left of [flipByte(flagged, 41), flipByte(flagged, flagged.length - 1), flagged.subarray(0, flagged.length - 1)]) {
       const { path } = onDisk(Buffer.concat([head, left]));
-      expect(await recover(path, ops, { now: () => NOW })).toMatchObject({ status: 'repaired', gap: { lastGoodSeq: broken.firstSeq - 1 } });
-      expect(statSync(path).size).toBe(broken.offset);
+      expect(await recover(path, ops, { now: () => NOW })).toMatchObject({ status: 'repaired', bytes: broken.offset, gap: { lastGoodSeq: broken.firstSeq - 1 } });
     }
   });
 
