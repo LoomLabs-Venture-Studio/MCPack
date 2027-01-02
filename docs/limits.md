@@ -80,7 +80,7 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 
 ## The journal, copies and clocks
 
-- **A few ways of ending a process don't keep the journal's write lock to the end of a write,** among them a handler for `uncaughtException` that throws, and a gate that is a container's first process as a single-file program (SEA) or on Node 22.13 or 22.14. On a disk that answers nothing at all, a copy that holds a single duty stops as a whole ([stopping a copy](journal.md#stopping-a-copy), [when the process ends during a write](journal.md#when-the-process-ends-during-a-write)).
+- **A few ways of ending a process don't keep the journal's write lock to the end of a write,** among them a handler for `uncaughtException` that throws, and a gate that is a container's first process on Node 22.13 or 22.14. On a disk that answers nothing at all, a copy that holds a single duty stops as a whole ([stopping a copy](journal.md#stopping-a-copy), [when the process ends during a write](journal.md#when-the-process-ends-during-a-write)).
 - **A second busy copy adds to the tail latency** ([what it costs](journal.md#what-a-second-busy-copy-costs)). <!-- changelog: A second busy copy adds to the tail. -->
 - **A compaction holds the write lock** for a time that grows with the live state; near 186 MiB of small window records on a fast desktop it passes the 2 s default wait. <!-- changelog: A compaction holds the write lock for a time that grows with the live state: -->
 - **Low disk space skips compaction,** with a warning. With under 64 MiB free, gated calls are refused ([evidence](evidence.md#the-buffer-and-when-evidence-cant-be-written-d9)). <!-- changelog: Low disk space skips compaction, -->

@@ -122,6 +122,8 @@ The journal, its locks and the approver socket are POSIX-only in 2.0, so on Wind
 
 ## What startup does
 
+The journal doesn't work in a single-file program ([SEA](https://nodejs.org/api/single-executable-applications.html)): such a start is refused when the lock files would be opened (step 3 below). Run the program with `node`.
+
 In this order, refusing with an `MCPack: …` message at the first problem:
 
 1. checks the filesystem (before anything is created on it);
@@ -404,7 +406,7 @@ On a disk that doesn't answer, the process can stay until the disk answers, and 
 - **Your own `exit` listeners** don't run then if you added them after MCPack opened the journal. One you added before must not throw or call `process.exit()` itself: Node then skips the listeners after it, MCPack's too.
 - **A handler of yours for `uncaughtException` must not throw** (the capture callback neither). Node then ends the program with code 7 and no `exit` event, so nothing keeps the write lock. End the program in it with `process.exit()`, where the lock is kept. `process.reallyExit()`, and removing all `exit` listeners, get round this too.
 - **Run the gate in your program's main thread.** In a worker thread MCPack can't do this.
-- **As the first process of a container** (PID 1, as with a plain `docker run`) a process can't end itself by `SIGKILL`. From Node 22.15 on, MCPack puts another program in its place that only exits with your code, so the code is kept, and the line ends `It ends once that write is over: no other copy can write before.` **Node 22.13 and 22.14 can't do that,** so there nothing keeps the write lock if the program exits during a write, and the gate says so at every start. Start the container with an init (`docker run --init`), or use Node 22.15 or later. A single-file program ([SEA](https://nodejs.org/api/single-executable-applications.html)) that is PID 1 can't either, on any Node, and says so the same way: give it an init.
+- **As the first process of a container** (PID 1, as with a plain `docker run`) a process can't end itself by `SIGKILL`. From Node 22.15 on, MCPack puts another program in its place that only exits with your code, so the code is kept, and the line ends `It ends once that write is over: no other copy can write before.` **Node 22.13 and 22.14 can't do that,** so there nothing keeps the write lock if the program exits during a write, and the gate says so at every start. Start the container with an init (`docker run --init`), or use Node 22.15 or later.
 
 A process that exits right after calling `destroy()` without awaiting it cuts the later steps short. That is safe (the next start repairs a torn last batch), but runs on approval cut short become dead letters, and the sink and the checkpoint store fall behind until a copy runs again.
 
@@ -433,6 +435,7 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | Network or virtual filesystem | `MCPack: the journal directory is on a network or virtual filesystem (9p), where locks and flushes aren't reliable. Use a local disk (for example ext4, xfs or APFS).` |
 | tmpfs or ramfs | `MCPack: the journal directory is on tmpfs, which is lost at reboot. Use a local disk.` |
 | Native Windows | `MCPack: the durable journal isn't available on native Windows in 2.0. Run the server inside WSL; see docs/journal.md.` |
+| A single-file program (SEA) | `MCPack: the journal can't be used in a single-file program (SEA): the lock self-check runs process.execPath as Node, and there it is the program itself, which would start again and again. Run the program with node.` |
 | Lock self-check | `MCPack: the journal lock self-check failed: a lock this process holds didn't block another process. The journal's filesystem can't hold the journal.` |
 | Without a manifest | `MCPack: config.journal needs config.manifest: …` |
 | Without keys | `MCPack: config.journal needs config.keys: …` |
@@ -446,7 +449,7 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | A copy stopped writing (at run time) | `MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: …` |
 | A shutdown that couldn't close the journal in time | `MCPack: at shutdown, closing the journal failed (it didn't finish within the shutdown's bound, as when the disk doesn't answer; …); the shutdown went on.` [What to do](#stopping-a-copy) |
 | A process that ends while its copy may be writing | `MCPack: this process was ending with exit code 0 while it held the journal's write lock, so a write may still be in flight. It ends by SIGKILL instead: no other copy can write before that write is over.` [What it means](#when-the-process-ends-during-a-write) |
-| A gate that is a container's first process, on Node 22.13 or 22.14, or as a single-file program, where the line says so and names only the init (at every start) | `MCPack: warning: the gate is the first process of its container (PID 1), and on Node v22.13.0 MCPack can't keep the journal's write lock to the end of a write if the program exits during it. Start the container with an init (docker run --init), or use Node 22.15 or later.` [Why](#when-the-process-ends-during-a-write) |
+| A gate that is a container's first process, on Node 22.13 or 22.14 (at every start) | `MCPack: warning: the gate is the first process of its container (PID 1), and on Node v22.13.0 MCPack can't keep the journal's write lock to the end of a write if the program exits during it. Start the container with an init (docker run --init), or use Node 22.15 or later.` [Why](#when-the-process-ends-during-a-write) |
 | A duty taken over (at run time) | `MCPack: took over the drain duty at epoch 4 from writer 2, whose heartbeat hadn't moved for 15.2 s.` (`from a copy with no epoch record`, or `from writer unknown`, when the record doesn't name one) |
 | A duty lost (at run time) | `MCPack: lost the drain duty: its epoch 3 was replaced by epoch 4 (writer 3); this copy stops its work and stands by.`, or `… its epoch 3 is no longer in the journal; …` |
 | A duty given up (at run time) | `MCPack: gave up the drain duty at epoch 3: the journal couldn't be read (…); this copy stops its work and takes no duty until it can read the journal again.` |

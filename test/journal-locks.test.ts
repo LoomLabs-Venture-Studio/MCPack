@@ -9,7 +9,7 @@
  * release. Every test that starts a child gets 60 s (CI lesson); nothing here
  * is a timing assertion.
  */
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -22,9 +22,14 @@ import {
   LOCK_SELF_CHECK_REFUSAL,
   openJournalLocks,
   probeExclusiveInChild,
+  SINGLE_FILE_REFUSAL,
   type JournalLocks,
   type LockName,
 } from '../src/journal/locks.js';
+
+/** Whether the process is a single-file program (`node:sea`). */
+const sea = vi.hoisted(() => ({ is: false }));
+vi.mock('node:sea', () => ({ isSea: () => sea.is }));
 
 const CHILD = { timeout: 60_000 };
 const SRC = fileURLToPath(new URL('../src', import.meta.url));
@@ -33,6 +38,7 @@ const ROOT = mkdtempSync(join(tmpdir(), 'mcpack-journal-locks-'));
 const opened: JournalLocks[] = [];
 const holders: ChildProcess[] = [];
 afterEach(() => {
+  sea.is = false;
   for (const locks of opened.splice(0)) locks.close();
   for (const child of holders.splice(0)) child.kill('SIGKILL');
 });
@@ -208,6 +214,26 @@ describe('Locks across processes (ADR-001 §4.3)', () => {
     expect(await probeExclusiveInChild(lockFile(dir, 'write'))).toBe('acquired');
     expect(() => locks.tryShared('presence')).toThrow("MCPack: the journal's lock files are closed.");
     expect(locks.held('presence')).toBeNull();
+  });
+});
+
+describe('A single-file program (SEA)', () => {
+  it('is refused before a lock file is opened or the self-check\'s child is started, which would be the program again', async () => {
+    const dir = await journalDir();
+    const probe = vi.fn(async () => 'blocked' as const);
+    sea.is = true;
+    // What a start does: open, take the presence lock, check that it holds.
+    const start = async (): Promise<void> => {
+      const locks = track(await openJournalLocks(dir, { probe }));
+      locks.tryShared('presence');
+      await locks.selfCheck();
+    };
+    await expect(start()).rejects.toThrow(SINGLE_FILE_REFUSAL);
+    expect(probe).not.toHaveBeenCalled();
+    expect(readdirSync(join(dir, 'locks'))).toEqual([]);
+    // The refusal left nothing registered: the directory opens once `isSea` is false.
+    sea.is = false;
+    track(await openJournalLocks(dir));
   });
 });
 
