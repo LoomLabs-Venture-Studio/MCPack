@@ -6,11 +6,11 @@
  * Plain JavaScript, because the gate starts it as `node tool-server.mjs`. `createToolServer` knows no transport; the
  * last lines serve it over stdio.
  *
- * One line per call, in `<folder>/arrived-<pid>.jsonl`: `{ ref, tool, amount, will, run }`. `will` is how the server is
- * about to answer: `ok`, `error` (an error result), `late` (after the gate's limit) or `drop` (never: the connection is
- * lost, over HTTPS); `run` is true when the gate says
- * that it runs an approved call.
+ * One line per call, in `<folder>/arrived-<pid>.jsonl`: `{ ref, tool, amount, digest, will }`. `digest` stands for the
+ * tool and everything that came with the call. `will` is how the server is about to answer: `ok`, `error` (an error
+ * result), `late` (after the gate's limit) or `drop` (never: the connection is lost, over HTTPS).
  */
+import { createHash } from 'node:crypto';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,6 +35,25 @@ export const TOOLS = [
   tool('refund', 'Refund an amount.', { ref, amount }, ['ref', 'amount']),
   tool('hidden', 'No caller may see this one.', { ref }, ['ref']),
 ];
+
+/** What a call is, in a few characters: its tool and its arguments, in any order. The load makes it from what it sends. */
+export const digestOf = (name, args) => createHash('sha256').update(JSON.stringify([name, Object.entries(args).sort(([a], [b]) => (a < b ? -1 : 1))])).digest('base64url').slice(0, 16);
+
+/**
+ * Tells `say` when this process did nothing for half a second or more: a timer came that much late. In milliseconds on
+ * the clock that all processes of the run share (`clock` in `rules.ts`).
+ */
+export function watchStalls(say) {
+  const clock = () => Number(process.hrtime.bigint() / 1_000n) / 1_000;
+  let ticked = clock();
+  return setInterval(() => {
+    const now = clock();
+    if (now - ticked > 600) say({ from: ticked + 100, to: now });
+    ticked = now;
+  }, 100);
+}
+/** The same, written beside the list of calls, in `stalled-<pid>.jsonl`. */
+export const writeStalls = (folder) => watchStalls((stall) => appendFileSync(join(folder, `stalled-${process.pid}.jsonl`), `${JSON.stringify(stall)}\n`, { mode: 0o600 }));
 
 /** How long `report` takes, by the last digit of its ref, and when `stuck` answers (the gate gives it 1 s). */
 const REPORT_MS = [100, 200, 300, 400, 800];
@@ -63,8 +82,7 @@ export function createToolServer(folder, plant, drop) {
   server.setRequestHandler('tools/call', async (request) => {
     const { name, arguments: args = {} } = request.params;
     const will = drop !== undefined ? 'drop' : name === 'stuck' ? 'late' : name === 'flaky' && args.fail === true ? 'error' : 'ok';
-    const run = Object.keys(request.params._meta ?? {}).some((key) => key.startsWith('mcpack/'));
-    const write = (changed) => appendFileSync(file, `${JSON.stringify({ ref: args.ref, tool: name, amount: args.amount ?? 0, will, run, ...changed })}\n`, { mode: 0o600 });
+    const write = (changed) => appendFileSync(file, `${JSON.stringify({ ref: args.ref, tool: name, amount: args.amount ?? 0, digest: digestOf(name, args), will, ...changed })}\n`, { mode: 0o600 });
     if (!once('lost', name === 'pay')) write();
     if (once('twice', name === 'pay') || once('run-twice', name === 'refund')) write();
     if (once('no-record', name === 'pay')) write({ ref: 'nobody-sent-this' });
@@ -84,5 +102,6 @@ export function createToolServer(folder, plant, drop) {
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const given = (name) => process.argv.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
   await createToolServer(given('folder'), given('plant')).connect(new StdioServerTransport());
+  writeStalls(given('folder'));
   process.stdin.once('end', () => process.exit(0));
 }

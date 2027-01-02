@@ -5,8 +5,10 @@
  *
  * Which call comes when is fixed by its number: two runs at one rate send the same calls.
  */
+import { SdkErrorCode } from '@modelcontextprotocol/client';
 import type { ApproverClient } from '../../../src/approver/client.js';
-import { ANSWER_GRACE_MS, DURABLE_WAIT_MS, PLAN_MEASURE, limitOf, named } from './rules.js';
+import { ANSWER_GRACE_MS, DURABLE_WAIT_MS, PLAN_MEASURE, clock, limitOf, named } from './rules.js';
+import { digestOf } from './tool-server.mjs';
 
 export type Caller = (name: string, args: Readonly<Record<string, unknown>>, timeoutMs: number) => Promise<{ readonly text: string; readonly isError: boolean }>;
 
@@ -30,6 +32,13 @@ export interface Call {
   readonly plan?: string;
   /** What the rules say must happen: `any` when that depends on which of two calls came first. */
   readonly expect: 'run' | 'refuse' | 'hold' | 'any';
+  /** For a call that must be refused: the rule that refuses it. */
+  readonly why?: string;
+  /** The tool and its arguments as they were sent, as {@link digestOf} gives them. */
+  readonly digest: string;
+  /** When it was sent, on {@link clock}, and how long its own answer took. */
+  sent: number;
+  took: number;
   told: Told;
   /** From the moment it was due, so that a wait before it could be sent counts. For a held call: until it was held. */
   ms: number;
@@ -43,6 +52,10 @@ export interface Call {
   odd?: string;
   /** What the approver was told after deciding. */
   approver?: 'approve' | 'deny';
+  /** For a held call: the longest that one decision of the approver took, and how long after the first one its end was known. */
+  decideMs?: number;
+  decidedAt?: number;
+  endedMs?: number;
 }
 export interface Plan {
   readonly goal: string;
@@ -74,11 +87,14 @@ export function read(text: string, isError: boolean, ref: string): Told {
   if (text.startsWith('{')) {
     const { status } = JSON.parse(text) as { status?: string };
     const known: Readonly<Record<string, Told>> = { held: 'held', denied: 'denied', expired: 'expired', uncertain: 'unknown', completed: 'withheld', failed: 'not run', refused: 'not run', closed: 'not run' };
+    // `failed` is also a run that returned an error, which no refund of this test does.
     return known[status ?? ''] ?? 'strange';
   }
   if (/^(Refused|PLAN_REQUIRED|Unknown tool|CLOCK_UNAVAILABLE|Plan denied)/.test(text)) return 'refused';
   if (text.startsWith('Outcome unknown')) return 'unknown';
   if (text.startsWith('Failed: ')) return 'failed';
+  // Nothing was sent: the tool server couldn't be reached, or has stopped, or the approval was recorded too late.
+  if (/^(Not run: |This call did not run: )|its tool server has stopped, so nothing was sent/.test(text)) return 'not run';
   if (text.startsWith('UNAVAILABLE')) return 'unavailable';
   return /^(The call ran, but|Completed\. The result)/.test(text) ? 'withheld' : 'strange';
 }
@@ -89,6 +105,8 @@ const MIX: readonly (readonly [Kind, number])[] = [
   ['look_up', 120], ['parity', 6], ['report', 20], ['flaky', 10], ['pay', 34], ['stuck', 1], ['too much', 3], ['no plan', 2], ['malformed', 2], ['hidden', 2],
 ];
 const KINDS = MIX.flatMap(([kind, n]) => Array.from({ length: n }, () => kind));
+/** The rule that refuses each kind that must be refused. */
+const WHY: Readonly<Partial<Record<Kind, string>>> = { 'too much': 'plan.over_limits', 'no plan': 'plan.required', malformed: 'args.out_of_range', hidden: 'role.not_visible' };
 /** 73 and 200 have no common divisor, so every stretch of calls has some of each kind. */
 const kindOf = (n: number): Kind => KINDS[(n * 73) % KINDS.length]!;
 const PAYS = 34 / 200;
@@ -96,8 +114,9 @@ const PAYS = 34 / 200;
 const holdsPerSecond = (rate: number): number => Math.min(1, rate / 50);
 const POLL_MS = 500;
 const CHECK_BACK_MS = 1_000;
-/** A plan's calls are sent in about 8 s and it ends after 100 s, so fewer than 50 are open at once. */
+/** A plan's calls are sent in about 8 s and it ends after 100 s, so fewer than 50 are open at once. The first is used up sooner, so that a short run sees that too. */
 const PLAN_COVERS_S = 8;
+const FIRST_COVERS_S = 2;
 const PLAN_SECONDS = 100;
 
 const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
@@ -118,6 +137,8 @@ export class Load {
   noTime = 0;
   /** Plans that should have been approved and were refused. */
   plansRefused = 0;
+  /** Payments that were due while there was no plan to make them under, and so were not sent. */
+  leftOut = 0;
   #open = 0;
   #n = 0;
   #holds = 0;
@@ -125,10 +146,12 @@ export class Load {
   #spare: Plan | undefined;
   #declaring = false;
   #approving = true;
+  #ended = false;
   #denied = 0;
   readonly #from = performance.now();
   readonly #held = new Map<string, Call>();
   readonly #waiting = new Set<Promise<void>>();
+  readonly #checks = new Set<Promise<void>>();
   readonly #poll: Promise<void>;
 
   /** `note`: how much text a call carries with it. */
@@ -174,7 +197,14 @@ export class Load {
     const until = performance.now() + 2 * limit;
     while (this.#held.size > 0 && performance.now() < until) await sleep(50);
     this.#approving = false;
-    await this.#poll;
+    this.#ended = true;
+    await Promise.all([this.#poll, ...this.#checks, this.#settled()]);
+    // One more call through each copy, until each is done: whatever was still on its way to the tool server was before it.
+    for (let tries = 10; tries > 0; tries -= 1) {
+      const last = this.callers.map(() => this.#one('look_up', 0, 'run', {}, performance.now()));
+      await this.#settled();
+      if (last.every(({ told }) => told === 'done')) break;
+    }
   }
 
   async #settled(): Promise<void> {
@@ -186,23 +216,24 @@ export class Load {
     const n = this.#n;
     const kind = kindOf(n);
     const note = this.note === 0 ? {} : { note: 'x'.repeat(this.note) };
+    const why = WHY[kind];
     if (kind === 'look_up' || kind === 'report') this.#one(kind, 0, 'run', note, due);
     else if (kind === 'parity') this.#one('look_up', 0, 'run', note, due, { through: true });
     else if (kind === 'flaky') this.#one(kind, 0, 'run', { fail: n % 2 === 0 }, due);
     else if (kind === 'stuck') this.#one(kind, 0, 'run', {}, due);
-    else if (kind === 'hidden') this.#one(kind, 0, 'refuse', {}, due);
-    else if (kind === 'no plan') this.#one('pay', 5, 'refuse', {}, due);
-    else if (kind === 'malformed') this.#one('pay', -1, 'refuse', { plan_handle: this.#plan?.handle }, due);
+    else if (kind === 'hidden') this.#one(kind, 0, 'refuse', {}, due, { why });
+    else if (kind === 'no plan') this.#one('pay', 5, 'refuse', {}, due, { why });
+    else if (kind === 'malformed') this.#one('pay', -1, 'refuse', { plan_handle: this.#plan?.handle }, due, { why });
     else if (this.#plan !== undefined) {
       const plan = this.#plan;
-      if (kind === 'too much') this.#one('pay', PLAN_MEASURE + 1, 'refuse', { plan_handle: plan.handle }, due, { plan: plan.goal });
+      if (kind === 'too much') this.#one('pay', PLAN_MEASURE + 1, 'refuse', { plan_handle: plan.handle }, due, { plan: plan.goal, why });
       else {
         // Two calls more than the plan allows: two are refused, and which ones depends on the copies.
         this.#one('pay', 1 + (n % 9), 'any', { ...note, plan_handle: plan.handle }, due, { plan: plan.goal });
         plan.sent += 1;
         if (plan.sent >= plan.calls + 2) [this.#plan, this.#spare] = [this.#spare, undefined];
       }
-    }
+    } else this.leftOut += 1;
     this.#n += 1;
     if ((this.#plan === undefined || this.#plan.sent >= 0.6 * this.#plan.calls) && this.#spare === undefined && !this.#declaring) void this.#renew(rate);
   }
@@ -210,7 +241,7 @@ export class Load {
   /** Declares the next plan. Calls that need one don't wait for it: while there is none they are left out. */
   async #renew(rate: number): Promise<void> {
     this.#declaring = true;
-    const calls = Math.max(20, Math.ceil(rate * PAYS * PLAN_COVERS_S));
+    const calls = Math.max(20, Math.ceil(rate * PAYS * (this.plans.length === 0 ? FIRST_COVERS_S : PLAN_COVERS_S)));
     const goal = `plan ${this.plans.length + this.plansRefused + 1}`;
     try {
       const { text } = await this.callers[this.#n % this.callers.length]!('declare_intent', { goal, tools: [named('pay')], limits: { [named('pay')]: { max_calls: calls, max_measure: PLAN_MEASURE } }, expires_in_seconds: PLAN_SECONDS }, limitOf('pay'));
@@ -226,38 +257,47 @@ export class Load {
     this.#declaring = false;
   }
 
-  #one(tool: string, amount: number, expect: Call['expect'], more: Readonly<Record<string, unknown>>, due: number, how: { readonly plan?: string; readonly through?: true } = {}): void {
+  #one(tool: string, amount: number, expect: Call['expect'], more: Readonly<Record<string, unknown>>, due: number, how: { readonly plan?: string; readonly through?: true; readonly why?: string | undefined } = {}): Call {
     const n = this.calls.length;
-    const call: Call = { ref: `c${n}`, tool, amount, expect, told: 'no answer', ms: 0, late: false, ...(how.plan === undefined ? {} : { plan: how.plan }) };
+    const args = { ref: `c${n}`, ...(['pay', 'refund'].includes(tool) ? { amount } : {}), ...more };
+    // The plan's handle is for the gate: the tool gets the rest.
+    const { plan_handle: _, ...passed } = args as Record<string, unknown>;
+    const call: Call = { ref: args.ref, tool, amount, expect, digest: digestOf(tool, passed), sent: 0, took: 0, told: 'no answer', ms: 0, late: false, ...(how.plan === undefined ? {} : { plan: how.plan }), ...(how.why === undefined ? {} : { why: how.why }) };
     if (tool === 'refund') this.#holds += 1;
     this.calls.push(call);
-    const args = { ref: call.ref, ...(['pay', 'refund'].includes(tool) ? { amount } : {}), ...more };
     const copy = n % this.callers.length;
     this.#open += 1;
     const asked = (how.through === true ? this.#ask(call, copy, 'call_tool', { name: named(tool), arguments: args }, due) : this.#ask(call, copy, named(tool), args, due)).then(() => {
       this.#open -= 1;
       this.#waiting.delete(asked);
       if (noTimeFor(call)) this.noTime += 1;
-      if (call.told === 'held' && call.hold !== undefined) this.#held.set(call.ref, call), void this.#checkBack(call);
+      if (call.told !== 'held' || call.hold === undefined) return;
+      this.#held.set(call.ref, call);
+      const checked = this.#checkBack(call).then(() => void this.#checks.delete(checked));
+      this.#checks.add(checked);
     });
     this.#waiting.add(asked);
+    return call;
   }
 
   /** One question and what was told. The limit counts from when it was sent, the time shown from when it was due. */
   async #ask(call: Call, copy: number, name: string, args: Readonly<Record<string, unknown>>, due: number): Promise<string> {
-    const sent = performance.now();
-    const most = limitOf(call.tool) + ANSWER_GRACE_MS;
+    const from = clock();
     let text: string;
     let isError = true;
+    // The client says itself that it gave up, or that the copy was gone: a clock beside it can be a moment off.
+    let unanswered = false;
     try {
-      ({ text, isError } = await this.callers[copy]!(name, args, most));
+      ({ text, isError } = await this.callers[copy]!(name, args, limitOf(call.tool) + ANSWER_GRACE_MS));
     } catch (error: unknown) {
-      text = (error as Error).message;
+      const { code, message } = error as Error & { code?: unknown };
+      text = message;
+      unanswered = code === SdkErrorCode.RequestTimeout || code === SdkErrorCode.ConnectionClosed || code === SdkErrorCode.NotConnected;
     }
-    const now = performance.now();
-    call.ms = Math.max(call.ms, now - due);
-    call.late ||= now - sent >= most;
-    call.told = now - sent >= most ? 'no answer' : read(text, isError, call.ref);
+    if (call.sent === 0) [call.sent, call.took] = [from, clock() - from];
+    call.ms = Math.max(call.ms, performance.now() - due);
+    call.late ||= unanswered;
+    call.told = unanswered ? 'no answer' : read(text, isError, call.ref);
     if (call.told === 'strange') call.odd = text.slice(0, 300);
     if (/^Refused\. /.test(text)) call.generic = true;
     call.decision = decisionOf(text) ?? call.decision;
@@ -268,7 +308,7 @@ export class Load {
   async #checkBack(call: Call): Promise<void> {
     const until = performance.now() + limitOf('refund') + 2 * POLL_MS + 10 * DURABLE_WAIT_MS;
     const held = call.ms;
-    for (let told: Told = call.told; told === 'held' || told === 'unavailable'; told = call.told) {
+    for (let told: Told = call.told; (told === 'held' || told === 'unavailable') && !this.#ended; told = call.told) {
       await sleep(CHECK_BACK_MS);
       // The record that the judge looks for is the hold's, not a check-back's.
       const { decision } = call;
@@ -276,9 +316,9 @@ export class Load {
       call.decision = decision;
       // A check-back that is refused says nothing about the held call: it is made again.
       if (read(answer, true, call.ref) === 'refused') call.told = 'held';
-      if (performance.now() > until && call.told === 'held') call.late = true;
-      if (call.late) break;
+      if (call.late || (performance.now() > until && call.told === 'held')) break;
     }
+    if (call.decidedAt !== undefined) call.endedMs = clock() - call.decidedAt;
     call.ms = held;
     this.#held.delete(call.ref);
   }
@@ -298,9 +338,10 @@ export class Load {
           if (call === undefined) continue;
           const denies = call.amount % 4 === 0 && this.#denied < Math.min(40, 10 + (performance.now() - this.#from) / 60_000);
           const decision = denies ? 'deny' : 'approve';
-          const asked = performance.now();
-          const answer = await this.approver.decide(hold.holdId, { decision, statementDigest: hold.statementDigest });
-          this.decisions.push(performance.now() - asked);
+          const asked = clock();
+          call.decidedAt ??= asked;
+          const answer = await this.approver.decide(hold.holdId, { decision, statementDigest: hold.statementDigest }).finally(() => (call.decideMs = Math.max(call.decideMs ?? 0, clock() - asked)));
+          this.decisions.push(clock() - asked);
           if (!answer.ok) continue;
           call.approver = decision;
           this.#denied += Number(denies);

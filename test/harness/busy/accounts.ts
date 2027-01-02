@@ -18,6 +18,14 @@ export function* readArrivals(folder: string): Generator<Arrival> {
   for (const name of readdirSync(folder).filter((file) => file.startsWith('arrived-')).sort()) for (const line of linesOf(join(folder, name))) yield JSON.parse(line) as Arrival;
 }
 
+/** When the remote server saw a connection close that had brought no whole request, in order. */
+export const readUnused = (folder: string): number[] =>
+  readdirSync(folder).filter((file) => file.startsWith('unused-')).flatMap((name) => linesOf(join(folder, name)).map((line) => (JSON.parse(line) as { at: number }).at)).sort((a, b) => a - b);
+
+/** How long a tool server did nothing at all, each time. */
+export const readStalls = (folder: string): number[] =>
+  readdirSync(folder).filter((file) => file.startsWith('stalled-')).flatMap((name) => linesOf(join(folder, name)).map((line) => JSON.parse(line) as { from: number; to: number }).map(({ from, to }) => to - from));
+
 /** The evidence as the sink has it, and whether its chain holds, checked with MCPack's own verifier, 2,000 records at a time. */
 export function readEvidence(folder: string, setting: HashSetting, journalEnd: number): { readonly records: AsyncIterable<Recorded>; readonly chain: () => string | undefined } {
   let problem: string | undefined;

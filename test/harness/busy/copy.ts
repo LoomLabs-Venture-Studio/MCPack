@@ -2,7 +2,7 @@
  * One copy of the busy test's gate, in a process of its own: `startProxy` in front of the tool server, in enforce mode,
  * serving stdio and the approver API. The separate-OS-user check is answered through MCPack's test seam, as in the
  * live-test servers; nothing else is replaced. `deployment.ts` starts it with a channel: once a second the copy says how
- * much memory it uses, and it stops when told to.
+ * much memory it uses and how far its evidence is, it says when it stood still, and it stops when told to.
  */
 import { readFileSync } from 'node:fs';
 import { startProxy } from '../../../src/proxy.js';
@@ -12,6 +12,7 @@ import { keyFileKeys } from '../../support/memory-keys.js';
 import { tokenApprover } from '../../support/separate-approver.js';
 import type { CopyConfig, CopyMessage } from './deployment.js';
 import { AGENT_ROLE, APPROVER_ROLE, VISIBLE, named } from './rules.js';
+import { watchStalls } from './tool-server.mjs';
 
 const cfg = JSON.parse(process.argv[2]!) as CopyConfig;
 const say = (message: CopyMessage): void => void process.send?.(message);
@@ -32,22 +33,30 @@ const config = {
 } as unknown as MCPackProxyConfig;
 const { handle, serveStdio, createApproverListener } = await startProxy(config, {
   enforceIo: HEALTHY_IO,
-  ...(cfg.plant === 'journal-too-large' ? { journalIo: { compaction: idle } } : {}),
+  ...(cfg.plant === 'never-compacted' ? { journalIo: { compaction: idle } } : {}),
 });
 const listener = await createApproverListener();
 await serveStdio();
 
-const sample = (): void => {
-  const { journal } = handle.metrics();
-  say({ kind: 'sample', rss: process.memoryUsage().rss, compactions: journal?.compactions ?? 0 });
+const sample = (live?: number): void => {
+  const { journal, evidence } = handle.metrics();
+  say({ kind: 'sample', rss: process.memoryUsage().rss, compactions: journal?.compactions ?? 0, unsent: evidence!.headEvidenceSeq - evidence!.ackedThroughEvidenceSeq, ...(live === undefined ? {} : { live }) });
 };
-const timer = setInterval(sample, 1_000);
-process.on('message', (message: 'leak' | 'stop') => {
+const timer = setInterval(() => sample(), 1_000);
+const ticker = watchStalls((stall) => say({ kind: 'stall', ...stall }));
+process.on('message', (message: 'leak' | 'measure' | 'stop') => {
   if (message === 'leak') {
     leaked.push(Buffer.alloc(320 * 1024 * 1024, 1));
     return;
   }
+  if (message === 'measure') {
+    // What is still in use once everything that isn't has been collected (the copy runs with `--expose-gc`).
+    globalThis.gc!();
+    const { heapUsed, external } = process.memoryUsage();
+    return sample(heapUsed + external);
+  }
   clearInterval(timer);
+  clearInterval(ticker);
   sample();
   void (async () => {
     // Runs in flight, the last records to the sink, one checkpoint; then the journal is closed.

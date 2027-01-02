@@ -1,45 +1,59 @@
 /**
  * One run of the busy test: start the copies, find the rate the machine carries (or take one), send calls at it with
- * bursts at twice it, stop, and hand the three accounts to the judge.
+ * bursts at twice it, stop, and write down what was seen. Then the judge gets the three accounts out of the run's
+ * folder, so that a folder that was kept can be judged again.
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { createInterface } from 'node:readline';
 import { SIZE_TRIGGER } from '../../../src/journal/compaction.js';
-import { readArrivals, readEvidence, readJournal } from './accounts.js';
+import { readArrivals, readEvidence, readJournal, readStalls, readUnused } from './accounts.js';
 import { deploy } from './deployment.js';
-import type { Link, WireFault } from './deployment.js';
+import type { Link, MemorySample, Stall, WireFault } from './deployment.js';
 import { FAULTS, judge } from './judge.js';
 import type { Arrival, Recorded, Usage, Verdict } from './judge.js';
 import { Load, noTimeFor } from './load.js';
-import type { Call, Stage, Told } from './load.js';
+import type { Call, Plan, Stage } from './load.js';
+import { clock } from './rules.js';
 
 const MiB = 1024 * 1024;
-/** The plan's bound on a copy's growth after the warm-up. */
+/**
+ * What a copy may use more at the end than before the first call, each time after a collection: so memory that is kept
+ * shows whenever it was taken, in the warm-up too.
+ */
+const LIVE_BOUND = 192 * MiB;
+/** The plan's bound on a copy's growth after the warm-up, as the system sees it. Judged where the warm-up had its two minutes: before that a healthy process still grows. */
 const MEMORY_BOUND = 256 * MiB;
+const WARM_UP_S = 120;
 /** About what one call leaves on the disk, without its text; each byte of text is on it twice. */
 export const BYTES_A_CALL = 3_000;
 /**
- * The soak test's bound on the journal's file (`journal-soak.ts`): the larger of the size that starts a compaction and
- * twice what a compaction keeps, and room for what is written until it has run. Two things differ here. What is kept
- * grows with the held calls and the plans, which MCPack keeps for a day: up to 8 KiB each, beside the soak's 2 MiB. And
- * the room is what two looks of the compaction duty (every 5 s, so 10 s) write at the run's burst rate: the file passes
- * the size that starts a compaction up to one look before it is seen, and the compaction then runs beside the load. A
- * fixed room is too little on a fast machine, where a bound can be passed though compaction works.
+ * A due compaction may be late: it waits until the sink has everything that the last one left in `journal.kept`
+ * (docs/journal.md, "Compaction"), which takes longer the more is written. What it may not do is stay away.
  */
-const journalBound = (kept: number, burst: number, note: number): number =>
-  Math.max(SIZE_TRIGGER.atBytes, SIZE_TRIGGER.snapshotFactor * (2 * MiB + kept * 8 * 1024)) + Math.max(32 * MiB, 10 * burst * (BYTES_A_CALL + 2 * note));
+const COMPACTION_LATE_MS = 60_000;
+/** How long the sink gets, after the last call, for what it doesn't have yet. */
+const SINK_MS = 60_000;
+/** A rate is sent in full, or the run says nothing about it: a test this late, or a copy or a tool server this still, had too little of the machine. */
+const STARVED_MS = 1_000;
 
 /** What the self-test changes (`plant.ts`): `plant` goes to the tool server and the copies, the rest is done here. */
 export interface Planted {
   readonly plant?: string;
   readonly wire?: WireFault;
-  readonly leak?: true;
-  readonly spoilEvidence?: (folder: string) => void;
-  readonly arrivals?: (arrivals: Iterable<Arrival>, calls: readonly Call[]) => Iterable<Arrival>;
-  readonly records?: (records: AsyncIterable<Recorded>) => AsyncIterable<Recorded>;
-  readonly usage?: (plans: Map<string, Usage>) => void;
+  /** When the first copy takes 320 MiB that it keeps, in seconds from the start. */
+  readonly leak?: number;
+}
+/** What the judge gets, all in memory, so that the self-test can change it. */
+export interface Read {
+  calls: Call[];
+  arrivals: Arrival[];
+  records: Recorded[];
+  readonly usage: { readonly plans: Map<string, Usage>; readonly caps: Map<string, Usage> };
+  run: Run;
 }
 export interface BusyOptions {
   readonly link: (folder: string, plant?: string) => Promise<Link>;
@@ -50,9 +64,30 @@ export interface BusyOptions {
   readonly note: number;
   /** Compactions the run must have seen: one that saw fewer has not tested what it is for. */
   readonly compactions: number;
-  readonly keep?: boolean;
   readonly planted?: Planted;
   readonly say: (line: string) => void;
+}
+/** What a run has seen, beside its calls and the files in its folder. */
+export interface Run {
+  readonly copies: number;
+  readonly compactions: { readonly seen: number; readonly wanted: number };
+  /** Not there for a search: it gives the gate more than it can take, and no bound is promised for that. */
+  readonly load?: { readonly rate: number; readonly seconds: number };
+  readonly rate: number;
+  readonly note: number;
+  readonly remote: boolean;
+  readonly started: number;
+  readonly stopped: number;
+  readonly behindMs: number;
+  readonly plans: readonly Plan[];
+  readonly plansRefused: number;
+  readonly leftOut: number;
+  readonly decisions: { readonly count: number; readonly slowest: number };
+  readonly memory: readonly MemorySample[];
+  /** Each copy's memory in use before the first call and at the end, after a collection. */
+  readonly live: { readonly before: readonly number[]; readonly after: readonly number[] };
+  readonly stalls: readonly Stall[];
+  readonly journal: readonly { readonly at: number; readonly size: number }[];
 }
 export interface BusyResult {
   readonly rate: number;
@@ -60,7 +95,6 @@ export interface BusyResult {
   /** What the run was to test and did not meet, so that a quiet run never passes. */
   readonly missing: readonly string[];
   readonly table: readonly string[];
-  readonly calls: readonly Call[];
   readonly folder: string;
 }
 
@@ -121,21 +155,47 @@ async function findRate(load: Load, holdSeconds: number, most: number, say: (lin
 const at = (sorted: readonly number[], share: number): number => sorted[Math.min(sorted.length - 1, Math.floor(share * sorted.length))] ?? 0;
 const ms = (value: number): string => (value < 10_000 ? `${value.toFixed(0)} ms` : `${(value / 1_000).toFixed(1)} s`);
 const mib = (bytes: number): string => `${(bytes / MiB).toFixed(0)} MiB`;
+/** The largest of many: too many for the arguments of one call. */
+const most = (values: Iterable<number>): number => {
+  let largest = 0;
+  for (const value of values) largest = Math.max(largest, value);
+  return largest;
+};
 
-export async function runBusy(options: BusyOptions): Promise<BusyResult> {
-  const { say, planted = {} } = options;
-  const root = mkdtempSync(join(tmpdir(), 'mcpack-busy-'));
+/**
+ * How the journal's file grew and shrank: its largest size, the longest that a due compaction took, and what its last
+ * snapshot left. One is due at 100 MiB and at twice the size of the snapshot that the file starts with.
+ */
+function journalOf(sizes: Run['journal']): { readonly largest: number; readonly lateMs: number; readonly due: number; readonly end: number } {
+  let [largest, lateMs, snapshot, last] = [0, 0, 0, 0];
+  let since: number | undefined;
+  const due = (): number => Math.max(SIZE_TRIGGER.atBytes, SIZE_TRIGGER.snapshotFactor * snapshot);
+  for (const { at: now, size } of sizes) {
+    if (size < last) [snapshot, since] = [size, undefined];
+    if (since !== undefined) lateMs = Math.max(lateMs, now - since);
+    else if (size >= due()) since = now;
+    largest = Math.max(largest, size);
+    last = size;
+  }
+  return { largest, lateMs, due: due(), end: last };
+}
+
+/** Runs the load. What the run saw and every file it left are in `folder`, which the caller removes, or keeps as proof. */
+async function runLoad(root: string, options: BusyOptions): Promise<{ readonly run: Run; readonly calls: readonly Call[] }> {
+  const { say, planted = {}, load: wanted } = options;
   const deployment = await deploy(root, options.link, { copies: options.copies, ...(planted.plant === undefined ? {} : { plant: planted.plant }), ...(planted.wire === undefined ? {} : { wire: planted.wire }) });
-  const load = new Load(deployment.callers, deployment.approver, options.note);
-  const { load: wanted } = options;
   let rate: number;
   let stage: Stage | undefined;
-  let started = 0;
+  let [started, stopped] = [0, 0];
+  let [before, after]: (readonly number[])[] = [[], []];
+  let load: Load;
   try {
+    before = await deployment.measure();
+    load = new Load(deployment.callers, deployment.approver, options.note);
+    started = clock();
     if ('rate' in wanted) {
       rate = wanted.rate;
-      started = performance.now();
-      if (planted.leak === true) setTimeout(() => deployment.leak(), wanted.seconds * 600).unref();
+      if (planted.leak !== undefined) setTimeout(() => deployment.leak(), planted.leak * 1_000).unref();
       // Ten seconds of every minute at twice the rate; in a short run, a sixth of it.
       const period = Math.min(60, wanted.seconds);
       stage = await load.send(wanted.seconds, (second) => (second % period >= (period * 5) / 6 ? 2 * rate : rate));
@@ -143,82 +203,128 @@ export async function runBusy(options: BusyOptions): Promise<BusyResult> {
       rate = await findRate(load, wanted.holdSeconds, wanted.most, say);
     }
     await load.settle();
+    // A due compaction gets its time, and so does the evidence: after the last copy has stopped, the sink may be a few
+    // records behind the journal, so the two are to be compared while a copy runs (docs/evidence.md).
+    const settled = clock();
+    for (let waits = true; waits; ) {
+      await new Promise((done) => setTimeout(done, 500));
+      after = await deployment.measure();
+      const { end, due, lateMs } = journalOf(deployment.journal);
+      waits = (stage !== undefined && end >= due && lateMs <= COMPACTION_LATE_MS) || (deployment.unsent() > 0 && clock() - settled < SINK_MS);
+    }
   } finally {
+    stopped = clock();
     await deployment.stop();
   }
+  const run: Run = {
+    copies: options.copies, compactions: { seen: deployment.compactions(), wanted: options.compactions }, ...('rate' in wanted ? { load: wanted } : {}), rate, note: options.note, remote: deployment.drops, started, stopped,
+    behindMs: stage?.behindMs ?? 0, plans: load.plans, plansRefused: load.plansRefused, leftOut: load.leftOut, decisions: { count: load.decisions.length, slowest: most(load.decisions) },
+    memory: deployment.memory, live: { before, after }, stalls: deployment.stalls, journal: deployment.journal,
+  };
+  return { run, calls: load.calls };
+}
 
-  // ── The accounts ──
-  planted.spoilEvidence?.(deployment.folders.evidence);
-  let dropped = { payments: 0, others: 0 };
-  for (const { tool, will } of readArrivals(deployment.folders.arrived)) if (will === 'drop') dropped = tool === 'pay' ? { ...dropped, payments: dropped.payments + 1 } : { ...dropped, others: dropped.others + 1 };
-  const journal = await readJournal(deployment.folders.journal);
-  const evidence = readEvidence(deployment.folders.evidence, journal.setting, journal.evidenceEnd);
-  planted.usage?.(journal.usage.plans);
-  // The warm-up is the first fifth of the run, and two minutes at least where that leaves more than half: a copy's memory
-  // levels off after about 100,000 calls. What it used at the end of the warm-up is where its growth starts.
-  const warm = started + ('rate' in wanted ? 1_000 * Math.max(wanted.seconds * 0.2, Math.min(120, wanted.seconds * 0.4)) : 0);
-  let grewBy = 0;
-  for (let copy = 0; copy < options.copies; copy += 1) {
-    const samples = deployment.memory.filter((sample) => sample.copy === copy);
-    const before = samples.filter(({ at: when }) => when <= warm).at(-1)?.rss ?? samples[0]?.rss ?? 0;
-    grewBy = Math.max(grewBy, ...samples.filter(({ at: when }) => when > warm).map(({ rss }) => rss - before));
+export async function runBusy(options: BusyOptions): Promise<BusyResult & { readonly change: (how: (read: Read) => void) => Promise<BusyResult> }> {
+  const root = mkdtempSync(join(tmpdir(), 'mcpack-busy-'));
+  let seen: Awaited<ReturnType<typeof runLoad>>;
+  try {
+    seen = await runLoad(root, options);
+  } catch (error: unknown) {
+    throw new Error(`the run did not end; what it left is in ${root}`, { cause: error });
   }
-  const largest = Math.max(...deployment.journal.map(({ size }) => size));
-  const kept = load.calls.filter(({ tool }) => tool === 'refund').length + load.plans.length;
+  writeFileSync(join(root, 'run.json'), JSON.stringify(seen.run), { mode: 0o600 });
+  // One line a call: an hour's calls are too many for one text.
+  const told = await open(join(root, 'told.jsonl'), 'w', 0o600);
+  for (let from = 0; from < seen.calls.length; from += 10_000) await told.write(seen.calls.slice(from, from + 10_000).map((call) => `${JSON.stringify(call)}\n`).join(''));
+  await told.close();
+  return { ...(await judgeRun(root, seen.run, seen.calls)), change: (how) => judgeRun(root, seen.run, seen.calls, how) };
+}
+
+/** Judges a folder that an earlier run left. */
+export async function judgeFolder(root: string): Promise<BusyResult> {
+  const calls: Call[] = [];
+  for await (const line of createInterface({ input: createReadStream(join(root, 'told.jsonl')), crlfDelay: Infinity })) calls.push(JSON.parse(line) as Call);
+  return judgeRun(root, JSON.parse(readFileSync(join(root, 'run.json'), 'utf8')) as Run, calls);
+}
+
+async function judgeRun(root: string, was: Run, allCalls: readonly Call[], change?: (read: Read) => void): Promise<BusyResult> {
+  const folders = { arrived: join(root, 'arrived'), journal: join(root, 'journal'), evidence: join(root, 'journal', 'evidence') };
+  const left = await readJournal(folders.journal);
+  const evidence = readEvidence(folders.evidence, left.setting, left.evidenceEnd);
+  let [run, calls, arrivals, records]: [Run, readonly Call[], Iterable<Arrival>, Iterable<Recorded> | AsyncIterable<Recorded>] = [was, allCalls, readArrivals(folders.arrived), evidence.records];
+  if (change !== undefined) {
+    const read: Read = { run, calls: allCalls.map((call) => ({ ...call })), arrivals: [...readArrivals(folders.arrived)], records: [], usage: left.usage };
+    for await (const record of evidence.records) read.records.push(record);
+    change(read);
+    ({ run, calls, arrivals, records } = read);
+  }
+  const { load } = run;
+  const still = { copy: most(run.stalls.map(({ from, to }) => to - from)), tool: most(readStalls(folders.arrived)) };
+  const starved = Math.max(run.behindMs, still.copy, still.tool) >= STARVED_MS;
+  /** What lack of time or room may excuse: nearly nothing, unless the machine had too little for the test. */
+  const excused = load === undefined ? 1 : starved ? 0.5 : 0.01;
+
+  // ── The bounds ──
+  const warm = run.started + 1_000 * Math.max((load?.seconds ?? 0) * 0.2, WARM_UP_S);
+  const grown = Array.from({ length: run.copies }, (_, copy) => {
+    const samples = run.memory.filter((sample) => sample.copy === copy);
+    const before = samples.filter(({ at: when }) => when <= warm).at(-1)?.rss ?? 0;
+    return { live: run.live.after[copy]! - run.live.before[copy]!, rss: most(samples.filter(({ at: when }) => when > warm).map(({ rss }) => rss - before)) };
+  });
+  const [live, rss] = [most(grown.map((one) => one.live)), most(grown.map((one) => one.rss))];
+  const warmed = load !== undefined && load.seconds >= 2 * WARM_UP_S;
+  const journal = journalOf(run.journal);
   const verdict = await judge({
-    calls: load.calls,
-    plans: load.plans,
-    arrivals: planted.arrivals?.(readArrivals(deployment.folders.arrived), load.calls) ?? readArrivals(deployment.folders.arrived),
-    records: planted.records?.(evidence.records) ?? evidence.records,
-    chain: () => (journal.damage === undefined ? evidence.chain() : `the journal is damaged: ${journal.damage}`),
-    usage: journal.usage,
-    // While the rate is looked for, the gate gets more than it can take, and no bound is promised for that.
-    memory: { grewBy, bound: stage === undefined ? Infinity : MEMORY_BOUND },
-    journal: { largest, bound: stage === undefined ? Infinity : journalBound(kept, 2 * rate, options.note) },
+    calls, plans: run.plans, arrivals, records, usage: left.usage, copies: run.copies, stalls: run.stalls, unused: readUnused(folders.arrived), excused,
+    chain: () => (left.damage === undefined ? evidence.chain() : `the journal is damaged: ${left.damage}`),
+    memory: load !== undefined && live > LIVE_BOUND ? `${mib(live)} more in use at the end than at the start` : warmed && rss > MEMORY_BOUND ? `${mib(rss)} more than after the warm-up` : undefined,
+    journal: load === undefined ? undefined : journal.lateMs > COMPACTION_LATE_MS ? `a due compaction had not run after ${ms(journal.lateMs)}` : undefined,
   });
 
   // ── What a person reads ──
   const byKind = new Map<string, number[]>();
-  for (const call of load.calls) {
+  for (const call of calls) {
     const kind = call.told === 'refused' ? (noTimeFor(call) ? 'refused: no time' : 'refused by the rules') : call.tool === 'refund' ? `held, then ${call.told}` : call.told;
     const list = byKind.get(kind);
     if (list === undefined) byKind.set(kind, [call.ms]);
     else list.push(call.ms);
   }
+  const dropped = { payments: 0, others: 0 };
+  for (const { tool, will } of readArrivals(folders.arrived)) if (will === 'drop') dropped[tool === 'pay' ? 'payments' : 'others'] += 1;
   const row = (name: string, value: string): string => `  ${name.padEnd(26)} ${value}`;
   const table = [
-    row('rate', 'rate' in wanted ? `${rate} calls a second for ${wanted.seconds} s, with bursts at ${2 * rate}` : `${rate} calls a second is what this machine carries`),
-    row('calls', `${load.calls.length}, over ${options.copies} copies`),
+    row('rate', load === undefined ? `${run.rate} calls a second is what this machine carries` : `${run.rate} calls a second for ${load.seconds} s, with bursts at ${2 * run.rate}`),
+    row('calls', `${calls.length}, over ${run.copies} copies`),
     row('answers', 'how many, the middle one, the slowest in a hundred, the slowest'),
     ...[...byKind].sort(([, a], [, b]) => b.length - a.length).map(([kind, times]) => {
       const sorted = Float64Array.from(times).sort();
       return row(`  ${kind}`, `${String(times.length).padStart(8)}  ${ms(at(sorted as never, 0.5)).padStart(8)}  ${ms(at(sorted as never, 0.99)).padStart(8)}  ${ms(at(sorted as never, 1)).padStart(8)}`);
     }),
-    row('approver', `${load.decisions.length} decisions, the slowest ${ms(Math.max(0, ...load.decisions))}; ${load.plans.length} plans, ${load.plansRefused} refused`),
-    row('memory', `${mib(Math.max(...deployment.memory.map(({ rss }) => rss)))} at most in one copy; ${stage === undefined ? 'not judged here' : `${mib(grewBy)} more than after the warm-up (bound ${mib(MEMORY_BOUND)})`}`),
-    row('journal', `${mib(largest)} at most (${stage === undefined ? 'not judged here' : `bound ${mib(journalBound(kept, 2 * rate, options.note))}`}); ${deployment.compactions()} compactions; ${[...verdict.records.values()].reduce((sum, n) => sum + n, 0)} records of evidence`),
-    row('charged, not run', `${verdict.chargedUnrun} (recorded too late, or given up before they were sent)`),
-    ...(deployment.drops ? [row('answers lost', `${dropped.payments} of payments, ${dropped.others} of other calls`)] : []),
-    row('refusals without a record', `${verdict.unrecordedRefusals}`),
-    ...(stage !== undefined && stage.behindMs > 250 ? [row('the test itself', `was up to ${ms(stage.behindMs)} late in sending`)] : []),
+    row('approver', `${run.decisions.count} decisions, the slowest ${ms(run.decisions.slowest)}; ${run.plans.length} plans, ${run.plansRefused} refused, ${run.leftOut} payments left out for want of one`),
+    row('memory', `${mib(most(run.memory.map((sample) => sample.rss)))} at most in one copy; in use ${mib(live)} more at the end than at the start${load === undefined ? '' : ` (bound ${mib(LIVE_BOUND)})`}${warmed ? `; ${mib(rss)} more than after the warm-up (bound ${mib(MEMORY_BOUND)})` : ''}`),
+    row('journal', `${mib(journal.largest)} at most, ${mib(journal.end)} at the end; ${run.compactions.seen} compactions, ${ms(journal.lateMs)} after one was due at most (bound ${ms(COMPACTION_LATE_MS)}); ${[...verdict.records.values()].reduce((sum, n) => sum + n, 0)} records of evidence`),
+    ...(run.remote ? [row('answers lost', `${dropped.payments} of payments, ${dropped.others} of other calls`)] : []),
+    row('excused', `${[...verdict.excuses.values()].reduce((sum, n) => sum + n, 0)} calls (bound ${(100 * excused).toFixed(0)} in a hundred)`),
+    ...[...verdict.excuses].map(([name, n]) => row(`  ${name}`, String(n).padStart(8))),
+    ...(starved ? [row('the machine', `had too little for this rate: the test was up to ${ms(run.behindMs)} late in sending, a copy stood still for up to ${ms(still.copy)}, a tool server for up to ${ms(still.tool)}`)] : []),
   ];
 
-  const seen = (told: Told, tool?: string): boolean => load.calls.some((call) => call.told === told && (tool === undefined || call.tool === tool));
-  const needed: readonly (readonly [string, boolean])[] = [
-    [`${options.compactions} compactions`, deployment.compactions() >= options.compactions],
-    ['a fast call that ran', seen('done', 'look_up')],
-    ['a slow call that ran', seen('done', 'report')],
-    ['a tool that failed', seen('tool error')],
-    ['a tool that answered too late', seen('unknown', 'stuck')],
-    ['a call under a plan', seen('done', 'pay')],
-    ['a refusal', seen('refused')],
-    ['a held call that was approved and ran', seen('done', 'refund')],
-    ['a held call that was denied', seen('denied', 'refund')],
-    ...(deployment.drops ? ([['a payment whose answer was lost', dropped.payments > 0], ['another call whose answer was lost', dropped.others > 0]] as const) : []),
-  ];
-  if (options.keep !== true) rmSync(root, { recursive: true, force: true });
-  else writeFileSync(join(root, 'told.json'), JSON.stringify({ calls: load.calls, plans: load.plans, memory: deployment.memory, journal: deployment.journal, started }), { mode: 0o600 });
-  return { rate, verdict, missing: needed.filter(([, ok]) => !ok).map(([what]) => what), table, calls: load.calls, folder: root };
+  // ── What it has to have met ──
+  const needed: (readonly [string, boolean])[] = [[`${run.compactions.wanted} compactions`, run.compactions.seen >= run.compactions.wanted]];
+  const ANSWERED: readonly string[] = ['done', 'tool error', 'unknown', 'failed'];
+  const half = (what: string, of: readonly Call[]): void => void needed.push([`${what}: fewer than half got an answer from the tool`, of.length > 0 && of.filter(({ told }) => ANSWERED.includes(told)).length * 2 >= of.length]);
+  const normal = calls.filter(({ expect }) => expect === 'run' || expect === 'any');
+  for (let copy = 0; copy < run.copies; copy += 1) half(`calls through copy ${copy + 1}`, normal.filter(({ ref }) => Number(ref.slice(1)) % run.copies === copy));
+  for (const tool of ['look_up', 'report', 'flaky', 'pay', 'stuck']) half(`calls of ${tool}`, normal.filter((call) => call.tool === tool));
+  half('held calls that were approved', calls.filter(({ tool, approver }) => tool === 'refund' && approver === 'approve'));
+  needed.push(
+    ['a tool that failed', calls.some(({ told }) => told === 'tool error')],
+    ['a held call that was denied', calls.some(({ told }) => told === 'denied')],
+    [`plans for the payments: more than ${starved ? 'half' : 'a tenth'} were left out`, run.leftOut <= calls.filter(({ expect }) => expect === 'any').length * (starved ? 1 : 0.1)],
+    ...['plan.over_limits', 'plan.over_limits, by the count', 'plan.required', 'args.out_of_range', 'role.not_visible'].map((rule) => [`a call refused by ${rule}`, (verdict.refusals.get(rule) ?? 0) > 0] as const),
+    ...(run.remote ? ([['a payment whose answer was lost', dropped.payments > 0], ['another call whose answer was lost', dropped.others > 0]] as const) : []),
+  );
+  return { rate: run.rate, verdict, missing: needed.filter(([, ok]) => !ok).map(([what]) => what), table, folder: root };
 }
 
 /** The verdict as a public log may show it: names, counts and decision IDs, and nothing about the calls behind them. */
@@ -228,5 +334,12 @@ export function verdictLines({ verdict, missing }: BusyResult, details: boolean)
     const shown = ids.slice(0, 10).join(', ');
     return [`FAULT  ${name}: ${decisions.length} (${FAULTS[name]})`, ...(ids.length === 0 ? [] : [`       ${shown}${ids.length > 10 ? ` and ${ids.length - 10} more` : ''}`]), ...(details ? more.slice(0, 10).map((text) => `       ${text}`) : [])];
   });
-  return [...lines, ...missing.map((what) => `MISSING  the run had no sign of ${what}`)];
+  return [...lines, ...missing.map((what) => `MISSING  ${what}`)];
+}
+
+/** Removes a run's folder, or says where it is: after a fault it is the proof. */
+export function keepOrRemove({ folder }: BusyResult, keep: boolean): string[] {
+  if (keep) return [`what this run left is in ${folder}: the journal and the evidence, each copy's errors, the tool server's list and what each caller was told`];
+  if (existsSync(folder)) rmSync(folder, { recursive: true, force: true });
+  return [];
 }

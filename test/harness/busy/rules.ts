@@ -17,6 +17,9 @@ export const limitOf = (tool: string): number => TOOL_LIMIT_MS[tool]! + 2 * DURA
 /** What a caller may wait past its limit before the judge counts it as left without an answer. */
 export const ANSWER_GRACE_MS = 5_000;
 
+/** Milliseconds on a clock that every process of the run reads alike, and that is never set back. */
+export const clock = (): number => Number(process.hrtime.bigint() / 1_000n) / 1_000;
+
 /** The most a plan of this test may pay in all; a single payment above it is refused whatever else is under way. */
 export const PLAN_MEASURE = 1_000_000;
 /** The caps count for longer than any run lasts, so at the end they hold everything that was charged. */

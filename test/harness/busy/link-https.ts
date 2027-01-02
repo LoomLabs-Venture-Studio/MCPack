@@ -4,10 +4,13 @@
  * serves the tool server of `tool-server.mjs`, and over the network it is also slow now and then, and loses an answer
  * now and then: the connection is reset, or closed in the middle of the answer, or the server says 503. The call is on
  * the server's list by then, so the gate can't know what became of it, and must not send it again.
+ *
+ * The gate makes a connection for each call, and may give a call up before the connection stands. The server sees that
+ * too: a connection that closes and never brought a whole request. It writes down when, in `unused-<pid>.jsonl`.
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createServer } from 'node:https';
 import type { AddressInfo, Socket } from 'node:net';
@@ -17,8 +20,8 @@ import { parseArgs } from 'node:util';
 import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
 import { makeCertificates } from '../../support/certificates.js';
 import type { Link } from './deployment.js';
-import { UPSTREAM_ID } from './rules.js';
-import { createToolServer } from './tool-server.mjs';
+import { UPSTREAM_ID, clock } from './rules.js';
+import { createToolServer, writeStalls } from './tool-server.mjs';
 
 const HERE = fileURLToPath(import.meta.url);
 
@@ -28,9 +31,9 @@ export async function httpsLink(folder: string, plant?: string): Promise<Link> {
   const write = (name: string, text: string): string => (writeFileSync(join(root, name), text, { mode: 0o600 }), join(root, name));
   const [ca, cert, key, token] = [write('ca.pem', certificates.ca), write('server.pem', certificates.good.cert), write('server-key.pem', certificates.good.key), write('server-token', randomBytes(32).toString('base64url'))];
   certificates.remove();
-  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', 'tsx', HERE, '--serve', `--folder=${folder}`, `--cert=${cert}`, `--key=${key}`, `--token=${token}`, ...(plant === undefined ? [] : [`--plant=${plant}`])], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', 'tsx', HERE, '--serve', `--folder=${folder}`, `--cert=${cert}`, `--key=${key}`, `--token=${token}`, ...(plant === undefined ? [] : [`--plant=${plant}`])], { stdio: ['pipe', 'pipe', openSync(join(root, 'tool-server.stderr'), 'a', 0o600)] });
   const url = await new Promise<string>((done, failed) => {
-    child.stdout.once('data', (line: Buffer) => done(String(line).trim()));
+    child.stdout!.once('data', (line: Buffer) => done(String(line).trim()));
     child.once('exit', (code) => failed(new Error(`the HTTPS tool server stopped while it started (${code})`)));
   });
   return {
@@ -40,7 +43,7 @@ export async function httpsLink(folder: string, plant?: string): Promise<Link> {
     stop: async () => {
       if (child.exitCode !== null) return;
       const gone = new Promise((done) => child.once('exit', done));
-      child.stdin.end();
+      child.stdin!.end();
       await gone;
     },
   };
@@ -57,6 +60,7 @@ async function serve(options: { readonly folder: string; readonly cert: string; 
   const expected = `Bearer ${readFileSync(options.token, 'utf8')}`;
   const arrived = new Map<string, number>();
   const sockets = new Map<number | undefined, Socket>();
+  const used = new WeakSet<Socket>();
   let losses = 0;
 
   /** Loses the answer, one way after the other. */
@@ -75,6 +79,7 @@ async function serve(options: { readonly folder: string; readonly cert: string; 
     if (request.headers.authorization !== expected) return void response.writeHead(401).end();
     let text = '';
     for await (const chunk of request) text += String(chunk);
+    used.add(sockets.get(request.socket.remotePort)!);
     const body = text === '' ? undefined : (JSON.parse(text) as { method?: string; params?: { name?: string } });
     const tool = body?.method === 'tools/call' ? body.params?.name : undefined;
     let drop: (() => void) | undefined;
@@ -102,10 +107,14 @@ async function serve(options: { readonly folder: string; readonly cert: string; 
   https.on('connection', (socket: Socket) => {
     const { remotePort } = socket;
     sockets.set(remotePort, socket);
-    socket.on('close', () => sockets.get(remotePort) === socket && sockets.delete(remotePort));
+    socket.on('close', () => {
+      if (sockets.get(remotePort) === socket) sockets.delete(remotePort);
+      if (!used.has(socket)) appendFileSync(join(options.folder, `unused-${process.pid}.jsonl`), `${JSON.stringify({ at: clock() })}\n`);
+    });
   });
   await new Promise<void>((done) => https.listen(0, '127.0.0.1', done));
   process.stdout.write(`https://127.0.0.1:${(https.address() as AddressInfo).port}/mcp\n`);
+  writeStalls(options.folder);
   process.stdin.once('end', () => process.exit(0)).resume();
 }
 
