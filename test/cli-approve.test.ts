@@ -796,6 +796,17 @@ describe('CLI-5: on Linux, over the socket or a loopback --url, the token file m
     expect(api.seen).toEqual([]);
   });
 
+  it('a refused permission to ask is said, and the file is refused', async () => {
+    const api = await fakeApi();
+    const file = await tokenFile();
+    expect(await cli(['list', '--socket', api.socketPath, '--token-file', file.path], linux(), () => ({ error: 'EACCES' }))).toEqual({
+      code: APPROVE_EXIT.refused,
+      stdout: '',
+      stderr: `mcpack-approve: ${file.path}: MCPack was refused permission to ask whether a file is in memory. See docs/approvals.md.\n`,
+    });
+    expect(api.seen).toEqual([]);
+  });
+
   it('a file in memory is read: tmpfs and ramfs', async () => {
     const api = await fakeApi();
     const file = await tokenFile();
