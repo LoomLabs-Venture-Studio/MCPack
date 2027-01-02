@@ -252,7 +252,7 @@ function onRequest(socket: TLSSocket, head: string, text: string): void {
 }
 
 const certificates = makeCertificates();
-const server = createServer({ cert: certificates.good.cert, key: certificates.good.key }, (socket) => {
+const server = createServer({ cert: certificates.good.cert, key: certificates.good.key, noDelay: true }, (socket) => {
   let got = '';
   socket.setEncoding('latin1').on('error', () => undefined).on('data', (data: string) => {
     got += data;

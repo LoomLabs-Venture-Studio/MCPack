@@ -7,7 +7,8 @@
  * either refuses with a documented text and leaves the file as it was, or comes up with exactly what the undamaged
  * batches hold. Bytes it cuts are kept in `quarantine/` and named in a `gap` record: nothing is accepted in silence.
  */
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { crc32 } from 'node:zlib';
@@ -16,7 +17,7 @@ import { createFileStateStore } from '../../src/journal/file-store.js';
 import { runMcpackCli } from '../../src/journal/tool.js';
 import { createGateClock } from '../../src/state/memory-store.js';
 import { JournalBuilder, POLICY_HASH, SETTING, T0, callRecord, eventRecord, smallSnapshot, stateRecord, firstCheckpoint, switchCheckpoint, writerRecord } from '../support/journal-builder.js';
-import { journalHome, memoryLocks } from '../support/journal-gate.js';
+import { memoryLocks } from '../support/journal-gate.js';
 import type { JournalHome } from '../support/journal-gate.js';
 import type { Random } from './generate.js';
 import { check } from './model.js';
@@ -83,6 +84,8 @@ const bytesOf = (text: string): Buffer => Buffer.from(text, 'base64');
 
 /** `bytes` with the checksums of the batch at `at` made right again, as somebody with the format at hand would. */
 function signed(bytes: Buffer, at: number, length: number): Buffer {
+  // What an earlier change left of a batch may be shorter than a header.
+  if (length < HEADER) return bytes;
   const batch = bytes.subarray(at, at + length);
   batch.writeUInt32LE(crc32(batch.subarray(HEADER)), 36);
   batch.writeUInt32LE(crc32(batch.subarray(0, 40)), 40);
@@ -207,7 +210,7 @@ const seen = { clean: 0, repaired: 0, refused: 0, 'of a newer format': 0, 'accep
 async function cli(...argv: string[]): Promise<{ code: number; out: string }> {
   let out = '';
   const io = { write: (text: string): boolean => ((out += text), true) };
-  return { code: await runMcpackCli(argv, { stdout: io, stderr: io }), out };
+  return { code: await runMcpackCli(argv, { stdout: io, stderr: io, fileOps: ops() }), out };
 }
 
 /** Starts a store: its refusal, or the state it came up with. */
@@ -247,8 +250,10 @@ function cameUp(home: JournalHome, state: Map<string, unknown>, before: Buffer, 
 async function runCase(c: DamagedCase): Promise<void> {
   const [journal, file] = [bytesOf(c.journal), bytesOf(c.file)];
   const want = expected({ ...c, journal }, file);
-  const home = await journalHome('mcpack-fuzz-journal-');
-  home.clock.t = T0 + 60_000;
+  const root = mkdtempSync(join(tmpdir(), 'mcpack-fuzz-journal-'));
+  const home: JournalHome = { root, dir: join(root, 'journal'), clock: { t: T0 + 60_000 }, logs: [] };
+  // Every directory that a start would make, without its flushes.
+  for (const name of ['', 'quarantine', 'locks', 'duties']) mkdirSync(join(home.dir, name), { mode: 0o700 });
   const path = join(home.dir, 'journal');
   const unchanged = (who: string): void => check(readFileSync(path).equals(file), `${who} leaves the file as it is`);
   try {
