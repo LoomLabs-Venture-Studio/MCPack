@@ -18,6 +18,7 @@ export const FAULTS = {
   'lost': 'the records or the answer say that the call ran, and the tool server never got it',
   'no final record': 'a call was let through, and no record says how it ended',
   'told otherwise': 'the caller was told something else than what happened',
+  'lost answer taken as known': 'the answer to a call was lost on the way, and the caller or a record says what it was',
   'no answer': 'a caller had no answer 5 s after its limit',
   'wrong usage': "what a plan or a cap has counted isn't what the tool server got",
   'broken chain': 'the evidence chain does not verify, or ends before the journal does',
@@ -31,7 +32,8 @@ export interface Arrival {
   readonly ref: string;
   readonly tool: string;
   readonly amount: number;
-  readonly will: 'ok' | 'error' | 'late';
+  /** `drop`: the server got the call, and its answer never left. */
+  readonly will: 'ok' | 'error' | 'late' | 'drop';
 }
 /** What the judge reads of an evidence record. */
 export interface Recorded {
@@ -164,6 +166,8 @@ export async function judge(accounts: Accounts): Promise<Verdict> {
     if (one.arrived > 0 && (call === undefined || call.expect === 'refuse' || (call.expect === 'hold' && call.approver === 'deny'))) fault('arrived against the rules', id, ref);
     if (one.arrived === 0 && (one.end === 'ran' || (call !== undefined && RAN.has(call.told)))) fault('lost', id, ref);
     if (one.passed === true && one.end === undefined) fault('no final record', id, ref);
+    // Nobody can know what became of it: not done, not refused, and it did leave the gate.
+    if (one.arrival?.will === 'drop' && (one.end === 'ran' || one.end === 'not sent' || (call !== undefined && RAN.has(call.told)))) fault('lost answer taken as known', id, `${ref} ${call?.told} ${one.end}`);
     // What was charged: every call that arrived, but for one of a tool without side effects that failed or was given up.
     const unrun = one.arrived === 0 && (one.end === 'too late' || one.end === 'may have run');
     const tool = one.arrival?.tool ?? call?.tool;

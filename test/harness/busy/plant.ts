@@ -14,6 +14,7 @@ import type { BusyOptions, BusyResult, Planted } from './busy.js';
 import type { WireFault } from './deployment.js';
 import { FAULTS } from './judge.js';
 import type { Arrival, FaultName, Recorded } from './judge.js';
+import { httpsLink } from './link-https.js';
 import { stdioLink } from './link-stdio.js';
 import type { Call } from './load.js';
 
@@ -25,6 +26,8 @@ interface Case {
   /** The run it needs, where the usual short one isn't enough. */
   readonly load?: BusyOptions['load'];
   readonly note?: number;
+  /** Over HTTPS: over stdio otherwise. */
+  readonly https?: true;
 }
 
 /** Changes the first answer that says a payment ran; `undefined` loses it. */
@@ -49,6 +52,16 @@ const without = (fits: (record: Recorded) => boolean) =>
       else yield record;
     }
   };
+
+/** The tool server's list, where the answer to one payment that ran is said to have been lost. */
+function* withLostAnswer(arrivals: Iterable<Arrival>, calls: readonly Call[]): Generator<Arrival> {
+  const done = new Set(calls.filter((call) => call.tool === 'pay' && call.told === 'done').map((call) => call.ref));
+  let changed = false;
+  for (const arrival of arrivals) {
+    if (changed || !done.has(arrival.ref)) yield arrival;
+    else (changed = true), yield { ...arrival, will: 'drop' as const };
+  }
+}
 
 /** The tool server's list with one more call, which the rules refuse: a payment without a plan. */
 function* withRefused(arrivals: Iterable<Arrival>, calls: readonly Call[]): Generator<Arrival> {
@@ -84,6 +97,9 @@ const CASES: readonly Case[] = [
   { what: "the sink's last record is gone", finds: { 'broken chain': 1 }, planted: { spoilEvidence: spoil((lines) => lines.slice(0, -1)) } },
   { what: 'a copy takes 320 MiB and keeps it', finds: { 'memory growth': 1 }, planted: { leak: true }, load: { rate: 20, seconds: 15 } },
   { what: 'the journal is never compacted', finds: { 'journal too large': 1 }, planted: { plant: 'journal-too-large' }, ...FILLING },
+  // Over HTTPS the gate has also to cope with answers that are lost: run nothing twice, and claim nothing.
+  { what: 'over HTTPS, the gate sends a payment again after the connection dropped', finds: { 'arrived twice': 1, 'wrong usage': 3 }, planted: { plant: 'resent' }, https: true },
+  { what: 'over HTTPS, a payment whose answer was lost is said to be done', finds: { 'lost answer taken as known': 1 }, planted: { arrivals: withLostAnswer }, https: true },
 ];
 
 const say = (line: string): void => console.log(line);
@@ -111,9 +127,18 @@ if (only === undefined || only === 'none') {
   if (wrong.length > 0) for (const line of verdictLines(clean, false)) say(line);
   failed += Number(wrong.length > 0);
 }
-for (const { what, finds, planted, load, note } of CASES) {
+// Nothing planted, over HTTPS: the answers that the server loses on purpose are no fault.
+if (only === undefined || only === 'none over HTTPS') {
+  const clean = await runBusy({ ...usual, link: httpsLink, load: { rate: 60, seconds: 15 } });
+  for (const line of clean.table) say(line);
+  const wrong = problems(clean, {});
+  say(wrong.length === 0 ? 'PASS  over HTTPS, nothing planted, nothing found' : `FAIL  over HTTPS, nothing planted: ${wrong.join('; ')}`);
+  if (wrong.length > 0) for (const line of verdictLines(clean, false)) say(line);
+  failed += Number(wrong.length > 0);
+}
+for (const { what, finds, planted, load, note, https } of CASES) {
   if (only !== undefined && !what.includes(only)) continue;
-  const result = await runBusy({ ...usual, ...(load === undefined ? {} : { load }), ...(note === undefined ? {} : { note }), planted });
+  const result = await runBusy({ ...usual, ...(https === true ? { link: httpsLink } : {}), ...(load === undefined ? {} : { load }), ...(note === undefined ? {} : { note }), planted });
   const wrong = problems(result, finds);
   // A fault about one call is found with that call's decision ID, which is how an operator looks it up.
   for (const { name, decisions } of result.verdict.faults) {

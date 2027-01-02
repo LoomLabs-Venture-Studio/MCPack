@@ -21,6 +21,8 @@ import { TOOLS } from './tool-server.mjs';
 export interface Link {
   readonly upstream: object;
   readonly code: string;
+  /** This link loses answers, so a run must have met that. */
+  readonly drops?: true;
   stop(): Promise<void>;
 }
 export interface CopyConfig {
@@ -46,6 +48,7 @@ export type WireFault = (message: unknown) => unknown;
 export interface Deployment {
   readonly callers: readonly Caller[];
   readonly approver: ApproverClient;
+  readonly drops: boolean;
   readonly folders: { readonly arrived: string; readonly journal: string; readonly evidence: string };
   readonly memory: readonly MemorySample[];
   /** The size of the journal's file, read four times a second. */
@@ -126,6 +129,7 @@ export async function deploy(root: string, link: (folder: string, plant?: string
   return {
     callers,
     approver: createApproverClient({ journal, token }),
+    drops: server.drops === true,
     folders: { arrived, journal, evidence: join(journal, 'evidence') },
     memory,
     journal: sizes,

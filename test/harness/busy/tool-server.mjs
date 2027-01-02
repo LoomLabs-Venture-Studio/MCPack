@@ -7,7 +7,8 @@
  * last lines serve it over stdio.
  *
  * One line per call, in `<folder>/arrived-<pid>.jsonl`: `{ ref, tool, amount, will, run }`. `will` is how the server is
- * about to answer: `ok`, `error` (an error result) or `late` (after the gate's limit); `run` is true when the gate says
+ * about to answer: `ok`, `error` (an error result), `late` (after the gate's limit) or `drop` (never: the connection is
+ * lost, over HTTPS); `run` is true when the gate says
  * that it runs an approved call.
  */
 import { appendFileSync, writeFileSync } from 'node:fs';
@@ -43,8 +44,9 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 /**
  * @param folder where the list goes.
  * @param plant a fault for the self-test (`plant.ts`), made once in a run, on the first call of `pay` or `refund` it fits.
+ * @param drop loses the connection of the call that is answered by this server, where the transport has one to lose.
  */
-export function createToolServer(folder, plant) {
+export function createToolServer(folder, plant, drop) {
   const file = join(folder, `arrived-${process.pid}.jsonl`);
   // Every copy of the gate has a tool server of its own; the first one that makes the fault leaves a file that says so.
   const once = (fault, fits) => {
@@ -60,12 +62,18 @@ export function createToolServer(folder, plant) {
   server.setRequestHandler('tools/list', () => ({ tools: TOOLS }));
   server.setRequestHandler('tools/call', async (request) => {
     const { name, arguments: args = {} } = request.params;
-    const will = name === 'stuck' ? 'late' : name === 'flaky' && args.fail === true ? 'error' : 'ok';
+    const will = drop !== undefined ? 'drop' : name === 'stuck' ? 'late' : name === 'flaky' && args.fail === true ? 'error' : 'ok';
     const run = Object.keys(request.params._meta ?? {}).some((key) => key.startsWith('mcpack/'));
     const write = (changed) => appendFileSync(file, `${JSON.stringify({ ref: args.ref, tool: name, amount: args.amount ?? 0, will, run, ...changed })}\n`, { mode: 0o600 });
     if (!once('lost', name === 'pay')) write();
     if (once('twice', name === 'pay') || once('run-twice', name === 'refund')) write();
     if (once('no-record', name === 'pay')) write({ ref: 'nobody-sent-this' });
+    if (once('resent', name === 'pay' && drop !== undefined)) write();
+    // Written down first, then the answer is lost: nothing more is said on this connection.
+    if (drop !== undefined) {
+      drop();
+      await new Promise(() => {});
+    }
     if (name === 'report') await sleep(REPORT_MS[Number(String(args.ref).slice(-1)) % REPORT_MS.length]);
     if (name === 'stuck') await sleep(STUCK_MS);
     return will === 'error' ? { content: [{ type: 'text', text: `failed ${args.ref}` }], isError: true } : { content: [{ type: 'text', text: `did ${args.ref}` }] };

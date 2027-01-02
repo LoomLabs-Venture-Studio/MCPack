@@ -149,6 +149,8 @@ export async function runBusy(options: BusyOptions): Promise<BusyResult> {
 
   // ── The accounts ──
   planted.spoilEvidence?.(deployment.folders.evidence);
+  let dropped = { payments: 0, others: 0 };
+  for (const { tool, will } of readArrivals(deployment.folders.arrived)) if (will === 'drop') dropped = tool === 'pay' ? { ...dropped, payments: dropped.payments + 1 } : { ...dropped, others: dropped.others + 1 };
   const journal = await readJournal(deployment.folders.journal);
   const evidence = readEvidence(deployment.folders.evidence, journal.setting, journal.evidenceEnd);
   planted.usage?.(journal.usage.plans);
@@ -196,6 +198,7 @@ export async function runBusy(options: BusyOptions): Promise<BusyResult> {
     row('memory', `${mib(Math.max(...deployment.memory.map(({ rss }) => rss)))} at most in one copy; ${stage === undefined ? 'not judged here' : `${mib(grewBy)} more than after the warm-up (bound ${mib(MEMORY_BOUND)})`}`),
     row('journal', `${mib(largest)} at most (${stage === undefined ? 'not judged here' : `bound ${mib(journalBound(kept, 2 * rate, options.note))}`}); ${deployment.compactions()} compactions; ${[...verdict.records.values()].reduce((sum, n) => sum + n, 0)} records of evidence`),
     row('charged, not run', `${verdict.chargedUnrun} (recorded too late, or given up before they were sent)`),
+    ...(deployment.drops ? [row('answers lost', `${dropped.payments} of payments, ${dropped.others} of other calls`)] : []),
     row('refusals without a record', `${verdict.unrecordedRefusals}`),
     ...(stage !== undefined && stage.behindMs > 250 ? [row('the test itself', `was up to ${ms(stage.behindMs)} late in sending`)] : []),
   ];
@@ -211,6 +214,7 @@ export async function runBusy(options: BusyOptions): Promise<BusyResult> {
     ['a refusal', seen('refused')],
     ['a held call that was approved and ran', seen('done', 'refund')],
     ['a held call that was denied', seen('denied', 'refund')],
+    ...(deployment.drops ? ([['a payment whose answer was lost', dropped.payments > 0], ['another call whose answer was lost', dropped.others > 0]] as const) : []),
   ];
   if (options.keep !== true) rmSync(root, { recursive: true, force: true });
   else writeFileSync(join(root, 'told.json'), JSON.stringify({ calls: load.calls, plans: load.plans, memory: deployment.memory, journal: deployment.journal, started }), { mode: 0o600 });

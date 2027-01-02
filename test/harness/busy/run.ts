@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { parseArgs } from 'node:util';
 import { BYTES_A_CALL, runBusy, verdictLines } from './busy.js';
 import type { BusyResult } from './busy.js';
+import { httpsLink } from './link-https.js';
 import { stdioLink } from './link-stdio.js';
 
 const USAGE = `Usage: npm run busy -- [options]
@@ -20,6 +21,8 @@ if a bound is passed, or if the run met too little to say anything.
                   (default 3200)
   --hold <n>      minutes a rate must be carried to count (default 5)
   --copies <n>    copies of the gate (default 2)
+  --transport <t> stdio (default): each copy starts its tool server; https: one
+                  remote server for all, which also loses answers
   --note <bytes>  text each call carries with it, which fills the journal
                   sooner (default 500)
   --compactions <n>  the fewest compactions the run must see (default 1)
@@ -28,7 +31,7 @@ if a bound is passed, or if the run met too little to say anything.
 `;
 const { values } = parseArgs({
   options: {
-    minutes: { type: 'string', default: '5' }, rate: { type: 'string' }, most: { type: 'string', default: '3200' }, hold: { type: 'string', default: '5' }, copies: { type: 'string', default: '2' },
+    minutes: { type: 'string', default: '5' }, transport: { type: 'string', default: 'stdio' }, rate: { type: 'string' }, most: { type: 'string', default: '3200' }, hold: { type: 'string', default: '5' }, copies: { type: 'string', default: '2' },
     note: { type: 'string', default: '500' }, compactions: { type: 'string', default: '1' }, details: { type: 'boolean', default: false }, help: { type: 'boolean', default: false },
   },
 });
@@ -42,7 +45,8 @@ const say = (line: string): void => console.log(line);
 if (values.help) {
   say(USAGE);
 } else {
-  const common = { link: stdioLink, copies: number('copies'), note: number('note'), keep: values.details, say };
+  if (values.transport !== 'stdio' && values.transport !== 'https') throw new Error('--transport must be stdio or https');
+  const common = { link: values.transport === 'https' ? httpsLink : stdioLink, copies: number('copies'), note: number('note'), keep: values.details, say };
   let failed = false;
   const show = (result: BusyResult): number => {
     for (const line of result.table) say(line);
