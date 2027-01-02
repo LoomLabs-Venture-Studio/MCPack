@@ -1858,7 +1858,7 @@ interface SinkClose {
 async function finishSinkClose(closing: SinkClose, by: number): Promise<void> {
   if (await within(by, closing.done)) return;
   closing.cancelled = true;
-  throw new Error(closing.started ? "it didn't finish within the shutdown's bound" : 'it was not called, as a sink write was still running');
+  throw new Error(closing.started ? "it didn't finish within the shutdown's bound" : "it was not called, as a sink write or the drain duty's release was still running");
 }
 
 /**

@@ -1026,7 +1026,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     release();
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(closed).toBe(0);
-    expect(d.logs.some((line) => line.startsWith('MCPack: at shutdown, closing the evidence sink failed ('))).toBe(true);
+    expect(d.logs).toContain(shutdownStepFailedLine('closing the evidence sink', new Error("it was not called, as a sink write or the drain duty's release was still running")));
   }, 60_000);
 
   // 20-RV-10 (review round 2, review finding #5): step 8 waits for the drain duty's release, within the journal's bound,
@@ -1161,6 +1161,21 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
         hang = true;
         const waiting = when === 'a flush in flight' ? call(d, 'ping', { n: 1 }) : undefined;
         if (waiting !== undefined) await vi.waitFor(() => expect(hung.entered).toBe(1), { timeout: 20_000, interval: 1 });
+        // The moment each timer is due, which a slow runner doesn't move, and the end of the journal's bound.
+        const due: number[] = [];
+        const { setTimeout: realTimer } = globalThis;
+        vi.spyOn(globalThis, 'setTimeout').mockImplementation(((run: () => void, ms = 0) => {
+          due.push(performance.now() + ms);
+          return realTimer(run, ms);
+        }) as typeof setTimeout);
+        cleanups.push(() => vi.restoreAllMocks());
+        const store = d.started.journal!.store()!;
+        const close = store.close.bind(store);
+        let bound = Number.NaN;
+        store.close = (options) => {
+          bound = performance.now() + options!.timeoutMs!;
+          return close(options);
+        };
         const t0 = performance.now();
         const resolved = d.started.handle.destroy({ timeoutMs: D }).then(() => performance.now() - t0);
         const took = await Promise.race([resolved, new Promise<'never'>((resolve) => setTimeout(() => resolve('never'), 20_000))]);
@@ -1168,6 +1183,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
         // The journal's bound (2 s), and half a second for a close that is nearly done.
         expect(took).toBeGreaterThanOrEqual(2_000 - 10);
         expect(took).toBeLessThan(D + 2_000 + 500 + 2_000);
+        expect(due.some((at) => Math.abs(at - (bound + 500)) < 50)).toBe(true);
         expect(hung.entered).toBe(1);
         expect(await askedElsewhere()).toEqual(['blocked', 'blocked']);
         expect(d.logs.filter((line) => line.startsWith('MCPack: at shutdown, closing the journal failed'))).toEqual([

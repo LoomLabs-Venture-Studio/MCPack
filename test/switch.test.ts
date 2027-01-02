@@ -387,7 +387,10 @@ describe('holds and plans written before 21A, inside a content-key switch (21A-1
       'MCPack: warning: the hash or key switch ended 1 hold or plan written before this version without an evidence record ' +
         '(the old content key "c1" isn\'t loaded, they were made under a principal key older than "p1", or the record couldn\'t be built).',
     );
-    expect(legacyUnrecordedSwitchWarning({ from: S384, to: { ...S384, contentKeyId: 'c2' }, closed: 3, closingBatches: 1, carried: 0, legacyUnrecorded: 2 })).toContain('ended 2 holds and plans written before this version');
+    const two = legacyUnrecordedSwitchWarning({ from: S384, to: { ...S384, contentKeyId: 'c2', principalKeyId: 'p2' }, closed: 3, closingBatches: 1, carried: 0, legacyUnrecorded: 2 });
+    expect(two).toContain('ended 2 holds and plans written before this version');
+    // The journal's key before this switch, not the one it changes to.
+    expect(two).toContain('older than "p1"');
     await second.handle.destroy({ timeoutMs: 0 });
     await second.journal?.close();
   }, 60_000);
