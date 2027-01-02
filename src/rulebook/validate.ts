@@ -969,7 +969,7 @@ export function normaliseRulebook(raw: unknown, context: RulebookContext): Norma
     if (missing.length > 0) {
       fail(
         `${path}.tools`,
-        `has no entry for ${missing.map(q).join(', ')}. In enforce mode every tool needs one; ` +
+        `has no entry for ${missing.map(q).join(', ')}. Every tool needs one, in watch and enforce mode; ` +
           'use { needsPlan: false } for a harmless tool.',
       );
     }

@@ -432,7 +432,7 @@ A start that can't reach or verify the server, gets 401, 403 or a redirect, can'
 
 ## With a rulebook
 
-Proxy mode keeps plans, holds and approvals in [the journal](journal.md), as build and wrap mode do. A deployment with a rulebook or a `riskEngine` needs `journal.dir`, the deployment keys and a [manifest](manifest.md): the rulebook goes in the manifest (an inline `config.rulebook` is refused in enforce mode), and the manifest pins the upstream's tools under its `id`. When an upstream upgrade changes a tool's input schema or description, startup stops with the entry to review and paste ([tool pins](manifest.md#tool-pins)). Without `journal.dir`:
+Proxy mode keeps plans, holds and approvals in [the journal](journal.md), as build and wrap mode do. A deployment with a rulebook or a `riskEngine` needs `journal.dir`, the deployment keys and a [manifest](manifest.md): the rulebook goes in the manifest (an inline `config.rulebook` is refused, in watch and enforce mode), and the manifest pins the upstream's tools under its `id`. When an upstream upgrade changes a tool's input schema or description, startup stops with the entry to review and paste ([tool pins](manifest.md#tool-pins)). Without `journal.dir`:
 
 ```
 MCPack: config.journal.dir is required when a rulebook or a risk engine is configured, in watch and enforce mode: quotas, holds and evidence are kept on disk.

@@ -425,7 +425,7 @@ describe('rulebook: enforce mode and schema checks', () => {
     delete rb.tools.write_file;
     delete rb.planCaps['*'].tools.write_file;
     expect(() => load(rb)).toThrow(
-      'MCPack: config.rulebook.tools has no entry for "write_file". In enforce mode every tool needs one; use { needsPlan: false } for a harmless tool.',
+      'MCPack: config.rulebook.tools has no entry for "write_file". Every tool needs one, in watch and enforce mode; use { needsPlan: false } for a harmless tool.',
     );
     rb.tools.write_file = { needsPlan: false };
     expect(load(rb).rb.tools.write_file!.needsPlan).toBe(false);

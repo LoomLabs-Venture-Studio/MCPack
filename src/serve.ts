@@ -778,8 +778,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   if (manifestConfig !== undefined && config.rulebook !== undefined) throw new Error(RULEBOOK_BESIDE_MANIFEST);
   const sealed = manifestConfig === undefined ? undefined : sealManifest(manifestConfig, { enforce: mode === 'enforce' });
   const rulebookSource = config.rulebook ?? sealed?.manifest.rulebook ?? undefined;
-  // The journal (19-07; board Q1 (b), Q7 (a)): required in enforce mode with a rulebook or a risk engine,
-  // unless a store is injected (tests); never on native Windows. Then the store guard (D-18-07) for an
+  // The journal (19-07; board Q1 (b), Q7 (a)): required with a rulebook or a risk engine, in watch and
+  // enforce mode, unless a store is injected (tests); never on native Windows. Then the store guard (D-18-07) for an
   // injected store, then sealing, then what a journal needs.
   const journalConfig = readJournalConfig(config.journal);
   const gated = (input.rulebook ?? rulebookSource ?? config.riskEngine) !== undefined;
