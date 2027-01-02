@@ -159,6 +159,15 @@ describe('a whole batch that this version cannot read, behind a broken one, is d
     expect(report.discard!.batches.map((x) => x.offset)).toEqual([broken.offset, last.offset]);
   });
 
+  it.each([0, 8])('a batch with flags %i and a time that no date has is listed with the number', async (flags) => {
+    const { b, broken, last } = journalOf();
+    const far = withHeader(last.bytes, { flags, time: BigInt(Number.MAX_SAFE_INTEGER) });
+    const { dir } = onDisk(Buffer.concat([flipByte(b.bytes(), broken.offset + 20).subarray(0, last.offset), far]));
+    const verify = await cli(['journal', 'verify', dir]);
+    expect(verify.code).toBe(MCPACK_EXIT.invalid);
+    expect(verify.out).toContain(`, writer 1, byte offset ${last.offset}, time ${Number.MAX_SAFE_INTEGER}:\n    calls: dec_last\n`);
+  });
+
   it("a newer MCPack's batch is never one of them: the newer-version refusal, and no entry in a list", async () => {
     const b = smallJournal(2);
     const broken = b.batches[2]!;

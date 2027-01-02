@@ -1235,7 +1235,10 @@ function discardLines(list: DiscardList): string[] {
 function batchLines(list: DiscardList): string[] {
   const lines: string[] = [];
   for (const b of list.batches) {
-    lines.push(`  seq ${seqRange(b.firstSeq, b.lastSeq)}, writer ${b.writer}, byte offset ${b.offset}, ${new Date(b.time).toISOString()}:`);
+    // A batch the chain hasn't checked can hold a time no date has.
+    const date = new Date(b.time);
+    const time = Number.isNaN(date.valueOf()) ? `time ${b.time}` : date.toISOString();
+    lines.push(`  seq ${seqRange(b.firstSeq, b.lastSeq)}, writer ${b.writer}, byte offset ${b.offset}, ${time}:`);
     const groups: [string, readonly string[]][] = [
       ['calls', b.calls],
       ['holds', b.holds],
