@@ -3,7 +3,7 @@
  *
  *   npm run fuzz                              the pull-request run: seed 1, a set count of cases for each target
  *   npm run fuzz -- --seed 7 --minutes 20     for a time, every target in turn
- *   npm run fuzz -- --target approver         only one target: raw, approver, gate
+ *   npm run fuzz -- --target approver         only one target: raw, approver, gate, remote, answers, journal
  *   npm run fuzz -- --seed 7 --only raw:1234  one case again; `--save f.json` also writes it, and a file put in saved/ always runs
  *
  * `--quiet`, for a public log, prints no input and no detail, only the broken rule's name: the seed and the case are enough to see it at home.
@@ -28,9 +28,9 @@ interface Target {
 }
 /** Counting starts before the code under test loads. */
 const coverage = await startCoverage();
-const TARGETS = { raw: (await import('./raw.js')).raw, approver: (await import('./approver.js')).approver, gate: (await import('./gate.js')).gate } as Readonly<Record<string, Target>>;
+const TARGETS = { raw: (await import('./raw.js')).raw, approver: (await import('./approver.js')).approver, gate: (await import('./gate.js')).gate, remote: (await import('./remote.js')).remote, answers: (await import('./answers.js')).answers, journal: (await import('./damaged.js')).journal } as Readonly<Record<string, Target>>;
 /** Cases in the pull-request run. */
-const COUNTS: Readonly<Record<string, number>> = { raw: 40_000, approver: 4_000, gate: 2_000 };
+const COUNTS: Readonly<Record<string, number>> = { raw: 40_000, approver: 4_000, gate: 2_000, remote: 600, answers: 600, journal: 1_000 };
 /** How long a case may take before it counts as a hang. A usual one takes under a millisecond. */
 const HANG_MS = 60_000;
 
@@ -45,7 +45,7 @@ if (args.only !== undefined && TARGETS[only?.[1] ?? ''] === undefined) throw new
 
 const say = (line: string): void => void process.stdout.write(`${line}\n`);
 /** JSON in printable ASCII, so a saved case is plain text. */
-const ascii = (value: unknown): string => JSON.stringify(value).replace(/[\x7f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+const ascii = (value: unknown): string => JSON.stringify(value ?? null).replace(/[\x7f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 
 /** The case that runs now, where the hang watch's thread can read it too. */
 const current = Buffer.from(new SharedArrayBuffer(200));
