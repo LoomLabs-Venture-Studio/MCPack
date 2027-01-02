@@ -428,7 +428,7 @@ Phase 20 (adapter conformance and the end-to-end example):
 
 Phase 18:
 
-- **Argument order depends on the tool.** A tool with a rulebook entry receives the canonical form of its arguments (keys sorted). A tool without an entry receives them in the order sent, as a fresh plain copy. Don't depend on key order in a handler.
+- **Argument order depends on the tool.** In enforce mode a tool with a rulebook entry receives the canonical form of its arguments (keys sorted). A tool without an entry, and every tool in watch mode, receives them in the order sent, as a fresh plain copy. Don't depend on key order in a handler.
 - **Tool names over 128 bytes.** MCP recommends tool names of 1 to 128 characters, and MCPack's record-size limits assume at most 128 bytes. A tool with a rulebook entry and a longer name can have calls with many targets refused with the generic refusal (it fails closed). Nothing warns at startup.
 - **Approver API on one machine only.** The listener is POSIX only (on Windows `createApproverListener` refuses: `MCPack: the approver API is POSIX-only in this release (named pipes are planned).`), and has no direct TLS (put a TLS-terminating proxy in front of a loopback listener). Without a journal, one process at a time can listen on a socket path; with one, the copies of a deployment share its socket and one of them listens.
 - **Clients that start a stdio server twice.** Claude Desktop starts a configured stdio server twice and keeps both running. With a journal (Phase 19), both copies share one deployment: one budget, one hold queue, and one listener on the deployment's socket; nothing is configured per copy.

@@ -16,10 +16,11 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 - **No answer names a cap, but a caller can learn it.** Whether a plan is approved by rule or held for a person says which side of a cap the request was on. Three above-cap requests a day (the default) can still narrow a secret cap: requests within the caps don't count towards the three, so a caller that searches upward can narrow a cap within minutes to about an hour (the design's estimate). After the third, a further above-cap request is refused, nothing is held and the alert `plan.above_cap_limit` is raised; don't count on that to keep a cap unknown. Every attempt is in the [evidence](evidence.md). A limit can also be found by using it up.
 - **What you can do about it.** Set caps you could live with being known. Watch the alert `plan.unused_burst` and `metrics().plans.unusedBursts`: they are raised when a person has let 10 plans approved by rule expire unused within an hour (noticed at their next `declare_intent`). It refuses nothing, a plan that was used doesn't count, and the numbers can't be configured.
 - **Rules on a session go by what was reached.** Copied data isn't recognised ([sessions](sessions.md#limits)).
+- **Two direct calls at the same moment can both run past a session rule,** even when each tool's rule would refuse it once the other had run. What must be kept apart for certain also needs, beside the session rule, a hold on both tools that doesn't depend on the session ([sessions](sessions.md#limits)).
 - **MCPack can't see every change of account** behind a stdio upstream or an own tool: one named in a file the server reads itself, or chosen by the working directory when `cwd` isn't given, ends no waiting approval ([what ends them](proxy.md#when-the-tool-server-or-its-credential-changes)). <!-- changelog: MCPack can't see every change of account -->
 - **A dead letter run again can apply the call twice.** MCPack sends the same idempotency key. A tool server that ignores the idempotency key can apply the call twice ([dead letters](approvals.md#dead-letters-and-the-override-role)).
 - **MCPack sends each call once.** A retry inside the tool server's own infrastructure is out of MCPack's reach ([the connection](proxy.md#the-entry)).
-- **A remote server that keeps sending bytes can hold a call of a tool without `handlerTimeoutMs`.** Give every tool a `handlerTimeoutMs`: without one, MCPack puts no limit on how long a call may take (for a remote server only a silence is limited, by `idleTimeoutMs`).
+- **A remote server that keeps sending bytes can hold a call that has no handler timeout.** In watch mode no call has a handler timeout, whatever is set. In enforce mode a tool with a rulebook entry has `handlerTimeoutMs`, 30 s by default; a tool without an entry has none. A remote server's silence is limited by `idleTimeoutMs`, which starts again with each byte.
 - **Over loopback TCP, another local process can take the port and collect approver tokens.** Prefer the [Unix socket](approvals.md).
 
 ## Platforms and deployment
@@ -49,6 +50,7 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 ## Wrap and proxy mode
 
 - **One tool server that can't be used stops the gate from starting** ([several tool servers](proxy.md#several-tool-servers-and-your-own-tools)).
+- **A remote server can't have yet** sign-in with a consent screen (OAuth), certificate pinning or a proxy ([not in this release](proxy.md#not-in-this-release)).
 - **Tools registered after wrapping are refused** with `Unknown tool`, even for `'*'`: the tool list is a startup snapshot. <!-- changelog: Tools registered after wrapping are refused -->
 - **Only tools are served.** A wrapped server's or upstream's resources, prompts, instructions, log notifications and requests to the client are not passed on. <!-- changelog: Wrap mode serves only tools. -->
 - **Progress can be lost** when it is written in the same read as the result, on SDK client 2.4.0 and 2.5.0. Use 2.6.0 or later. <!-- changelog: Progress written in the same read as the result can be lost (wrap and proxy mode). -->
@@ -61,7 +63,7 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 
 - **A changed rulebook, so also an added server, blocks everything that waits under the old one** ([what ends waiting approvals](proxy.md#what-ends-waiting-approvals-and-plans), [when the rulebook changes](approvals.md#when-the-rulebook-changes)).
 - **MCPack ships no approval screen.** It ships the [pieces a screen is built on](approvals.md).
-- **Argument order depends on the tool.** A tool with a rulebook entry receives its arguments with keys sorted. Don't depend on key order. <!-- changelog: Argument order depends on the tool. -->
+- **Argument order depends on the tool.** In enforce mode a tool with a rulebook entry receives its arguments with keys sorted. Don't depend on key order. <!-- changelog: Argument order depends on the tool. -->
 - **A tool name over 128 bytes** (build and wrap mode) can make a tool with a rulebook entry refuse calls with many targets. <!-- changelog: Tool names over 128 bytes. -->
 - **A held call has a size limit.** Its arguments can be up to 8 KiB for an ordinary principal; a principal of more than 2,048 bytes of JSON is refused, whatever the arguments ([contracts](contracts.md#2-identity)). <!-- changelog: A held call has a size limit. -->
 - **The MRTR prompt hides the hold from the model,** which sees only the result and may say the call wasn't held. The evidence records, not the chat, are the record. <!-- changelog: The MRTR prompt hides the hold from the model. -->
@@ -92,6 +94,7 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 
 - **After a principal-key change, keep the old key in `retired`** until the holds made under it are gone: a caller collects an older answer only while it is loaded ([switching keys](journal.md#switching-keys-or-the-hash-method)). <!-- changelog: After a principal-key change, keep the old key in `retired`. -->
 - **A content-key change closes pending holds and approved ones not yet running.** Nothing runs; each `held` record remains in the evidence, with no closing record. <!-- changelog: A content-key or hash-method switch closes pending holds, and approved ones not yet running, without a closing record. -->
+- **In enforce mode, key files in memory are gone after a reboot,** and the gate doesn't start until they are back. The `secrets` check is `declared`, never `pass`, for a deployment with a key or credential: MCPack sees that a file is in memory, not where it came from ([keys at rest](enforce-mode.md#keys-at-rest)).
 - **The hash method is SHA-384** and can't be configured. <!-- changelog: The hash method is SHA-384 -->
 
 ## Evidence and startup
@@ -105,7 +108,7 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 
 ## Clients and transports that were tested
 
-These are the recorded runs with real clients, against MCPack 2.0 development builds unless a row says otherwise. The records are in the repository's planning folder ([Phase 17](https://github.com/LoomLabs-Venture-Studio/MCPack/tree/main/.planning/phases/17-sdk-2-x-port-and-identity-foundation), [18](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/.planning/phases/18-gate-pipeline-and-declared-plans/18-RC-real-clients.md), [19](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/.planning/phases/19-sealed-policy-shared-journal-evidence/19-RC-real-clients.md)). "Prototype" means the test server of Phase 16, not MCPack.
+These are the recorded runs with real clients, against MCPack 2.0 development builds unless a row says otherwise. The records are in the repository's planning folder ([Phase 17](https://github.com/LoomLabs-Venture-Studio/MCPack/tree/main/.planning/phases/17-sdk-2-x-port-and-identity-foundation), [18](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/.planning/phases/18-gate-pipeline-and-declared-plans/18-RC-real-clients.md), [19](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/.planning/phases/19-sealed-policy-shared-journal-evidence/19-RC-real-clients.md); the prototype runs are in the [Phase 16 report](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/.planning/phases/16-sdk2-identity-spike/16-SPIKE-REPORT.md)). "Prototype" means the test server of Phase 16, not MCPack.
 
 | Client and version | Transport and protocol | What was tested | When | Result |
 |---|---|---|---|---|
@@ -114,9 +117,9 @@ These are the recorded runs with real clients, against MCPack 2.0 development bu
 | Claude Desktop (as above) and Claude Code 2.1.337 | stdio, both protocols | Two and three copies on one journal: one budget across clients, takeover after a killed copy, a restart with a hold waiting | 2026-12-10 | Passed |
 | Claude Code 2.1.337 | HTTP on the same machine | OAuth token renewal | 2026-12-07 | Passed |
 | Claude Desktop 18.35363.2 | HTTP over public HTTPS | Plan and held call, against the prototype | 2026-12-07 | 2 of 3 runs passed; the third used a cached tool list |
-| Cursor 3.33.23 | stdio and HTTP, 2025 protocol | Plan and held call through `call_tool`, against the prototype | 2026-12-05 | Passed on HTTP, except that it used the older protocol. Not tested with MCPack |
+| Cursor 3.33.23 | HTTP, 2025 protocol | Plan and held call through `call_tool`, against the prototype. Over stdio only a connect check and plan trials, no held call | 2026-12-05 | The HTTP run passed, except that it used the older protocol. Not tested with MCPack |
 | MCP TypeScript SDK 1.x clients (1.0.0 and latest 1.x) | CI | The test suite | Every pull request | Passing is required |
-| Any other client or version | | | | Not tested |
+| No other client or version was tested with MCPack | | | | |
 
 Not tested with a real client: the [`_meta` rules and the rules across agents](live-test.md) (the runbook is written, not run).
 

@@ -19,26 +19,25 @@ function changelogLimits(changelog: string): string[] {
   const leads: string[] = [];
   let inLimits = false;
   for (const line of changelog.slice(from, to).split('\n')) {
-    if (/^(\*\*Known limits\*\*|#+ Known limits)\s*$/.test(line)) inLimits = true;
+    if (/^(\*\*|#+\s+)Known limits/.test(line)) inLimits = true;
     else if (/^#+ /.test(line) || line.startsWith('Setup errors')) inLimits = false;
-    else if (inLimits && line.startsWith('- ')) leads.push(/^- \*\*(.+?)\*\*/.exec(line)?.[1] ?? line);
+    else if (inLimits && /^[-*] /.test(line)) leads.push(/^[-*] \*\*(.+?)\*\*/.exec(line)?.[1] ?? line);
   }
   return leads;
 }
 
-/** The marker of each entry: a list item that says something and ends with its marker(s). */
-function pageMarkers(page: string): string[] {
-  const markers: string[] = [];
-  for (const line of page.split('\n')) {
-    if (!/^- \S/.test(line)) continue;
-    for (const match of line.matchAll(/<!-- changelog: (.+?) -->/g)) markers.push(match[1]!);
-  }
-  return markers;
+/** Each marker on the page, and whether its line is a list item that says something besides the marker. */
+function pageMarkers(page: string): { readonly lead: string; readonly worded: boolean }[] {
+  return page.split('\n').flatMap((line) => {
+    const worded = /^[-*] .*\p{L}/u.test(line.replace(/<!--.*?-->/g, ''));
+    return [...line.matchAll(/<!-- changelog: (.+?) -->/g)].map((match) => ({ lead: match[1]!, worded }));
+  });
 }
 
 describe('docs/limits.md and the CHANGELOG', () => {
   const limits = changelogLimits(read('CHANGELOG.md'));
-  const markers = pageMarkers(read('docs/limits.md'));
+  const entries = pageMarkers(read('docs/limits.md'));
+  const markers = entries.map((entry) => entry.lead);
 
   it('finds the CHANGELOG limits', () => {
     expect(limits.length).toBeGreaterThan(40);
@@ -47,6 +46,10 @@ describe('docs/limits.md and the CHANGELOG', () => {
 
   it('has an entry for every known limit of 2.0', () => {
     expect(limits.filter((lead) => !markers.includes(lead))).toEqual([]);
+  });
+
+  it('marks only entries that say something', () => {
+    expect(entries.filter((entry) => !entry.worded).map((entry) => entry.lead)).toEqual([]);
   });
 
   it('marks no limit the CHANGELOG lacks, and none twice', () => {
