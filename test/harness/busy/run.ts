@@ -16,7 +16,8 @@ if a bound is passed, or if the run met too little to say anything.
 
   --minutes <n>   how long at the rate, with bursts at twice it (default 5)
   --rate <n>      calls a second (default: find what this machine carries)
-  --most <n>      never more calls a second than this, whatever is carried
+  --most <n>      never more calls a second than this, but for the bursts
+                  (default 3200)
   --hold <n>      minutes a rate must be carried to count (default 5)
   --copies <n>    copies of the gate (default 2)
   --note <bytes>  text each call carries with it, which fills the journal
@@ -27,7 +28,7 @@ if a bound is passed, or if the run met too little to say anything.
 `;
 const { values } = parseArgs({
   options: {
-    minutes: { type: 'string', default: '5' }, rate: { type: 'string' }, most: { type: 'string', default: '100000' }, hold: { type: 'string', default: '5' }, copies: { type: 'string', default: '2' },
+    minutes: { type: 'string', default: '5' }, rate: { type: 'string' }, most: { type: 'string', default: '3200' }, hold: { type: 'string', default: '5' }, copies: { type: 'string', default: '2' },
     note: { type: 'string', default: '500' }, compactions: { type: 'string', default: '1' }, details: { type: 'boolean', default: false }, help: { type: 'boolean', default: false },
   },
 });
@@ -49,7 +50,7 @@ if (values.help) {
     for (const line of result.table) say(line);
     const wrong = verdictLines(result, values.details);
     for (const line of wrong) say(line);
-    if (values.details) say(`folder: ${result.folder}`);
+    if (values.details) say(`folder: ${result.folder}; this process used up to ${Math.round(process.resourceUsage().maxRSS / 1_024)} MiB`);
     say(wrong.length === 0 ? 'PASS: the three accounts agree' : 'FAIL');
     failed ||= wrong.length > 0;
     return result.rate;
@@ -57,7 +58,7 @@ if (values.help) {
   let rate = values.rate === undefined ? 0 : number('rate');
   if (values.rate === undefined) {
     say('the rate this machine carries:');
-    rate = show(await runBusy({ ...common, load: { holdSeconds: number('hold') * 60 }, compactions: 0 }));
+    rate = show(await runBusy({ ...common, load: { holdSeconds: number('hold') * 60, most: number('most') }, compactions: 0 }));
   }
   const seconds = number('minutes') * 60;
   // The evidence and the journal stay on the disk until the judge has read them.

@@ -41,8 +41,8 @@ export interface Planted {
 export interface BusyOptions {
   readonly link: (folder: string, plant?: string) => Promise<Link>;
   readonly copies: number;
-  /** Calls a second, and for how long. Or, to find the rate that is carried: how long it must be carried for. */
-  readonly load: { readonly rate: number; readonly seconds: number } | { readonly holdSeconds: number };
+  /** Calls a second, and for how long. Or, to find the rate that is carried: how long it must be carried for, and where to stop looking. */
+  readonly load: { readonly rate: number; readonly seconds: number } | { readonly holdSeconds: number; readonly most: number };
   /** Text each call carries with it, in bytes. */
   readonly note: number;
   /** Compactions the run must have seen: one that saw fewer has not tested what it is for. */
@@ -68,7 +68,7 @@ function carried(stage: Stage, rate: number, seconds: number): boolean {
 }
 
 /** The highest rate that is carried: doubled until one isn't, then narrowed to within a tenth, then held for `holdSeconds`. */
-async function findRate(load: Load, holdSeconds: number, say: (line: string) => void): Promise<number> {
+async function findRate(load: Load, holdSeconds: number, most: number, say: (line: string) => void): Promise<number> {
   const stepSeconds = Math.min(20, Math.max(5, holdSeconds / 6));
   const once = async (rate: number, seconds: number): Promise<boolean> => {
     // The first call refused for lack of time says no, and so do 3 s of calls that wait.
@@ -78,10 +78,34 @@ async function findRate(load: Load, holdSeconds: number, say: (line: string) => 
     say(`  ${String(rate).padStart(5)} a second for ${seconds} s: ${ok ? 'carried' : 'not carried'} (${stage.noTime} refused for lack of time, ${stage.middle.toFixed(0)} then ${stage.end.toFixed(0)} calls under way${stage.behindMs > 250 ? `; the test itself was ${stage.behindMs.toFixed(0)} ms behind` : ''})`);
     return ok;
   };
+  /**
+   * After more than it can take, the gate goes on refusing until the sink has caught up (docs/evidence.md, D9): the next
+   * rate would be blamed for that. So it gets a few calls a second until 3 s of them have all run.
+   */
+  const recover = async (): Promise<void> => {
+    const from = performance.now();
+    for (;;) {
+      const before = load.noTime;
+      await load.send(3, () => 10);
+      const took = (performance.now() - from) / 1_000;
+      if (load.noTime === before) return took > 10 ? say(`        (it took ${took.toFixed(0)} s until no call was refused any more)`) : undefined;
+      if (took > 300) throw new Error('the gate still refuses calls 300 s after the load ended');
+    }
+  };
   // A short look that says no is made again: something else on the machine may have been the cause.
-  const holds = async (rate: number, seconds: number): Promise<boolean> => (await once(rate, seconds)) || (seconds < holdSeconds && (await once(rate, seconds)));
-  let [low, high] = [0, 25];
-  while (high <= 3_200 && (await holds(high, stepSeconds))) [low, high] = [high, high * 2];
+  const holds = async (rate: number, seconds: number): Promise<boolean> => {
+    for (let tries = seconds < holdSeconds ? 2 : 1; tries > 0; tries -= 1) {
+      if (await once(rate, seconds)) return true;
+      await recover();
+    }
+    return false;
+  };
+  let [low, high] = [0, Math.min(25, most)];
+  while (await holds(high, stepSeconds)) {
+    low = high;
+    if (low === most) break;
+    high = Math.min(most, high * 2);
+  }
   while (high - low > Math.max(5, low / 10)) {
     const middle = Math.round((low + high) / 2);
     if (await holds(middle, stepSeconds)) low = middle;
@@ -113,7 +137,7 @@ export async function runBusy(options: BusyOptions): Promise<BusyResult> {
       const period = Math.min(60, wanted.seconds);
       stage = await load.send(wanted.seconds, (second) => (second % period >= (period * 5) / 6 ? 2 * rate : rate));
     } else {
-      rate = await findRate(load, wanted.holdSeconds, say);
+      rate = await findRate(load, wanted.holdSeconds, wanted.most, say);
     }
     await load.settle();
   } finally {
@@ -125,8 +149,9 @@ export async function runBusy(options: BusyOptions): Promise<BusyResult> {
   const journal = await readJournal(deployment.folders.journal);
   const evidence = readEvidence(deployment.folders.evidence, journal.setting, journal.evidenceEnd);
   planted.usage?.(journal.usage.plans);
-  // The warm-up is the first fifth of the run; what a copy used at its end is where its growth starts.
-  const warm = started + ('rate' in wanted ? wanted.seconds * 200 : 0);
+  // The warm-up is the first fifth of the run, and two minutes at least where that leaves more than half: a copy's memory
+  // levels off after about 100,000 calls. What it used at the end of the warm-up is where its growth starts.
+  const warm = started + ('rate' in wanted ? 1_000 * Math.max(wanted.seconds * 0.2, Math.min(120, wanted.seconds * 0.4)) : 0);
   let grewBy = 0;
   for (let copy = 0; copy < options.copies; copy += 1) {
     const samples = deployment.memory.filter((sample) => sample.copy === copy);

@@ -46,6 +46,8 @@ export interface Plan {
   readonly goal: string;
   readonly handle: string;
   readonly calls: number;
+  /** When the load stops using it, well before it expires. */
+  readonly until: number;
   sent: number;
 }
 
@@ -121,6 +123,8 @@ export class Load {
   #spare: Plan | undefined;
   #declaring = false;
   #approving = true;
+  #denied = 0;
+  readonly #from = performance.now();
   readonly #held = new Map<string, Call>();
   readonly #waiting = new Set<Promise<void>>();
   readonly #poll: Promise<void>;
@@ -176,6 +180,7 @@ export class Load {
   }
 
   #next(due: number, rate: number): void {
+    if (this.#plan !== undefined && performance.now() > this.#plan.until) [this.#plan, this.#spare] = [this.#spare, undefined];
     const n = this.#n;
     const kind = kindOf(n);
     const note = this.note === 0 ? {} : { note: 'x'.repeat(this.note) };
@@ -209,7 +214,7 @@ export class Load {
       const { text } = await this.callers[this.#n % this.callers.length]!('declare_intent', { goal, tools: [named('pay')], limits: { [named('pay')]: { max_calls: calls, max_measure: PLAN_MEASURE } }, expires_in_seconds: PLAN_SECONDS }, limitOf('pay'));
       const answer = text.startsWith('{') ? (JSON.parse(text) as { plan_handle?: string; status?: string }) : {};
       if (answer.plan_handle === undefined || answer.status !== 'approved') throw new Error('refused');
-      const plan = { goal, handle: answer.plan_handle, calls, sent: 0 };
+      const plan = { goal, handle: answer.plan_handle, calls, until: performance.now() + PLAN_SECONDS * 700, sent: 0 };
       this.plans.push(plan);
       if (this.#plan === undefined) this.#plan = plan;
       else this.#spare = plan;
@@ -275,7 +280,11 @@ export class Load {
     this.#held.delete(call.ref);
   }
 
-  /** The approver: looks twice a second, denies one call in four and approves the others, by what each call says. */
+  /**
+   * The approver: looks twice a second, denies one call in four and approves the others. A denied hold counts toward the
+   * person's 50 waiting ones for a day (docs/approvals.md), and there is one person here: so at most 40 are denied, ten
+   * at first and then one a minute.
+   */
   async #approve(): Promise<void> {
     while (this.#approving) {
       await sleep(POLL_MS);
@@ -284,11 +293,14 @@ export class Load {
         for (const hold of holds) {
           const call = this.calls[Number(String(hold.request?.args['ref']).slice(1))];
           if (call === undefined) continue;
-          const decision = call.amount % 4 === 0 ? 'deny' : 'approve';
+          const denies = call.amount % 4 === 0 && this.#denied < Math.min(40, 10 + (performance.now() - this.#from) / 60_000);
+          const decision = denies ? 'deny' : 'approve';
           const asked = performance.now();
           const answer = await this.approver.decide(hold.holdId, { decision, statementDigest: hold.statementDigest });
           this.decisions.push(performance.now() - asked);
-          if ((answer as { ok?: boolean }).ok !== false) call.approver = decision;
+          if (!answer.ok) continue;
+          call.approver = decision;
+          this.#denied += Number(denies);
         }
       } catch {
         // No listener for a moment, or the journal was late: the hold is still there at the next look.
