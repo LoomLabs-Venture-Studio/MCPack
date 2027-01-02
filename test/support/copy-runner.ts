@@ -53,7 +53,9 @@
  * the disk once the snapshot is drafted) and `checkpoints` (the kept file waits for the checkpoint store too, as the
  * duty's does, so a copy can start after it), and `destroy` (the handle's, answering how long it took); `torn` with `killAt` dies in
  * the middle of a write, not before it, as {@link CopyTweak.dieAt} does during a start; and `windows` (usage windows of `n` other
- * people under the active content key, as calls of theirs would leave them). A copy's system clock is injected
+ * people under the active content key, as calls of theirs would leave them); and for the process's end: `stick` (before the
+ * copy's next write to the journal, which it makes holding the write lock, every thread of Node's pool opens one of
+ * {@link makeStuckFiles}'s, which doesn't end: that write waits behind them, and the file `sticking` is there) and `end` (the program ends: `handler`, as docs/journal.md's example, `exit` with `code`, or `throw`). A copy's system clock is injected
  * ({@link StartOptions.wallOffsetMs}); the real one is never changed. Kill
  * points (`arm`): `before-effect`
  * (`SIGKILL` from inside the tool), `hang` (never answers), `late` (answers
@@ -72,7 +74,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -201,8 +203,9 @@ export interface CopyTweak {
    * batch is about to be written. `holdAfter`: after its n-th batch (its lock released) the copy writes the file
    * `paused` under the root and does nothing until the file `go` is there; what drains it once a newer generation
    * started then takes 2 s to close its journal, so only the pass's own checks can stop the pass before that.
+   * `stickAt`: what the command `stick` does, as its n-th batch is about to be written.
    */
-  readonly pass?: { readonly killAt?: number; readonly holdAfter?: number };
+  readonly pass?: { readonly killAt?: number; readonly holdAfter?: number; readonly stickAt?: number };
 }
 
 /** The steps of a take-over, in order: `half` is in the middle of the first batch of the new format (`newer-build.ts`). @since v2.0 (Phase 22) */
@@ -249,7 +252,7 @@ export interface CopyDeployment {
 }
 
 const COPY_CHILD = String.raw`
-import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, existsSync, open as openFile, readFileSync, renameSync, writeFileSync, writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 const cfg = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const generation = Number(process.argv[3]);
@@ -297,6 +300,13 @@ let heldFsync = null;
 // 21B PR 4a: the startup pass's batches written so far, told by the rule their records name (tweak.pass).
 let passBatches = 0;
 let passHeld = false;
+// 'stick', tweak.pass.stickAt: real file operations that don't end, one for each thread of Node's pool (4).
+let stickNext = false;
+const stick = () => {
+  stickNext = false;
+  writeFileSync(cfg.root + '/sticking', '');
+  for (let i = 0; i < 4; i += 1) openFile(cfg.root + '/stuck-' + i, 'r', () => {});
+};
 // 22-15 ('compact' with killAt): the changes to the disk made since the snapshot was drafted, and the one to die before.
 let changes = [];
 let killAt = tweak.dieAt ?? null;
@@ -315,7 +325,9 @@ const seamed = {
     if (tweak.pass !== undefined && journalFds.has(fd) && Buffer.from(buffer).includes('.upstream_changed')) {
       passBatches += 1;
       if (passBatches === tweak.pass.killAt) process.kill(process.pid, 'SIGKILL');
+      if (passBatches === tweak.pass.stickAt) stick();
     }
+    if (stickNext && journalFds.has(fd)) stick();
     return nodeRawFs.write(fd, buffer, offset, length, position);
   },
   open: async (path, flags, mode) => {
@@ -800,6 +812,15 @@ const ops = {
     await started.handle.destroy({ timeoutMs });
     return performance.now() - from;
   },
+  stick: async () => { stickNext = true; return true; },
+  end: async ({ how, code }) => {
+    setTimeout(() => {
+      if (how === 'throw') throw new Error('a fault in the program');
+      if (how === 'exit') process.exit(code);
+      started.handle.destroy().then(() => process.exit(0));
+    }, 10);
+    return true;
+  },
   journalHead: async () => { await store.catchUp(); return { headSeq: store.headSeq, state: store.journalMetrics().state }; },
   close: async () => {
     started.handle.destroy();
@@ -1024,6 +1045,22 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
   return deployment;
 }
 
+/** The files that the command `stick` opens: FIFOs nobody writes to, so that opening one doesn't end. @since v2.0 (Phase 22) */
+export function makeStuckFiles(d: Pick<CopyDeployment, 'root'>): void {
+  for (let i = 0; i < 4; i += 1) execFileSync('mkfifo', [join(d.root, `stuck-${i}`)]);
+}
+
+/** The files of {@link makeStuckFiles} answer: an operation that still waits for one ends. @since v2.0 (Phase 22) */
+export function freeStuckFiles(d: Pick<CopyDeployment, 'root'>): void {
+  for (let i = 0; i < 4; i += 1) {
+    try {
+      closeSync(openSync(join(d.root, `stuck-${i}`), constants.O_WRONLY | constants.O_NONBLOCK));
+    } catch {
+      // ENXIO: nobody waits for it any more.
+    }
+  }
+}
+
 /**
  * `mcpack journal verify <journalDir> --json [--checkpoints <file>]` from the built package (21A-fix1): its exit code,
  * its JSON (empty when it printed none) and its stderr.
@@ -1192,8 +1229,8 @@ export class CopyProcess {
     });
   }
 
-  /** `SIGKILL`, `SIGSTOP` or `SIGCONT`. */
-  signal(signal: 'SIGKILL' | 'SIGSTOP' | 'SIGCONT'): void {
+  /** `SIGKILL`, `SIGSTOP`, `SIGCONT`, or `SIGINT` as Ctrl-C sends it. */
+  signal(signal: 'SIGKILL' | 'SIGSTOP' | 'SIGCONT' | 'SIGINT'): void {
     this.#child.kill(signal);
   }
 

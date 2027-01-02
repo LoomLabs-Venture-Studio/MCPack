@@ -27,7 +27,7 @@ import { createFileOps, JournalFailedError } from '../src/journal/fileops.js';
 import type { FileOps } from '../src/journal/fileops.js';
 import { decodeRecord, encodeBatch, encodeRecord, FORMAT_VERSION } from '../src/journal/format.js';
 import type { JournalRecord } from '../src/journal/format.js';
-import { openJournalLocks, probeChildEnv, probeExclusiveInChild } from '../src/journal/locks.js';
+import { endedHoldingLine, openJournalLocks, probeChildEnv, probeExclusiveInChild } from '../src/journal/locks.js';
 import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
 import { inspectJournal, recover } from '../src/journal/recover.js';
 import { busyTriesForTests, createWriteLock, inProcessWriteLock, waitForLock, yieldHandoff } from '../src/journal/wait.js';
@@ -1359,6 +1359,71 @@ describe('waiting for locks', () => {
     // After close the lock files hand nothing back.
     locks.close();
     expect(() => locks.handBack('write')).not.toThrow();
+  });
+
+  it("I-worker: the process's end: one `exit` listener for every lock, none once the last is closed; SIGKILL only between an acquisition and its release", async () => {
+    const listeners = (): number => process.listenerCount('exit') + process.listenerCount('uncaughtExceptionMonitor');
+    const before = listeners();
+    const opened = async (): Promise<WriteLock> => {
+      const dir = await journalDir();
+      const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+      cleanups.push(() => locks.close());
+      const lock = createWriteLock({ locks, dir });
+      cleanups.push(() => lock.close());
+      return lock;
+    };
+    const first = await opened();
+    const second = await opened();
+    expect(listeners()).toBe(before + 2);
+    const atExit = process.listeners('exit').at(-1) as (code: number) => void;
+    const atError = process.listeners('uncaughtExceptionMonitor').at(-1) as (error: Error) => void;
+
+    const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
+    const said = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    cleanups.push(() => void vi.restoreAllMocks());
+    /** What the process's end with exit code 3 did: the signals it sent itself, and what it printed. */
+    const end = (): unknown => {
+      atExit(3);
+      const did = [kill.mock.calls, said.mock.calls.flat()].map((calls) => [...calls]);
+      kill.mockClear();
+      said.mockClear();
+      return did;
+    };
+    const SIGKILLED = [[process.pid, 'SIGKILL']];
+    expect(end()).toEqual([[], []]);
+    expect(await second.acquire()).toBe(true);
+    expect(end()).toEqual([SIGKILLED, [endedHoldingLine(3)]]);
+    // At once, whatever the worker has done of the release by now.
+    second.release();
+    expect(end()).toEqual([[], []]);
+
+    // An error that a listener handles isn't what ends the process. One that nothing handles is printed before the signal.
+    expect(await first.acquire()).toBe(true);
+    const handler = (): void => undefined;
+    const others = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException').on('uncaughtException', handler);
+    try {
+      atError(new Error('handled'));
+      expect(end()).toEqual([SIGKILLED, [endedHoldingLine(3)]]);
+      process.off('uncaughtException', handler);
+      const fault = new Error('a fault in the program');
+      atError(fault);
+      expect(end()).toEqual([SIGKILLED, [fault, endedHoldingLine(3)]]);
+    } finally {
+      process.off('uncaughtException', handler);
+      for (const other of others) process.on('uncaughtException', other);
+    }
+    // A log that throws doesn't keep the signal back.
+    said.mockImplementation(() => {
+      throw new Error('no stderr');
+    });
+    expect(() => atExit(3)).toThrow('no stderr');
+    expect(kill.mock.calls).toEqual(SIGKILLED);
+
+    await first.close();
+    expect(listeners()).toBe(before + 2);
+    await second.close();
+    expect(listeners()).toBe(before);
   });
 
   it('I-worker: a busy lock waits, times out, aborts and gives back a lock taken after the abort; a contended acquisition says so; close mid-wait', async () => {

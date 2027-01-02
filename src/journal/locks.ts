@@ -10,8 +10,8 @@
  *
  * - **Exclusive** is an open `BEGIN EXCLUSIVE` transaction. **Shared** is an
  *   open read transaction that has read the lock table's row. Either ends at
- *   {@link LockProvider.release}, at {@link LockProvider.close}, or when the
- *   process exits for any reason (the kernel drops its locks).
+ *   {@link LockProvider.release}, at {@link LockProvider.close}, or with the
+ *   process, whatever ends it (the kernel drops its locks).
  * - **Try-locks only.** `busy_timeout` is 0, so a busy lock returns `false`
  *   at once and SQLite's busy handler, which sleeps on the calling thread,
  *   never runs. Waiting and retrying is the caller's (19-08's strategy, from
@@ -41,6 +41,15 @@
  * {@link JournalLocks.handBack}, once the worker's thread has exited, lets a
  * later worker take it (21A-fix1: the store the startup switch reopens).
  *
+ * **The process's end.** `process.exit()` and an uncaught error stop the worker
+ * threads first, which drops the worker's lock, and only then wait for the file
+ * operations in flight: another copy could write under a write that is still to
+ * land. So a process that holds the write lock then ends by `SIGKILL`
+ * ({@link guardExit}): the kernel keeps its files, and with them its locks,
+ * until the operation in flight is over, and one that hadn't begun never does.
+ * The locks this module holds itself, on the main thread, need none of this:
+ * `process.exit()` leaves their files open until the process is gone.
+ *
  * **Self-check** (ADR-001 §4.3): with the shared presence lock held, a child
  * process tries to take it exclusively and must be refused; otherwise the
  * filesystem doesn't honour the locks, and startup refuses (§11.1).
@@ -58,6 +67,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, linkSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { isMainThread } from 'node:worker_threads';
 import { locksDir } from './dir.js';
 
 /**
@@ -397,6 +407,60 @@ export async function openJournalLocks(journalDir: string, options: JournalLocks
       }
       if (answer !== 'blocked') throw new Error(LOCK_SELF_CHECK_REFUSAL);
     },
+  };
+}
+
+// ─── The process's end (module comment) ───────────────────────────────────────
+
+/** For each write lock whose worker thread lives: whether this process took it and hasn't released it. */
+const writeLocks = new Set<() => boolean>();
+
+/** The uncaught error that is ending the process. */
+let fatal: { readonly error: unknown } | undefined;
+
+/** Keeps an error that nothing handles: Node prints it only after the `exit` event, which a killed process doesn't reach. */
+function keepFatal(error: unknown): void {
+  if (process.listenerCount('uncaughtException') === 0 && !process.hasUncaughtExceptionCaptureCallback()) fatal = { error };
+}
+
+/**
+ * The operator line when a process ends by `SIGKILL` because it held the write lock **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function endedHoldingLine(code: number): string {
+  return (
+    `MCPack: this process was ending with exit code ${code} while it held the journal's write lock, so a write may still be in flight. ` +
+    'It ends by SIGKILL instead: no other copy can write before that write is over.'
+  );
+}
+
+/** The `exit` listener: ends the process by `SIGKILL` while it holds a write lock, else changes nothing. */
+function endHolding(code: number): void {
+  if (![...writeLocks].some((held) => held())) return;
+  try {
+    if (fatal !== undefined) console.error(fatal.error);
+    console.error(endedHoldingLine(code));
+  } finally {
+    process.kill(process.pid, 'SIGKILL');
+  }
+}
+
+/**
+ * Guards the process's end for a write lock that a worker thread holds (module comment), until the returned function is
+ * called, once that thread has exited. `held` is asked as the process exits. All the locks of a process share one `exit`
+ * listener, and none is left without a lock.
+ *
+ * Only on the main thread: in a worker, `exit` is that thread's end, and `SIGKILL` would end the whole process.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function guardExit(held: () => boolean): () => void {
+  if (!isMainThread) return () => undefined;
+  if (writeLocks.size === 0) process.on('uncaughtExceptionMonitor', keepFatal).on('exit', endHolding);
+  writeLocks.add(held);
+  return () => {
+    if (writeLocks.delete(held) && writeLocks.size === 0) process.off('uncaughtExceptionMonitor', keepFatal).off('exit', endHolding);
   };
 }
 
