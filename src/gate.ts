@@ -1749,7 +1749,7 @@ export function createGate(opts: GateOptions): Gate {
       sweepCounts.sweeps += 1;
       countSweep(report);
       check(); // The sweep counts an error and goes on.
-      const expired = report.expired + (await expirePlansAtReset(guarded, { mark, to }));
+      const expired = report.expired + (await expirePlansAtReset(guarded, contentKey(), { mark, to }));
       if (await hasSessions(store)) {
         await lowerAnswers(store, contentKey(), { mark, to }, guard);
         await lowerSessions(store, { mark, to }, guard, log);

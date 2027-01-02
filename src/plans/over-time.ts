@@ -79,8 +79,8 @@ export interface AdmissionSettings {
   readonly burst: UnusedBurstSetting;
 }
 
-/** Whether the value is a record MCPack writes, as far as {@link isSpentAdmission} reads it. Any other one stays. */
-function isAdmission(value: unknown): value is UserAdmission {
+/** Whether the value is a person's record as MCPack writes it, as far as it is read here and at a clock reset. Any other one stays. */
+export function isAdmission(value: unknown): value is UserAdmission {
   const user = value as Partial<UserAdmission> | null;
   return [user?.open, user?.holds, user?.aboveCap, user?.unused].every(Array.isArray) && typeof user?.rate?.tokens === 'number';
 }

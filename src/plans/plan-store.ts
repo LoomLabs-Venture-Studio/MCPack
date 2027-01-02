@@ -39,7 +39,7 @@ import { DEFAULT_APPROVER_RESOURCE, holdStatement, jsonDigest, statementDigestOf
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { GateMode, Principal } from '../contracts.js';
-import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
+import { DEFAULT_HASH_ALG, keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import type { SealedBlob } from '../crypto/seal.js';
 import { callerKeysOf, requestKeyOf } from '../holds/stored-keys.js';
@@ -62,6 +62,7 @@ import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, HoldEvent, Stat
 import {
   admit,
   DEFAULT_UNUSED_BURST,
+  deploymentAtReset,
   EMPTY_DEPLOYMENT,
   EMPTY_USER,
   everyLimit,
@@ -73,14 +74,16 @@ import {
   pruneUser,
   takeToken,
   USER_ADMISSION_PREFIX,
+  userAtReset,
   WATCH_DEPLOYMENT_ADMISSION_KEY,
   WATCH_USER_ADMISSION_PREFIX,
   withMergedBalance,
+  withoutMade,
 } from './admission.js';
-import type { DeploymentAdmission, UnusedBurstSetting, UserAdmission } from './admission.js';
+import type { DeploymentAdmission, ResetRange, UnusedBurstSetting, UserAdmission } from './admission.js';
 import { createAdmissionLine } from './admission-line.js';
 import type { AdmissionLine, AdmissionPlace } from './admission-line.js';
-import { createDeclared } from './over-time.js';
+import { createDeclared, isAdmission } from './over-time.js';
 import type { Declared } from './over-time.js';
 import {
   approvedResult,
@@ -465,19 +468,20 @@ export function admissionKeyOfPerson(person: KeyedDigest, prefix: string = USER_
  * gate's time drops to `to`, unless the sweep has closed it already
  * (`sweepPlans`). Every plan (not closed) whose `expiresAt` is in
  * (`to`, `mark`] gets `expiresAt: to`, so it stays expired; the gate's time
- * after the reset is never below `to`. The admission records' open-plan
- * entries and pending-hold instants in that range move to `to` too, so a
- * person's open plans and pending holds are counted as they were at the
- * mark. Each write expects the version read; one that is lost is left: only
- * another copy that performs the same reset can have changed the record, and
- * it moved the same times to the same `to`. Resolves with the plans changed.
+ * after the reset is never below `to`. What counts toward people's limits on
+ * plans and holds moves with it ({@link userAtReset},
+ * {@link deploymentAtReset}): what is open is counted as it was at the mark,
+ * and nobody waits for the real clock to get to the jump's time. Each write
+ * expects the version read; one that is lost is left: only another copy that
+ * performs the same reset can have changed the record, and it moved the same
+ * times to the same `to`. Resolves with the plans changed.
  *
  * @throws When a write ends in any other way: the plan would be usable again
  *   after the reset, so the start stops, and the next one goes on.
  *
  * @since v2.0 (Phase 19)
  */
-export async function expirePlansAtReset(store: StateStore, range: { readonly mark: number; readonly to: number }): Promise<number> {
+export async function expirePlansAtReset(store: StateStore, ring: LoadedKeyRing, range: ResetRange): Promise<number> {
   const { mark, to } = range;
   const inRange = (at: unknown): at is number => typeof at === 'number' && at > to && at <= mark;
   const writes: [string, number, unknown][] = [];
@@ -486,19 +490,23 @@ export async function expirePlansAtReset(store: StateStore, range: { readonly ma
     if (plan.status !== 'closed' && inRange(plan.expiresAt)) writes.push([key, entry.version, { ...plan, expiresAt: to }]);
   }
   const plans = writes.length;
-  // A watch copy's records too (21A-19): its open-plan entries are bounded by the same instants.
-  for (const prefix of [USER_ADMISSION_PREFIX, WATCH_USER_ADMISSION_PREFIX]) {
-    for await (const [key, entry] of store.scan(prefix)) {
-      const user = entry.value as Partial<UserAdmission>;
-      const open = Array.isArray(user.open) ? user.open : [];
-      const holds = Array.isArray(user.holds) ? user.holds : [];
-      if (!open.some((o) => inRange(o.expiresAt)) && !holds.some(inRange)) continue;
-      writes.push([
-        key,
-        entry.version,
-        { ...user, open: open.map((o) => (inRange(o.expiresAt) ? { ...o, expiresAt: to } : o)), holds: holds.map((at) => (inRange(at) ? to : at)) },
-      ]);
+  // A record under a retired content key that the key change didn't carry counts for nobody, and the journal takes no change
+  // of it, only its deletion (19-15).
+  const carried = carriedIds((await store.get(CARRIED_KEY))?.value);
+  // A watch copy's records too (21A-19), which it counts under its own keys.
+  for (const [prefix, total] of [[USER_ADMISSION_PREFIX, DEPLOYMENT_KEY], [WATCH_USER_ADMISSION_PREFIX, WATCH_DEPLOYMENT_ADMISSION_KEY]] as const) {
+    const active = `${prefix}hmac-${DEFAULT_HASH_ALG}:${ring.active.id}:`;
+    const people: UserAdmission[] = [];
+    for await (const [key, { value: user, version }] of store.scan(prefix)) {
+      if (!isAdmission(user) || !(key.startsWith(active) || carried.has(key))) continue;
+      people.push(user);
+      const moved = userAtReset(user, range);
+      // A record the journal would refuse for its size would stop this start and every later one.
+      if (moved !== user) writes.push([key, version, recordBytesOf(key, moved) > PERSISTED_LIMITS.recordBytes ? withoutMade(moved) : moved]);
     }
+    const counted = await store.get<DeploymentAdmission>(total);
+    const left = counted === undefined ? undefined : deploymentAtReset(counted.value, people, mark);
+    if (counted !== undefined && left !== counted.value) writes.push([total, counted.version, left]);
   }
   let changed = 0;
   for (const [index, [key, version, value]] of writes.entries()) {
