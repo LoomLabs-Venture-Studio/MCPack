@@ -7,6 +7,7 @@
  * its own for HTTP bodies and event streams), what the agent was told and the evidence says, and the server's own list
  * of what arrived. TLS itself, slow networks and the login test are for the transport's own tests.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { isUtf8 } from 'node:buffer';
 import { isDeepStrictEqual } from 'node:util';
 import { createServer } from 'node:tls';
@@ -275,6 +276,16 @@ async function startServer() {
 // ─── Running it ────────────────────────────────────────────────────────────────
 
 const ID = 'srv';
+/**
+ * Each tool server's backend has an `AsyncLocalStorage`, and Node 22 tells every one that was used of every new promise,
+ * for as long as the process lives. A gate has a few; hundreds of cases would make each later one slower.
+ */
+const storages = new Set<AsyncLocalStorage<unknown>>();
+const { run } = AsyncLocalStorage.prototype;
+AsyncLocalStorage.prototype.run = function (this: AsyncLocalStorage<unknown>, ...args: Parameters<typeof run>) {
+  storages.add(this);
+  return run.apply(this, args);
+} as typeof run;
 const seen: Record<string, number> = { answered: 0, 'told an error': 0, withheld: 0, 'an HTTP status': 0, unknown: 0, 'not sent': 0, 'starts refused': 0 };
 const LEAKS = /canary/;
 const failed = (tool: string, why: string): string => `Tool "${ID}.${tool}" failed: ${why}`;
@@ -369,6 +380,10 @@ export const remote = {
   summary: (): string => `remote calls: ${Object.entries(seen).map(([what, times]) => `${times} ${what}`).join(', ')}`,
   secrets: ['canary'],
   generate,
-  run: runCase,
+  run: async (script: RemoteCase): Promise<void> => {
+    await runCase(script);
+    for (const storage of storages) storage.disable();
+    storages.clear();
+  },
   close: async (): Promise<void> => (await started)?.close(),
 };
