@@ -382,6 +382,8 @@ MCPack: at shutdown, closing the journal failed (it didn't finish within the shu
 
 Until then no other copy can write, as beside [any copy that is stuck](#how-copies-share-the-journal). So end the process with `kill -9`, as a supervisor does when its stop grace runs out: `process.exit()` alone may not end it, because Node waits there for a file operation still in flight. The system frees the locks once the process is gone, which can take until the disk answers.
 
+A compaction that is running is the exception: it is waited for to its end. On a disk that doesn't answer it has none, so `destroy()` doesn't resolve then and logs nothing. End the process with `kill -9` in that case too.
+
 A process that exits right after calling `destroy()` without awaiting it cuts the later steps short. That is safe (the operating system frees the locks, and the next start repairs a torn last batch), but runs on approval cut short become dead letters, and the sink and the checkpoint store fall behind until a copy runs again.
 
 ## The gate's clock
