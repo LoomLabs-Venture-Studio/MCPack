@@ -62,6 +62,11 @@
  * `import()`, not `process.getBuiltinModule`, so the static guards' import
  * scan sees it (IE-9, W8-L3).
  *
+ * **Not in a single-file program** (SEA): `process.execPath` is then the
+ * program itself, so the self-check's child would start the program again,
+ * and that one the next. {@link openJournalLocks} refuses there before it
+ * opens or starts anything.
+ *
  * @since v2.0 (Phase 19)
  */
 import { execFile } from 'node:child_process';
@@ -181,6 +186,14 @@ export interface JournalLocksOptions {
 export const LOCK_SELF_CHECK_REFUSAL =
   "MCPack: the journal lock self-check failed: a lock this process holds didn't block another process. The journal's filesystem can't hold the journal.";
 
+/**
+ * The refusal in a single-file program (module comment).
+ *
+ * @since v2.0 (Phase 22)
+ */
+export const SINGLE_FILE_REFUSAL =
+  "MCPack: the journal can't be used in a single-file program (SEA): the lock self-check runs process.execPath as Node, and there it is the program itself, which would start again and again. Run the program with node.";
+
 /** Lock directories open in this process, by device and inode (RT-17 rule 1). */
 const openDirs = new Set<string>();
 
@@ -293,11 +306,13 @@ function lock(c: Connection, mode: LockMode): void {
 /**
  * Opens the journal's lock files under `<journalDir>/locks/`, which
  * `prepareJournalDir` made. Each file is opened on its first use. Refused
- * when this process already has them open (RT-17 rule 1).
+ * in a single-file program, and when this process already has them open
+ * (RT-17 rule 1).
  *
  * @since v2.0 (Phase 19)
  */
 export async function openJournalLocks(journalDir: string, options: JournalLocksOptions = {}): Promise<JournalLocks> {
+  if (isSea()) throw new Error(SINGLE_FILE_REFUSAL);
   const { DatabaseSync } = await import('node:sqlite');
   const dir = locksDir(journalDir);
   // From here to the registration nothing awaits, so two concurrent opens can't both pass.
@@ -429,12 +444,9 @@ function keepFatal(error: unknown): void {
 /** The first process of a container (PID 1): Linux delivers no signal that such a process sends itself, `SIGKILL` included. */
 const isFirst = (): boolean => process.platform === 'linux' && process.pid === 1;
 
-/**
- * Node's `process.execve`, from 22.15 on; `args` begins with the program's own name. Not in a single-file program (SEA):
- * there `process.execPath` is the program itself, which would start again.
- */
+/** Node's `process.execve`, from 22.15 on; `args` begins with the program's own name. */
 const execveOf = (): ((file: string, args: readonly string[], env: Readonly<Record<string, string>>) => void) | undefined =>
-  isSea() ? undefined : (process as { execve?: (file: string, args: readonly string[], env: Readonly<Record<string, string>>) => void }).execve;
+  (process as { execve?: (file: string, args: readonly string[], env: Readonly<Record<string, string>>) => void }).execve;
 
 /**
  * The operator line when a process that holds the write lock ends **[DOCUMENTED]**: by `SIGKILL`, or, as the first process
@@ -450,17 +462,16 @@ export function endedHoldingLine(code: number, first = isFirst()): string {
 }
 
 /**
- * The operator line at the start of a gate that is the first process of a container on a Node without `execve`, or as a
- * single-file program, where nothing keeps the write lock to the end of a write **[DOCUMENTED]**; undefined for every other gate.
+ * The operator line at the start of a gate that is the first process of a container on a Node without `execve`, where nothing
+ * keeps the write lock to the end of a write **[DOCUMENTED]**; undefined for every other gate.
  *
  * @since v2.0 (Phase 22)
  */
 export function firstProcessWarning(): string | undefined {
   if (!isFirst() || execveOf() !== undefined) return undefined;
-  const [what, otherWay] = isSea() ? ['as a single-file program', ''] : [`on Node ${process.version}`, ', or use Node 22.15 or later'];
   return (
-    `MCPack: warning: the gate is the first process of its container (PID 1), and ${what} MCPack can't keep the journal's write lock ` +
-    `to the end of a write if the program exits during it. Start the container with an init (docker run --init)${otherWay}.`
+    `MCPack: warning: the gate is the first process of its container (PID 1), and on Node ${process.version} MCPack can't keep the journal's write lock ` +
+    'to the end of a write if the program exits during it. Start the container with an init (docker run --init), or use Node 22.15 or later.'
   );
 }
 
