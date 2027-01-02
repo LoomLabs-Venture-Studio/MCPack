@@ -15,6 +15,7 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 - **The goal text of a plan is never trusted.** It is the agent's own words. MCPack's rules don't read it, and an approver sees it [labelled as the agent's](approvals.md). A risk engine of your own receives it in `evaluatePlan`: don't decide on it there.
 - **No answer names a cap, but a caller can learn it.** Whether a plan is approved by rule or held for a person says which side of a cap the request was on. Three above-cap requests a day (the default) can still narrow a secret cap: requests within the caps don't count towards the three, so a caller that searches upward can narrow a cap within minutes to about an hour (the design's estimate). After the third, a further above-cap request is refused, nothing is held and the alert `plan.above_cap_limit` is raised; don't count on that to keep a cap unknown. Every attempt is in the [evidence](evidence.md). A limit can also be found by using it up.
 - **What you can do about it.** Set caps you could live with being known. Watch the alert `plan.unused_burst` and `metrics().plans.unusedBursts`: they are raised when a person has let 10 plans approved by rule expire unused within an hour (noticed at their next `declare_intent`). It refuses nothing, a plan that was used doesn't count, and the numbers can't be configured.
+- **Rules on a session go by what was reached.** Copied data isn't recognised ([sessions](sessions.md#limits)).
 - **MCPack can't see every change of account** behind a stdio upstream or an own tool: one named in a file the server reads itself, or chosen by the working directory when `cwd` isn't given, ends no waiting approval ([what ends them](proxy.md#when-the-tool-server-or-its-credential-changes)). <!-- changelog: MCPack can't see every change of account -->
 - **A dead letter run again can apply the call twice.** MCPack sends the same idempotency key. A tool server that ignores the idempotency key can apply the call twice ([dead letters](approvals.md#dead-letters-and-the-override-role)).
 - **MCPack sends each call once.** A retry inside the tool server's own infrastructure is out of MCPack's reach ([the connection](proxy.md#the-entry)).
@@ -34,6 +35,7 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 
 - **Microsoft Entra ID v2.0 tokens are refused,** because their audience is not a URL. See the `@llvs/mcpack-oidc` README. <!-- changelog: Microsoft Entra ID v2.0 tokens are refused, -->
 - **JSON-RPC batches are refused** on both transports. <!-- changelog: JSON-RPC batches are refused -->
+- **Over HTTP a token is read only from `Authorization: Bearer`,** no other header ([agents with their own identity](agent-identity.md)).
 - **stdio serves only the static principal.** A custom `identity.resolver` is used for HTTP only. <!-- changelog: stdio serves only the static principal. -->
 - **A person who signs in at two issuers counts as two** ([approvals](approvals.md), [agents with their own identity](agent-identity.md)).
 - **A person can approve their own agent's hold** in one setup: the agent's issuer names them in `actor_sub` or a resolver, and they approve with a token from a login issuer ([agents with their own identity](agent-identity.md)).
@@ -46,6 +48,7 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 
 ## Wrap and proxy mode
 
+- **One tool server that can't be used stops the gate from starting** ([several tool servers](proxy.md#several-tool-servers-and-your-own-tools)).
 - **Tools registered after wrapping are refused** with `Unknown tool`, even for `'*'`: the tool list is a startup snapshot. <!-- changelog: Tools registered after wrapping are refused -->
 - **Only tools are served.** A wrapped server's or upstream's resources, prompts, instructions, log notifications and requests to the client are not passed on. <!-- changelog: Wrap mode serves only tools. -->
 - **Progress can be lost** when it is written in the same read as the result, on SDK client 2.4.0 and 2.5.0. Use 2.6.0 or later. <!-- changelog: Progress written in the same read as the result can be lost (wrap and proxy mode). -->
@@ -56,6 +59,8 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 
 ## Calls, plans, holds and approvals
 
+- **A changed rulebook, so also an added server, blocks everything that waits under the old one** ([what ends waiting approvals](proxy.md#what-ends-waiting-approvals-and-plans), [when the rulebook changes](approvals.md#when-the-rulebook-changes)).
+- **MCPack ships no approval screen.** It ships the [pieces a screen is built on](approvals.md).
 - **Argument order depends on the tool.** A tool with a rulebook entry receives its arguments with keys sorted. Don't depend on key order. <!-- changelog: Argument order depends on the tool. -->
 - **A tool name over 128 bytes** (build and wrap mode) can make a tool with a rulebook entry refuse calls with many targets. <!-- changelog: Tool names over 128 bytes. -->
 - **A held call has a size limit.** Its arguments can be up to 8 KiB for an ordinary principal; a principal of more than 2,048 bytes of JSON is refused, whatever the arguments ([contracts](contracts.md#2-identity)). <!-- changelog: A held call has a size limit. -->
@@ -75,7 +80,7 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 - **A second busy copy adds to the tail latency** ([what it costs](journal.md#what-a-second-busy-copy-costs)). <!-- changelog: A second busy copy adds to the tail. -->
 - **A compaction holds the write lock** for a time that grows with the live state; near 186 MiB of small window records on a fast desktop it passes the 2 s default wait. <!-- changelog: A compaction holds the write lock for a time that grows with the live state: -->
 - **Low disk space skips compaction,** with a warning. With under 64 MiB free, gated calls are refused ([evidence](evidence.md#the-buffer-and-when-evidence-cant-be-written-d9)). <!-- changelog: Low disk space skips compaction, -->
-- **`journal.kept` is kept past its deadline** while its evidence isn't sent, and no compaction runs meanwhile. Evidence is never dropped unsent. <!-- changelog: Evidence before deadlines. -->
+- **`journal.kept` is kept past its deadline** while its evidence isn't sent, and no compaction runs meanwhile. A deadline never removes evidence that wasn't sent. <!-- changelog: Evidence before deadlines. -->
 - **A clock that jumps ahead** makes plans and holds created during the jump expire later, and the gate's clock reset can't bring back a window the jump ended ([recovering](journal.md#recovering-from-a-clock-jump)). An operator can't close an approved plan. <!-- changelog: A clock reset leaves plans and holds made during the jump with their later expiry, -->
 - **A heartbeat file a copy can't write** stops that copy taking over that duty until it can. <!-- changelog: A heartbeat file a copy can't write -->
 - **A copy resumed after a pause** acts as a duty's holder until its next retry (at most 5 s). Its journal writes are refused meanwhile. <!-- changelog: A copy resumed after a pause -->
@@ -113,4 +118,8 @@ These are the recorded runs with real clients, against MCPack 2.0 development bu
 | MCP TypeScript SDK 1.x clients (1.0.0 and latest 1.x) | CI | The test suite | Every pull request | Passing is required |
 | Any other client or version | | | | Not tested |
 
-Not tested with a real client: the [`_meta` rules and the rules across agents](live-test.md) (the runbook is written, not run), and enforce mode on a real macOS or WSL machine ([the run](enforce-live-run.md)). [A run with Stripe's and Linear's hosted servers](gateway-live-run.md) (2027-01-01) tested the gate's side with a scripted client in a Linux container.
+Not tested with a real client: the [`_meta` rules and the rules across agents](live-test.md) (the runbook is written, not run).
+
+[A run with Stripe's and Linear's hosted servers](gateway-live-run.md) (2027-01-01) tested the gate's side with a scripted client in a Linux container.
+
+**What has run enforce mode** (it doesn't start on macOS): CI on Linux, the containers of [`test/harness/hosts`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/test/harness/hosts/run.ts), and the container of the run above. No one has recorded a run on a real production host, or on [WSL](enforce-live-run.md).

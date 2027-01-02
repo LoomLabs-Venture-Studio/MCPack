@@ -109,6 +109,7 @@ A deployment with a journal may run as several copies on one machine: Claude Des
 Every request needs `Authorization: Bearer <token>`. Cookies are never read.
 
 - **Verified approvers.** The token is checked by `identity.verifier` for the approver API's own audience, `identity.resources.approver`. A token must carry exactly that one audience: an agent's token for the MCP endpoint is refused here (401), and an approver's token is refused at the MCP endpoint. `roleMapping` turns the approver's principal into a role.
+- **A person who signs in at two issuers counts as two.** Self-approval and per-person limits go by issuer and person together.
 - **Rule AR** decides which holds an approver sees and may decide: the hold's tenant must be the approver's; the approver's role must be the hold's `approverRole`, one of its `alsoApprovedBy` roles, or, for a plan hold, one of its `approverRoles` (each of which must approve). Nobody approves their own call (`self_approval`). For agents that sign in as themselves, see [agents with their own identity](agent-identity.md).
 - **The developer approver**, for local development only (below).
 
