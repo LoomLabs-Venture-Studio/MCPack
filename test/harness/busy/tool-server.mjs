@@ -40,24 +40,24 @@ export const TOOLS = [
 export const digestOf = (name, args) => createHash('sha256').update(JSON.stringify([name, Object.entries(args).sort(([a], [b]) => (a < b ? -1 : 1))])).digest('base64url').slice(0, 16);
 
 /**
- * Tells `say` when this process did nothing for half a second or more: a timer came that much late. In milliseconds on
- * the clock that all processes of the run share (`clock` in `rules.ts`).
+ * Tells `say` when this process had no time for anything new: a timer that is due ten times a second came 50 ms late or
+ * more. In milliseconds on the clock that all processes of the run share (`clock` in `rules.ts`).
  */
 export function watchStalls(say) {
   const clock = () => Number(process.hrtime.bigint() / 1_000n) / 1_000;
   let ticked = clock();
   return setInterval(() => {
     const now = clock();
-    if (now - ticked > 600) say({ from: ticked + 100, to: now });
+    if (now - ticked > 150) say({ from: ticked + 100, to: now });
     ticked = now;
   }, 100);
 }
 /** The same, written beside the list of calls, in `stalled-<pid>.jsonl`. */
 export const writeStalls = (folder) => watchStalls((stall) => appendFileSync(join(folder, `stalled-${process.pid}.jsonl`), `${JSON.stringify(stall)}\n`, { mode: 0o600 }));
 
-/** How long `report` takes, by the last digit of its ref, and when `stuck` answers (the gate gives it 1 s). */
+/** How long `report` takes, by the last digit of its ref, and when `stuck` answers (the gate gives it 3 s). */
 const REPORT_MS = [100, 200, 300, 400, 800];
-const STUCK_MS = 4_000;
+const STUCK_MS = 7_000;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 /**

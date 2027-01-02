@@ -7,7 +7,7 @@
  */
 import { SdkErrorCode } from '@modelcontextprotocol/client';
 import type { ApproverClient } from '../../../src/approver/client.js';
-import { ANSWER_GRACE_MS, DURABLE_WAIT_MS, PLAN_MEASURE, clock, limitOf, named } from './rules.js';
+import { ANSWER_GRACE_MS, PLAN_MEASURE, clock, limitOf, named } from './rules.js';
 import { digestOf } from './tool-server.mjs';
 
 export type Caller = (name: string, args: Readonly<Record<string, unknown>>, timeoutMs: number) => Promise<{ readonly text: string; readonly isError: boolean }>;
@@ -305,8 +305,8 @@ export class Load {
     return text;
   }
 
+  /** Asks until the call has its end. One that has none when the load is over and the gate had its time is left `held`. */
   async #checkBack(call: Call): Promise<void> {
-    const until = performance.now() + limitOf('refund') + 2 * POLL_MS + 10 * DURABLE_WAIT_MS;
     const held = call.ms;
     for (let told: Told = call.told; (told === 'held' || told === 'unavailable') && !this.#ended; told = call.told) {
       await sleep(CHECK_BACK_MS);
@@ -316,7 +316,7 @@ export class Load {
       call.decision = decision;
       // A check-back that is refused says nothing about the held call: it is made again.
       if (read(answer, true, call.ref) === 'refused') call.told = 'held';
-      if (call.late || (performance.now() > until && call.told === 'held')) break;
+      if (call.late) break;
     }
     if (call.decidedAt !== undefined) call.endedMs = clock() - call.decidedAt;
     call.ms = held;

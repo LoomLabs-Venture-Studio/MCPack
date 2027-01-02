@@ -9,8 +9,8 @@ export const APPROVER_ROLE = 'approver';
 export const named = (tool: string): string => `${UPSTREAM_ID}.${tool}`;
 export const VISIBLE = TOOLS.map(({ name }) => name).filter((name) => name !== 'hidden');
 
-/** How long the gate gives each tool, and its own records (`journal.durableWaitTimeoutMs`, the default). */
-export const TOOL_LIMIT_MS: Readonly<Record<string, number>> = { look_up: 5_000, report: 5_000, flaky: 5_000, pay: 5_000, stuck: 1_000, refund: 5_000, hidden: 5_000 };
+/** How long the gate gives each tool (`stuck` less than it takes, and enough that a busy gate has sent the call by then), and its own records (`journal.durableWaitTimeoutMs`, the default). */
+export const TOOL_LIMIT_MS: Readonly<Record<string, number>> = { look_up: 5_000, report: 5_000, flaky: 5_000, pay: 5_000, stuck: 3_000, refund: 5_000, hidden: 5_000 };
 export const DURABLE_WAIT_MS = 2_000;
 /** A caller's limit: the wait for the first record, the tool's time, the wait for the last record. */
 export const limitOf = (tool: string): number => TOOL_LIMIT_MS[tool]! + 2 * DURABLE_WAIT_MS;

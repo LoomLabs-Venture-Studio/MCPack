@@ -9,6 +9,11 @@
  */
 import { copyFileSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { RUN_FAILED_TEXT } from '../../../src/approvals/run.js';
+import { NOT_SENT_WORDS, STOPPED_RUN_TEXT, stoppedText } from '../../../src/backend.js';
+import { HOLD_TEXTS, holdStatusResult } from '../../../src/holds/check-back.js';
+import { clockUnavailable, genericRefusal, planRequired, unavailable } from '../../../src/pipeline/refusals.js';
+import { QUOTA_TEXTS } from '../../../src/pipeline/reserve.js';
 import { keepOrRemove, runBusy, verdictLines } from './busy.js';
 import type { BusyOptions, BusyResult, Planted, Read } from './busy.js';
 import type { WireFault } from './deployment.js';
@@ -16,7 +21,8 @@ import { FAULTS } from './judge.js';
 import type { Arrival, FaultName, Recorded } from './judge.js';
 import { httpsLink } from './link-https.js';
 import { stdioLink } from './link-stdio.js';
-import type { Call } from './load.js';
+import { read } from './load.js';
+import type { Call, Told } from './load.js';
 import { digestOf } from './tool-server.mjs';
 
 interface Case {
@@ -196,6 +202,17 @@ const SPOILED: readonly (Pick<Case, 'what' | 'may'> & { readonly how: (lines: st
   { what: "the sink's last record is gone", may: 'no final record', how: (lines) => lines.slice(0, -1) },
 ];
 
+// ── MCPack's own answers ──
+
+const first = (result: { readonly content: readonly unknown[] }): string => (result.content[0] as { text: string }).text;
+/** What MCPack may answer, from its own source, and how the load must read it: one it doesn't know would count as a fault. */
+const ANSWERS: readonly (readonly [string, Told])[] = [
+  [first(genericRefusal('dec_x')), 'refused'], [first(planRequired('dec_x')), 'refused'], [first(clockUnavailable('dec_x')), 'refused'], [first(unavailable('dec_x')), 'unavailable'],
+  [QUOTA_TEXTS.uncertain, 'unknown'], [QUOTA_TEXTS.failed, 'failed'], [RUN_FAILED_TEXT, 'failed'], [QUOTA_TEXTS.notKept, 'withheld'], [QUOTA_TEXTS.withheld, 'withheld'], [QUOTA_TEXTS.withheldNoEffects, 'withheld'],
+  ...Object.values(NOT_SENT_WORDS).map((words) => [`Not run: ${words}. Nothing was sent.`, 'not run'] as const), [stoppedText('busy.pay'), 'not run'], [STOPPED_RUN_TEXT, 'not run'],
+  ...(['completed', 'failed', 'uncertain', 'denied', 'expired', 'refused', 'closed'] as const).map((status) => [first(holdStatusResult(status, 'hold_x', 'dec_x', HOLD_TEXTS.uncertain)), ({ completed: 'withheld', uncertain: 'unknown', denied: 'denied', expired: 'expired' } as Partial<Record<string, Told>>)[status] ?? 'not run'] as const),
+];
+
 // ── The self-test ──
 
 const say = (line: string): void => console.log(line);
@@ -222,6 +239,12 @@ function check(result: BusyResult, { what, finds, may, misses }: Case): boolean 
 }
 
 const start = performance.now();
+for (const [text, told] of wanted('answers') ? ANSWERS : []) {
+  if (read(text, true, 'c0') === told) continue;
+  say(`FAIL  answers: "${text}" is read as ${read(text, true, 'c0')}, not as ${told}`);
+  failures += 1;
+}
+if (wanted('answers')) say(`${failures === 0 ? 'PASS' : 'FAIL'}  ${ANSWERS.length} answers of MCPack are read as what they say`);
 const clean: Case = { what: 'nothing planted', finds: {} };
 if (wanted(clean.what)) {
   const result = await runBusy({ ...usual, ...FILLING, compactions: 1 });

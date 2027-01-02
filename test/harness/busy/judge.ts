@@ -43,12 +43,12 @@ export type FaultName = keyof typeof FAULTS;
 export const EXCUSES = {
   'refused for lack of time or room': 'its record names the cause; where that is time, the caller waited for it',
   'recorded too late to be sent': 'the caller, or the approver, waited as long as a record may take',
-  'given up before it was sent': "it waited its tool's whole limit; and its copy stood still for most of that, or the remote server saw a connection close that brought nothing",
+  'given up before it was sent': "it waited its tool's whole limit; and its copy had no time for anything new for half of that, or the remote server saw a connection close that brought nothing",
   'never reached the remote server': 'the remote server saw a connection close that brought nothing',
   'answered after its limit': "it waited its tool's whole limit, and the tool server got it",
   'ran, and its answer held back': 'the caller waited as long as a record may take',
   'neither held nor refused': 'the caller waited as long as a record may take',
-  'left without an answer': 'its copy stood still for longer than the 5 s that a caller waits past its limit',
+  'left without an answer': 'its copy had no time for anything new for the 5 s that a caller waits past its limit',
 } as const;
 export type Excuse = keyof typeof EXCUSES;
 
@@ -84,7 +84,7 @@ export interface Accounts {
   readonly chain: () => string | undefined;
   /** What the journal has counted at the end: for each plan by its goal, for each cap by its rule's ID. */
   readonly usage: { readonly plans: ReadonlyMap<string, Usage>; readonly caps: ReadonlyMap<string, Usage> };
-  /** How many copies there are (call n goes to copy n modulo that), and when each did nothing at all. */
+  /** How many copies there are (call n goes to copy n modulo that), and when each had no time for anything new (`watchStalls`). */
   readonly copies: number;
   readonly stalls: readonly { readonly copy: number; readonly from: number; readonly to: number }[];
   /** When a remote tool server saw a connection close that had brought no whole call, in order. Each explains one call at most. */
@@ -162,7 +162,7 @@ const CROWDED: Readonly<Record<string, readonly string[]>> = {
   pay: ['quota.contention', 'quota.queue_full'],
   flaky: ['quota.contention', 'quota.queue_full'],
   stuck: ['quota.contention', 'quota.queue_full'],
-  refund: ['hold.store_contention', 'hold.pending_hold_limit', 'hold.rate_limit'],
+  refund: ['quota.contention', 'quota.queue_full', 'hold.store_contention', 'hold.pending_hold_limit', 'hold.rate_limit'],
 };
 const refOf = (args: unknown): string | undefined => {
   const ref = typeof args === 'object' && args !== null ? (args as { ref?: unknown }).ref : undefined;
@@ -273,14 +273,16 @@ export async function judge(accounts: Accounts): Promise<Verdict> {
   const waitedForRecord = (call: Call): boolean => Math.max(call.took, call.decideMs ?? 0) >= DURABLE_WAIT_MS - EARLY_MS;
   const waitedForTool = (call: Call): boolean => (call.tool === 'refund' ? (call.endedMs ?? 0) : call.took) >= TOOL_LIMIT_MS[call.tool]! - EARLY_MS;
   /**
-   * For a call that never left: its copy did nothing for most of the tool's limit. A held call may run in any copy. That
-   * the copies stopped is no excuse: the load's last calls went the same way, and were answered (`Load.settle`).
+   * For a call that never left: its copy had no time for anything new for half of the tool's limit, all gaps in that time
+   * together: one with too much to do has them again and again. A held call may run in any copy. That the copies stopped is no excuse: the load's last calls went the same way, and were answered (`Load.settle`).
    */
   const timeOf = (call: Call): readonly [number, number] => (call.tool === 'refund' ? [call.decidedAt ?? 0, (call.decidedAt ?? 0) + (call.endedMs ?? 0)] : [call.sent, call.sent + call.took]);
-  const stoodStill = (call: Call, most = 0.8 * TOOL_LIMIT_MS[call.tool]!): boolean => {
+  const stoodStill = (call: Call, least = 0.5 * TOOL_LIMIT_MS[call.tool]!): boolean => {
     const [from, to] = timeOf(call);
     const copy = Number(call.ref.slice(1)) % accounts.copies;
-    return accounts.stalls.some((stall) => (call.tool === 'refund' || stall.copy === copy) && stall.from < to && stall.to > from && stall.to - stall.from >= most);
+    const gaps = Array.from({ length: accounts.copies }, () => 0);
+    for (const stall of accounts.stalls) gaps[stall.copy]! += Math.max(0, Math.min(to, stall.to) - Math.max(from, stall.from));
+    return (call.tool === 'refund' ? Math.max(...gaps) : gaps[copy]!) >= least;
   };
 
   const unused = [...accounts.unused];

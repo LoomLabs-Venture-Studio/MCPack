@@ -38,7 +38,7 @@ export type CopyMessage =
   | { readonly kind: 'ready' }
   /** `unsent`: records of evidence that the sink hasn't acknowledged. `live`: memory in use after a collection, when asked for. */
   | { readonly kind: 'sample'; readonly rss: number; readonly compactions: number; readonly unsent: number; readonly live?: number }
-  /** For this long, on `clock`, the copy did nothing. */
+  /** For this long, on `clock`, the copy had no time for anything new. */
   | { readonly kind: 'stall'; readonly from: number; readonly to: number };
 /** One look at a copy: when, and its memory. */
 export interface MemorySample {

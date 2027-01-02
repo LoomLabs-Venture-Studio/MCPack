@@ -24,7 +24,7 @@ const MiB = 1024 * 1024;
  * What a copy may use more at the end than before the first call, each time after a collection: so memory that is kept
  * shows whenever it was taken, in the warm-up too.
  */
-const LIVE_BOUND = 192 * MiB;
+const LIVE_BOUND = 128 * MiB;
 /** The plan's bound on a copy's growth after the warm-up, as the system sees it. Judged where the warm-up had its two minutes: before that a healthy process still grows. */
 const MEMORY_BOUND = 256 * MiB;
 const WARM_UP_S = 120;
@@ -35,10 +35,17 @@ export const BYTES_A_CALL = 3_000;
  * (docs/journal.md, "Compaction"), which takes longer the more is written. What it may not do is stay away.
  */
 const COMPACTION_LATE_MS = 60_000;
+/**
+ * What the journal still needs at the end, at most: 2 MiB for itself, and what MCPack keeps for a day or longer, which is
+ * each held call and plan and each call whose outcome nobody knows. Everything else goes at a compaction.
+ */
+const liveState = (calls: readonly Call[], plans: number): number =>
+  2 * MiB + 8 * 1024 * (calls.filter(({ tool }) => tool === 'refund').length + plans) + 2 * 1024 * calls.filter((call) => call.told === 'unknown' || noTimeFor(call)).length;
 /** How long the sink gets, after the last call, for what it doesn't have yet. */
 const SINK_MS = 60_000;
-/** A rate is sent in full, or the run says nothing about it: a test this late, or a copy or a tool server this still, had too little of the machine. */
+/** A rate is sent in full, or the run says nothing about it: a test this late, or a copy or a tool server this still, had too little of the machine. So had a copy with no time for anything new for this share of the run. */
 const STARVED_MS = 1_000;
+const STARVED_SHARE = 0.05;
 
 /** What the self-test changes (`plant.ts`): `plant` goes to the tool server and the copies, the rest is done here. */
 export interface Planted {
@@ -260,7 +267,8 @@ async function judgeRun(root: string, was: Run, allCalls: readonly Call[], chang
   }
   const { load } = run;
   const still = { copy: most(run.stalls.map(({ from, to }) => to - from)), tool: most(readStalls(folders.arrived)) };
-  const starved = Math.max(run.behindMs, still.copy, still.tool) >= STARVED_MS;
+  const share = most(Array.from({ length: run.copies }, (_, copy) => run.stalls.reduce((sum, { copy: of, from, to }) => sum + (of === copy ? to - from : 0), 0))) / (run.stopped - run.started);
+  const starved = Math.max(run.behindMs, still.copy, still.tool) >= STARVED_MS || share >= STARVED_SHARE;
   /** What lack of time or room may excuse: nearly nothing, unless the machine had too little for the test. */
   const excused = load === undefined ? 1 : starved ? 0.5 : 0.01;
 
@@ -274,11 +282,12 @@ async function judgeRun(root: string, was: Run, allCalls: readonly Call[], chang
   const [live, rss] = [most(grown.map((one) => one.live)), most(grown.map((one) => one.rss))];
   const warmed = load !== undefined && load.seconds >= 2 * WARM_UP_S;
   const journal = journalOf(run.journal);
+  const explained = Math.max(SIZE_TRIGGER.atBytes, SIZE_TRIGGER.snapshotFactor * liveState(calls, run.plans.length));
   const verdict = await judge({
     calls, plans: run.plans, arrivals, records, usage: left.usage, copies: run.copies, stalls: run.stalls, unused: readUnused(folders.arrived), excused,
     chain: () => (left.damage === undefined ? evidence.chain() : `the journal is damaged: ${left.damage}`),
     memory: load !== undefined && live > LIVE_BOUND ? `${mib(live)} more in use at the end than at the start` : warmed && rss > MEMORY_BOUND ? `${mib(rss)} more than after the warm-up` : undefined,
-    journal: load === undefined ? undefined : journal.lateMs > COMPACTION_LATE_MS ? `a due compaction had not run after ${ms(journal.lateMs)}` : undefined,
+    journal: load === undefined ? undefined : journal.lateMs > COMPACTION_LATE_MS ? `a due compaction had not run after ${ms(journal.lateMs)}` : journal.end > explained ? `the journal ended at ${mib(journal.end)}, and what it keeps explains ${mib(explained)}` : undefined,
   });
 
   // ── What a person reads ──
@@ -306,7 +315,7 @@ async function judgeRun(root: string, was: Run, allCalls: readonly Call[], chang
     ...(run.remote ? [row('answers lost', `${dropped.payments} of payments, ${dropped.others} of other calls`)] : []),
     row('excused', `${[...verdict.excuses.values()].reduce((sum, n) => sum + n, 0)} calls (bound ${(100 * excused).toFixed(0)} in a hundred)`),
     ...[...verdict.excuses].map(([name, n]) => row(`  ${name}`, String(n).padStart(8))),
-    ...(starved ? [row('the machine', `had too little for this rate: the test was up to ${ms(run.behindMs)} late in sending, a copy stood still for up to ${ms(still.copy)}, a tool server for up to ${ms(still.tool)}`)] : []),
+    row('the machine', `${starved ? 'had too little for this rate' : 'had enough'}: a copy had no time for anything new for ${(100 * share).toFixed(1)} in a hundred of the run, and for up to ${ms(still.copy)}; a tool server for up to ${ms(still.tool)}; the test was up to ${ms(run.behindMs)} late in sending`),
   ];
 
   // ── What it has to have met ──

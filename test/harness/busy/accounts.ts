@@ -22,7 +22,7 @@ export function* readArrivals(folder: string): Generator<Arrival> {
 export const readUnused = (folder: string): number[] =>
   readdirSync(folder).filter((file) => file.startsWith('unused-')).flatMap((name) => linesOf(join(folder, name)).map((line) => (JSON.parse(line) as { at: number }).at)).sort((a, b) => a - b);
 
-/** How long a tool server did nothing at all, each time. */
+/** How long a tool server had no time for anything new, each time (`watchStalls`). */
 export const readStalls = (folder: string): number[] =>
   readdirSync(folder).filter((file) => file.startsWith('stalled-')).flatMap((name) => linesOf(join(folder, name)).map((line) => JSON.parse(line) as { from: number; to: number }).map(({ from, to }) => to - from));
 
