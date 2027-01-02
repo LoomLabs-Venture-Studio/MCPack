@@ -21,6 +21,9 @@
  * | `uncertain`, `not_done`, `denied`, `expired`, `closed` | `HoldStatusResult` with its fixed text (an `expired` hold a changed tool server ended has its own) |
  * | `refused` | the plan hint for its reason; the generic refusal for `tool_not_available`, `request_unreadable`, `caller_inactive`, and for a run a secret limit refused (D-18-41); the fixed "rules changed" and "tool server changed" texts; a `policy_changed` hold that had no plan has the `expired` hold's text |
  *
+ * A stored result that doesn't open (its request key isn't loaded any more,
+ * or it is damaged) is answered as one that is no longer kept.
+ *
  * Past its tombstone's end the hold ID is unknown.
  *
  * **Only what is on disk is told** (Phase 22). A decision, a refusal, an
@@ -48,6 +51,7 @@
  */
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import type { Principal } from '../contracts.js';
+import { SealOpenError } from '../crypto/seal.js';
 import { filterResultMeta } from '../meta/result.js';
 import { genericRefusal, PLAN_HINT_TEXTS } from '../pipeline/refusals.js';
 import { pseudonymsOf } from '../plans/plan-store.js';
@@ -178,7 +182,13 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
     const resultOf = async (read: ReadHold): Promise<CallToolResult | undefined> => {
       const { record } = read;
       if ((record.status !== 'completed' && record.status !== 'failed') || (record.resultUntil !== undefined && now >= record.resultUntil)) return undefined;
-      const stored = await holds.readResult(id, read);
+      let stored: CallToolResult | undefined;
+      try {
+        stored = await holds.readResult(id, read);
+      } catch (error) {
+        if (!(error instanceof SealOpenError)) throw error;
+        return undefined;
+      }
       // Filtered at delivery (21A-24a; contracts draft 3.7): a result sealed before Phase 21 was stored as the tool
       // answered it.
       return stored === undefined ? undefined : confirmed(filterResultMeta(stored), read, running(record), true);
