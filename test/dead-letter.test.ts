@@ -315,6 +315,7 @@ function fixture(input: FixtureInput = {}) {
   const seen = new Set<string>();
   const f = {
     gate,
+    options,
     shared,
     memory,
     content,
@@ -449,6 +450,31 @@ async function rolling(f: Fixture): Promise<Map<number, number>> {
   }
   return out;
 }
+
+describe('run again when the tool is gone', () => {
+  it('a dead letter of a tool that is gone, under role \'*\', is refused as tool_not_available: nothing runs and it stays uncertain', async () => {
+    const f = fixture();
+    const { holdId } = await f.deadLetter();
+    const runs = f.calls.length;
+
+    // A gate over the same store that no longer serves the tool. The rulebook and its hash are kept, so
+    // that the tool check is what is reached.
+    const names = NAMES.filter((name) => name !== 'issue_refund');
+    const roles = snapshotRoleConfig({ ...ROLES, agent: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
+    const restarted = createGate({ ...f.options, roles, toolNames: new Set(names) });
+    gates.push(restarted);
+    const record = (await f.memory.get<CallHoldRecord>(holdKeyOf(f.content, holdId)))!.value;
+    const reply = await restarted.approvals.act(OPERATOR, holdId, {
+      action: 'redispatch',
+      executionId: record.executions.at(-1)!.id,
+      statementDigest: record.statementDigest,
+    });
+    expect(reply).toEqual({ ok: true, status: 'uncertain', refusal: 'tool_not_available' });
+    await restarted.runsIdle();
+    expect(f.calls).toHaveLength(runs);
+    expect((await f.memory.get<CallHoldRecord>(holdKeyOf(f.content, holdId)))!.value.executions).toHaveLength(1);
+  });
+});
 
 // ─── The view ───
 

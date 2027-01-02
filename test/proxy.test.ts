@@ -818,7 +818,7 @@ describe('startup failures stop the upstream and echo nothing it was started wit
       'enforce mode with a rulebook and no journal (D-18-07; 19-07)',
       'normal',
       { roles: ROLES, defaultRole: 'agent', rulebook: RULEBOOK, keys: keys() },
-      'MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.',
+      'MCPack: config.journal.dir is required when a rulebook or a risk engine is configured, in watch and enforce mode: quotas, holds and evidence are kept on disk.',
     ],
   ])('a refusal after the upstream started (%s) stops it before the promise rejects', async (_label, mode, extra, message) => {
     const up = upstream({ mode });

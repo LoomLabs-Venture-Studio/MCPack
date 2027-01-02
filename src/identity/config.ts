@@ -454,7 +454,7 @@ function snapshotTenant(value: unknown, field: string, q: string): TenantMode {
 function snapshotPerson(value: unknown, field: string, q: string): PersonSource {
   const missing = new Error(
     `MCPack: issuer ${q} has no person source (${field}). Set it to { claim: "<stable person claim>" }, ` +
-      'for example "oid", or to { resolver, version }; enforce mode refuses a trusted issuer without one.',
+      'for example "oid", or to { resolver, version }; a trusted issuer without one is refused in watch and enforce mode.',
   );
   if (value === undefined) throw missing;
   if (!isObject(value)) {
