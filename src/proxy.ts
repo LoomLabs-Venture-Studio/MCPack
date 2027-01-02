@@ -466,6 +466,7 @@ export async function createProxyBackend(
     cwd: Object.hasOwn(upstream, 'cwd') ? upstream.cwd : undefined,
     ...opts.transport,
     onGone: monitor.onGone,
+    ...(opts.log === undefined ? {} : { log: opts.log }),
   });
   // The client's default, said here because "never sent" rests on it: it sends each call once. In 2026-07-28 mode it sends
   // a call again after `input_required`, and a refusal of that second write would hide that the first one arrived.
@@ -561,7 +562,9 @@ export async function createProxyBackend(
  *
  * Any refusal after the upstream started stops it before the promise
  * rejects. `handle.destroy()` stops it too: its stdin is closed, then
- * `SIGTERM` after 2 s, then `SIGKILL` after 2 s more.
+ * `SIGTERM` after 2 s, then `SIGKILL` after 2 s more. A server that has not
+ * exited 2 s after that (one MCPack may not signal) is left running, with a
+ * line that names its process ID.
  *
  * Calls reach the upstream with the gate's copy of the arguments (the
  * canonical form for a tool with a rulebook entry in enforce mode) and no
