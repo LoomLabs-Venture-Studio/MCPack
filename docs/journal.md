@@ -618,7 +618,7 @@ MCPack: the journal is damaged and the gate won't start.
 
 A torn last batch (a crash in the middle of a write) is not damage: the next start copies it to `quarantine/torn-<first seq>-<unix ms>.bin`, cuts it off and records a `gap` record, without asking. The journal holds some text as callers sent it (a plan's goal, `_meta` names, the arguments under the `raw` evidence profile); nothing such a text says changes whether a batch counts as torn or where the cut is made. A batch of the compaction snapshot the journal opens with is never a torn one ([below](#when-the-compaction-snapshot-is-damaged)).
 
-**Look first.** `mcpack journal verify <dir>` prints the same damage, then every discarded batch with the IDs it recorded: the decision IDs of calls and approvals, the hold IDs and the quota keys. It only reads, so it is safe while copies run.
+**Look first.** `mcpack journal verify <dir>` prints the same damage, then every discarded batch with the IDs it recorded: the decision IDs of calls and approvals, the hold IDs and the quota keys. A batch behind the damage that was written whole but that this version can't read (unknown flags or bad framing, for example) is listed with the IDs that can be read, and the line under it says that it may have recorded more. The command only reads, so it is safe while copies run.
 
 Both options change the journal, so **every copy of the deployment must be stopped** (for a desktop client, quit it): the command takes the journal's presence lock exclusively and refuses while any copy holds it. Run it as the user the gate runs as; the journal directory must belong to that user with mode 0700, as at startup.
 
