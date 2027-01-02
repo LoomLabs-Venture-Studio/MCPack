@@ -133,7 +133,7 @@ A decision body is `{ "decision": "approve" | "deny", "statementDigest": "…", 
 | Status | When |
 |---|---|
 | 200 | Done, including an approval whose run was refused at its checks (`status: 'refused'`) |
-| 400 | `attestation_invalid`; a malformed body, action or query (`invalid_request`) |
+| 400 | `attestation_invalid`; a malformed body, action or query, or more than one `Host` line on TCP (`invalid_request`) |
 | 401 | A missing, malformed or refused token (`invalid_token`) |
 | 403 | `self_approval`, `override_required`; a refused `Host` or `Origin` |
 | 404 | `not_found`: unknown, or not this approver's; an unknown path |
