@@ -133,7 +133,7 @@ A decision body is `{ "decision": "approve" | "deny", "statementDigest": "…", 
 | Status | When |
 |---|---|
 | 200 | Done, including an approval whose run was refused at its checks (`status: 'refused'`) |
-| 400 | `attestation_invalid`; a malformed body, action or query (`invalid_request`) |
+| 400 | `attestation_invalid`; a malformed body, action or query, or more than one `Host` line on TCP (`invalid_request`) |
 | 401 | A missing, malformed or refused token (`invalid_token`) |
 | 403 | `self_approval`, `override_required`; a refused `Host` or `Origin` |
 | 404 | `not_found`: unknown, or not this approver's; an unknown path |
@@ -505,6 +505,8 @@ async function onButton(buttonId: string, presser: ChatUser): Promise<void> {
 ```
 
 The connector's token decides with the connector's approver role. If different people in the channel must approve with their own identities, give each decision that person's own approver token (`createApproverClient` per person) rather than one shared token, so MCPack's evidence names who approved.
+
+**A shared token hides self-approval.** MCPack compares the identity of the token that decides with the caller's, not the person who pressed the button. With one shared token, a person can approve their own agent's call: the connector has to check that, or use each person's own token.
 
 ## The developer CLI: `mcpack-approve`
 

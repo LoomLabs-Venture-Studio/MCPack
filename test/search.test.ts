@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { ToolIndexEntry } from '../src/types.js';
-import { scoreAndRank } from '../src/search.js';
+import { keywordScoreForEntry, scoreAndRank } from '../src/search.js';
 
 function makeEntry(overrides: Partial<ToolIndexEntry> = {}): ToolIndexEntry {
   return {
@@ -193,5 +193,62 @@ describe('scoreAndRank', () => {
     scoreAndRank('customer', index);
 
     expect(index.map(e => e.name)).toEqual(originalOrder);
+  });
+});
+
+describe('keyword and schema-keyword lists', () => {
+  // A seeded generator: the corpus is the same on every run.
+  function generator(seed: number): (below: number) => number {
+    let state = seed;
+    return (below) => {
+      state = (state * 48271) % 2147483647;
+      return state % below;
+    };
+  }
+  const PARTS = ['get', 'list', 'pay', 'ment', 'customer', 'id', 'a', 're', 'fund', 'é'];
+
+  it('scores and orders a random corpus as matching word by word does', () => {
+    const next = generator(7);
+    const word = (): string => Array.from({ length: 1 + next(3) }, () => PARTS[next(PARTS.length)]).join('');
+    const words = (most: number): string[] => Array.from({ length: next(most) }, word);
+
+    for (let round = 0; round < 200; round += 1) {
+      const index = Array.from({ length: 1 + next(12) }, (_, i) =>
+        makeEntry({ name: `${word()}_${i}`, description: words(5).join(' '), keywords: words(6), schemaKeywords: words(4) }));
+      const query = words(8).join(' ');
+      const tokens = query.split(' ').filter(Boolean);
+      const expected = index.map((entry) => tokens.reduce((score, token) => score
+        + (entry.name === token ? 10 : entry.name.includes(token) ? 5 : 0)
+        + (entry.description.includes(token) ? 3 : 0)
+        + (entry.keywords.some((k) => k.includes(token)) ? 2 : 0)
+        + (entry.schemaKeywords.some((k) => k.includes(token)) ? 1 : 0), 0));
+
+      expect(index.map((entry) => keywordScoreForEntry(query, entry))).toEqual(expected);
+      expect(scoreAndRank(query, index, Infinity).map((entry) => entry.name)).toEqual(
+        index.map((entry, i) => ({ name: entry.name, score: expected[i]! }))
+          .filter((s) => s.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .map((s) => s.name),
+      );
+    }
+  });
+
+  it('reads each list once per tool, however many words the query has', () => {
+    let reads = 0;
+    const counted = (list: string[]): string[] => new Proxy(list, {
+      get(target, property, receiver) {
+        if (typeof property === 'string' && /^\d+$/.test(property)) reads += 1;
+        return Reflect.get(target, property, receiver) as unknown;
+      },
+    });
+    const entry = makeEntry({ keywords: counted(['alpha', 'beta', 'gamma']), schemaKeywords: counted(['delta', 'epsilon']) });
+    const query = Array.from({ length: 40 }, (_, i) => `absent${i}`).join(' ');
+
+    scoreAndRank(query, [entry]);
+    expect(reads).toBe(5);
+
+    reads = 0;
+    keywordScoreForEntry(query, entry);
+    expect(reads).toBe(5);
   });
 });

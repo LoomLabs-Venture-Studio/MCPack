@@ -22,7 +22,7 @@
  * 4. The policy hash is the hold's; the hold's own plan (its sealed
  *    `plan_handle`, never anything the agent sends) is approved, unexpired,
  *    under the current policy (`plan_expired`, `policy_changed`).
- * 5. The tool is visible to the role the current role mapping gives the
+ * 5. The gate still serves the tool, and it is visible to the role the current role mapping gives the
  *    stored principal, and in the plan with its target (`tool_not_available`).
  * 6. The plan's limits and the person's rolling caps have room
  *    (`over_limits`); the reservation charges the hold's plan only. No answer names
@@ -170,6 +170,8 @@ export interface RunnerOptions {
   readonly mode: GateMode;
   readonly riskEngine?: RiskEngine | undefined;
   readonly engineOptions?: RunEngineOptions | undefined;
+  /** The tools this gate serves now. */
+  readonly toolNames: ReadonlySet<string>;
   /** Whether the role sees the tool (the gate's stage-2 check). */
   isVisible(tool: string, role: string | undefined): boolean;
   /** The current role mapping; must not throw (the gate's fails closed: a throw or a non-string is no role). */
@@ -708,7 +710,8 @@ export function createRunner(opts: RunnerOptions): Runner {
 
       // Check 4's policy, and check 5's visibility under the current role mapping.
       if (underAnotherRulebook(record, policyHash)) return { kind: 'final', refusal: 'policy_changed', rule: 'plan.policy_changed' };
-      if (!opts.isVisible(record.tool, opts.roleOf(stored.principal))) {
+      // `'*'` allows any name, so a tool this gate no longer serves is checked for itself.
+      if (!opts.toolNames.has(record.tool) || !opts.isVisible(record.tool, opts.roleOf(stored.principal))) {
         return { kind: 'final', refusal: 'tool_not_available', rule: 'role.not_visible' };
       }
 

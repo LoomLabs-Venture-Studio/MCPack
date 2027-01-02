@@ -448,7 +448,7 @@ describe('manifest: sealing in enforce mode (SL-1)', () => {
   it('SL-1: an inline rulebook is refused outside tests, and accepted with the test store', () => {
     expect(() => assembleEnforcing({ roles: ROLES, keys, rulebook: RULEBOOK }, input(productionStore()))).toThrow(new Error(UNSEALED_RULEBOOK));
     expect(UNSEALED_RULEBOOK).toBe(
-      'MCPack: config.rulebook is inline, but enforce mode needs a sealed rulebook: put it in the manifest and set ' +
+      'MCPack: config.rulebook is inline, but a gate needs a sealed rulebook, in watch and enforce mode: put it in the manifest and set ' +
         'config.manifest = { file, hash }. Run: mcpack manifest hash <file>.',
     );
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -510,7 +510,7 @@ describe('manifest: sealing in enforce mode (SL-1)', () => {
 
   it('SL-1: through a public entry point without a journal, the journal requirement answers first (19-07)', async () => {
     await expect(build({ roles: ROLES, allowAll: undefined, keys, rulebook: RULEBOOK } as never)).rejects.toThrow(
-      'MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.',
+      'MCPack: config.journal.dir is required when a rulebook or a risk engine is configured, in watch and enforce mode: quotas, holds and evidence are kept on disk.',
     );
     await expect(build({ roles: ROLES, allowAll: undefined, keys, manifest: sealed(doc({ rulebook: RULEBOOK })) } as never)).rejects.toThrow(
       'MCPack: config.journal.dir is required',

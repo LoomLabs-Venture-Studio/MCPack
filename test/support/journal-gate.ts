@@ -184,6 +184,8 @@ export interface StartGateOptions {
   readonly roles?: Readonly<Record<string, { readonly tools: readonly string[] }>>;
   /** What a tool answers (also once {@link JournalGate.release} lets a hanging call go). Default `done <tool>`. */
   readonly answer?: (tool: string) => unknown;
+  /** The gate's own sweep timer. Default 0: none, and a test sweeps by {@link JournalGate.sweep}. */
+  readonly holdSweepMs?: number;
 }
 
 /** One start of the gate over a journal home. */
@@ -295,7 +297,7 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
     contentKey: () => keys.content,
     principalKey: () => keys.principal,
     requestKey: () => keys.request,
-    holdSweepMs: 0,
+    holdSweepMs: options.holdSweepMs ?? 0,
     // As serve.ts: an engine's response hook works with sessions in use.
     ...(options.riskEngine === undefined ? {} : { riskEngine: options.riskEngine, sessions: { log: (line: string) => void home.logs.push(line) } }),
     ...(options.evidenceProfile === undefined ? {} : { evidenceProfile: options.evidenceProfile }),

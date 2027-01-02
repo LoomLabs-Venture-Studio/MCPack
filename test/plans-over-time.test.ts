@@ -110,6 +110,17 @@ describe('the sweep closes expired plans', () => {
     expect(Object.values(await statuses(store))).toEqual(ids.map(() => 'closed'));
   });
 
+  it('plans that a hold still shows take none of the room of one sweep', async () => {
+    const store = createMemoryStateStore();
+    // The shown ones come first in the order of the keys.
+    const shown = Array.from({ length: SWEEP_PLANS }, (_, i) => `a${i}`);
+    await store.commit(put(Object.fromEntries(shown.map((id) => [`plan/${id}`, plan(id, T0)]))));
+    await store.commit(put(Object.fromEntries(shown.map((id) => [`hold/${id}`, { kind: 'plan', status: 'approved', planId: id }]))));
+    await store.commit(put({ 'plan/b': plan('b', T0) }));
+    await sweepPlans(store, { now: T0 });
+    expect((await statuses(store))['b']).toBe('closed');
+  });
+
   it('not one whose run starts on another copy, a little behind, while the sweep reads: the start charges the plan', async () => {
     const memory = createMemoryStateStore();
     await memory.commit(put({ 'plan/a': plan('a', T0), 'hold/1': { kind: 'call', status: 'pending', planId: 'a' } }));
@@ -272,6 +283,19 @@ describe('an ended plan leaves the journal', () => {
     g.release();
     expect(textOf(await answer)).toBe('done issue_refund');
     expect(await plansOf(g.store)).toEqual([]);
+  });
+
+  it("the gate's own sweep closes a plan at its expiry, and not a ms before", async () => {
+    const g = await start(await newHome(), { holdSweepMs: 10 });
+    await declare(g, { expires_in_seconds: 60 });
+    g.advance(MINUTE - 1);
+    // One sweep may have been under way when the clock moved: wait for the second.
+    const { sweeps } = g.gate.holdMetrics();
+    await vi.waitFor(() => expect(g.gate.holdMetrics().sweeps).toBeGreaterThan(sweeps + 1), { timeout: 30_000 });
+    expect((await plansOf(g.store)).map(({ status }) => status)).toEqual(['approved']);
+    g.advance(1);
+    await vi.waitFor(async () => expect((await plansOf(g.store)).map(({ status }) => status)).toEqual(['closed']), { timeout: 30_000 });
+    expect(g.gate.holdMetrics().errors).toBe(0);
   });
 
   it('a held call waits with its plan: a sweep a ms before the expiry leaves both, and the approval runs it; at the expiry the hold has expired', async () => {

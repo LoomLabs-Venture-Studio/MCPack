@@ -1367,6 +1367,7 @@ export function createGate(opts: GateOptions): Gate {
     riskEngine: opts.riskEngine,
     engineOptions,
     isVisible,
+    toolNames,
     roleOf: (principal) => roleFor(principal),
     queue,
     now,

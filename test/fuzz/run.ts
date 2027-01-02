@@ -3,7 +3,7 @@
  *
  *   npm run fuzz                              the pull-request run: seed 1, a set count of cases for each target
  *   npm run fuzz -- --seed 7 --minutes 20     for a time, every target in turn
- *   npm run fuzz -- --target approver         only one target: raw, approver, gate
+ *   npm run fuzz -- --target approver         only some targets, as raw,gate: raw, approver, gate, remote, answers, journal
  *   npm run fuzz -- --seed 7 --only raw:1234  one case again; `--save f.json` also writes it, and a file put in saved/ always runs
  *
  * `--quiet`, for a public log, prints no input and no detail, only the broken rule's name: the seed and the case are enough to see it at home.
@@ -28,16 +28,16 @@ interface Target {
 }
 /** Counting starts before the code under test loads. */
 const coverage = await startCoverage();
-const TARGETS = { raw: (await import('./raw.js')).raw, approver: (await import('./approver.js')).approver, gate: (await import('./gate.js')).gate } as Readonly<Record<string, Target>>;
+const TARGETS = { raw: (await import('./raw.js')).raw, approver: (await import('./approver.js')).approver, gate: (await import('./gate.js')).gate, remote: (await import('./remote.js')).remote, answers: (await import('./answers.js')).answers, journal: (await import('./damaged.js')).journal } as Readonly<Record<string, Target>>;
 /** Cases in the pull-request run. */
-const COUNTS: Readonly<Record<string, number>> = { raw: 40_000, approver: 4_000, gate: 2_000 };
+const COUNTS: Readonly<Record<string, number>> = { raw: 40_000, approver: 4_000, gate: 2_000, remote: 600, answers: 500, journal: 4_000 };
 /** How long a case may take before it counts as a hang. A usual one takes under a millisecond. */
 const HANG_MS = 60_000;
 
 const text = { type: 'string' } as const;
 const { values: args } = parseArgs({ options: { seed: { ...text, default: '1' }, cases: text, minutes: text, target: text, only: text, save: text, quiet: { type: 'boolean', default: false } } });
 const only = /^(\w+):(\d+)$/.exec(args.only ?? '');
-const targets = Object.keys(TARGETS).filter((name) => args.target === undefined || name === args.target);
+const targets = Object.keys(TARGETS).filter((name) => args.target === undefined || args.target.split(',').includes(name));
 // A run that tries nothing must not pass.
 if (targets.length === 0) throw new Error(`--target takes one of ${Object.keys(TARGETS).join(', ')}`);
 for (const value of [args.cases, args.minutes]) if (value !== undefined && !(Number(value) > 0)) throw new Error('--cases and --minutes take a number above 0');
@@ -45,7 +45,7 @@ if (args.only !== undefined && TARGETS[only?.[1] ?? ''] === undefined) throw new
 
 const say = (line: string): void => void process.stdout.write(`${line}\n`);
 /** JSON in printable ASCII, so a saved case is plain text. */
-const ascii = (value: unknown): string => JSON.stringify(value).replace(/[\x7f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+const ascii = (value: unknown): string => JSON.stringify(value ?? null).replace(/[\x7f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 
 /** The case that runs now, where the hang watch's thread can read it too. */
 const current = Buffer.from(new SharedArrayBuffer(200));
@@ -110,12 +110,17 @@ if (only !== null) {
   say(`${files.length} saved cases: no finding`);
   const until = performance.now() + Number(args.minutes ?? Infinity) * 60_000;
   const done = Object.fromEntries(targets.map((name) => [name, 0]));
+  const took = Object.fromEntries(targets.map((name) => [name, 0]));
   const left = (name: string): boolean => performance.now() < until && done[name]! < Number(args.cases ?? (args.minutes === undefined ? COUNTS[name] : Infinity));
   while (Object.keys(done).some(left)) {
     // A share of each in turn, so a run cut short has tried them all.
-    for (const name of Object.keys(done)) for (let n = 0; n < COUNTS[name]! / 80 && left(name); n += 1) await runMade(name, done[name]!++);
+    for (const name of Object.keys(done)) {
+      const since = performance.now();
+      for (let n = 0; n < COUNTS[name]! / 80 && left(name); n += 1) await runMade(name, done[name]!++);
+      took[name]! += performance.now() - since;
+    }
   }
-  say(`${Object.entries(done).map(([name, count]) => `${count} ${name} cases`).join(', ')}: no finding\n${await coverage()}`);
+  say(`${Object.entries(done).map(([name, count]) => `${count} ${name} cases in ${(took[name]! / 1_000).toFixed(0)} s`).join(', ')}: no finding\n${await coverage()}`);
   for (const name of Object.keys(done)) if (TARGETS[name]!.summary !== undefined) say(TARGETS[name]!.summary!());
 }
 for (const target of Object.values(TARGETS)) await target.close();
