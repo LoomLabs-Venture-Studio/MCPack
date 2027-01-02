@@ -95,7 +95,7 @@ import { NATIVE_WINDOWS_REFUSAL, prepareJournalDir } from './journal/dir.js';
 import { createFileOps } from './journal/fileops.js';
 import type { RawFs } from './journal/fileops.js';
 import { HANDOVER_START_REFUSAL, handoverDrainLine, handoverHeld, watchHandover } from './journal/handover.js';
-import { openJournalLocks } from './journal/locks.js';
+import { firstProcessWarning, openJournalLocks } from './journal/locks.js';
 import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
 import { lookForNewerFormat } from './journal/recover.js';
 import { waitForLock } from './journal/wait.js';
@@ -2931,6 +2931,8 @@ export async function startAssembled(
       await assembled.handle.destroy({ timeoutMs: 0 });
       throw error;
     }
+    const first = firstProcessWarning();
+    if (first !== undefined) (EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line)))(first);
   }
   reportStartup(assembled, journalSlot?.sink);
   // Hold events start only now: webhooks sign with the webhook key and the duty reads under the content key.

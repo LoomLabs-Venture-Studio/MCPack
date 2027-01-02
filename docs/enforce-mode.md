@@ -662,6 +662,8 @@ RUN groupadd --system --gid 61000 mcpack-gate && useradd --system --uid 61000 --
 CMD ["setpriv", "--reuid=mcpack-gate", "--regid=mcpack-gate", "--init-groups", "/usr/local/sbin/mcpack-gate-launcher"]
 ```
 
+**Put Node 22.15 or later in it.** In every form here, Compose and Kubernetes included, the gate is the container's first process. On Node 22.13 and 22.14, MCPack can't keep the journal's write lock to the end of a write when such a process exits during it, and says so at every start ([why, and the other way out](journal.md#when-the-process-ends-during-a-write)).
+
 **Nobody on the host may have that number.** Only the number counts there: an account that has it can read the keys, in either form below. The low numbers `useradd --system` gives are often taken (systemd's list calls 60706 to 61183 unused). On the host this must print nothing, or take another number everywhere (rootless Docker and `userns-remap`, where the host sees other numbers, weren't tried):
 
 ```sh

@@ -222,6 +222,8 @@ export interface StartOptions {
   readonly variant?: 'a' | 'b';
   /** Extra environment for the child (`LD_PRELOAD` for the fsync shim). */
   readonly env?: Readonly<Record<string, string>>;
+  /** Another way to start Node with these arguments (a container); default this Node, with {@link env}. */
+  readonly launch?: (args: readonly string[]) => ChildProcessWithoutNullStreams;
   /** The copy's system clock, as an offset from the real one in ms (19-14; `setClock` moves it). Default 0. */
   readonly wallOffsetMs?: number;
   /**
@@ -1033,11 +1035,8 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
     },
     effects: (tool) => deployment.upstream().filter((line) => line.kind === 'effect' && line.tool === tool),
     async start(start = {}) {
-      const child = spawn(
-        process.execPath,
-        ['--disable-warning=ExperimentalWarning', scripts.copy, configFile, String(start.generation ?? 1), start.variant ?? 'a', String(start.wallOffsetMs ?? 0), start.dist ?? '', JSON.stringify(start.tweak ?? {})],
-        { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...start.env } },
-      );
+      const args = ['--disable-warning=ExperimentalWarning', scripts.copy, configFile, String(start.generation ?? 1), start.variant ?? 'a', String(start.wallOffsetMs ?? 0), start.dist ?? '', JSON.stringify(start.tweak ?? {})];
+      const child = start.launch?.(args) ?? spawn(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...start.env } });
       return CopyProcess.attach(child);
     },
     startMany: (n, start = {}) => Promise.all(Array.from({ length: n }, () => deployment.start(start))),

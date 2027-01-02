@@ -47,6 +47,8 @@
  * land. So a process that holds the write lock then ends by `SIGKILL`
  * ({@link guardExit}): the kernel keeps its files, and with them its locks,
  * until the operation in flight is over, and one that hadn't begun never does.
+ * The first process of a container, which Linux lets nothing inside it kill, has
+ * its program replaced instead (`execve`), which does the same.
  * The locks this module holds itself, on the main thread, need none of this:
  * `process.exit()` leaves their files open until the process is gone.
  *
@@ -64,7 +66,7 @@
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, linkSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, linkSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { isMainThread } from 'node:worker_threads';
@@ -423,26 +425,71 @@ function keepFatal(error: unknown): void {
   if (process.listenerCount('uncaughtException') === 0 && !process.hasUncaughtExceptionCaptureCallback()) fatal = { error };
 }
 
+/** The first process of a container (PID 1): Linux delivers no signal that such a process sends itself, `SIGKILL` included. */
+const isFirst = (): boolean => process.platform === 'linux' && process.pid === 1;
+
+/** Node's `process.execve`, from 22.15 on; `args` begins with the program's own name. */
+const execveOf = (): ((file: string, args: readonly string[], env: Readonly<Record<string, string>>) => void) | undefined =>
+  (process as { execve?: (file: string, args: readonly string[], env: Readonly<Record<string, string>>) => void }).execve;
+
 /**
- * The operator line when a process ends by `SIGKILL` because it held the write lock **[DOCUMENTED]**.
+ * The operator line when a process that holds the write lock ends **[DOCUMENTED]**: by `SIGKILL`, or, as the first process
+ * of a container, with its own code.
  *
  * @since v2.0 (Phase 22)
  */
-export function endedHoldingLine(code: number): string {
+export function endedHoldingLine(code: number, first = isFirst()): string {
   return (
     `MCPack: this process was ending with exit code ${code} while it held the journal's write lock, so a write may still be in flight. ` +
-    'It ends by SIGKILL instead: no other copy can write before that write is over.'
+    (first ? 'It ends once that write is over: no other copy can write before.' : 'It ends by SIGKILL instead: no other copy can write before that write is over.')
   );
 }
 
-/** The `exit` listener: ends the process by `SIGKILL` while it holds a write lock, else changes nothing. */
+/**
+ * The operator line at the start of a gate that is the first process of a container on a Node without `execve`, where
+ * nothing keeps the write lock to the end of a write **[DOCUMENTED]**; undefined for every other gate.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function firstProcessWarning(): string | undefined {
+  if (!isFirst() || execveOf() !== undefined) return undefined;
+  return (
+    `MCPack: warning: the gate is the first process of its container (PID 1), and on Node ${process.version} MCPack can't keep the journal's write lock ` +
+    'to the end of a write if the program exits during it. Start the container with an init (docker run --init), or use Node 22.15 or later.'
+  );
+}
+
+/**
+ * What ends this process so that the kernel keeps its files, and with them its locks, until the operation in flight is
+ * over; undefined where nothing does.
+ *
+ * For the first process of a container that is another program in its place: the kernel first ends every other thread,
+ * waiting for the operation in flight, and only then closes the files. The new program, Node itself with an empty
+ * environment, only exits with `code`. Node aborts the process when `execve` fails, which could write a core file with the
+ * keys in it: a Node that isn't there any more is therefore not asked for.
+ */
+function endKeepingLocks(code: number): (() => void) | undefined {
+  if (!isFirst()) return () => void process.kill(process.pid, 'SIGKILL');
+  const execve = execveOf();
+  if (execve === undefined) return undefined;
+  try {
+    accessSync(process.execPath, constants.X_OK);
+  } catch {
+    return undefined;
+  }
+  return () => execve.call(process, process.execPath, [process.execPath, '-e', `process.exit(${code})`], {});
+}
+
+/** The `exit` listener: a process that holds a write lock ends by {@link endKeepingLocks}; any other, as it was going to. */
 function endHolding(code: number): void {
   if (![...writeLocks].some((held) => held())) return;
+  const end = endKeepingLocks(code);
+  if (end === undefined) return;
   try {
     if (fatal !== undefined) console.error(fatal.error);
     console.error(endedHoldingLine(code));
   } finally {
-    process.kill(process.pid, 'SIGKILL');
+    end();
   }
 }
 

@@ -27,7 +27,7 @@ import { createFileOps, JournalFailedError } from '../src/journal/fileops.js';
 import type { FileOps } from '../src/journal/fileops.js';
 import { decodeRecord, encodeBatch, encodeRecord, FORMAT_VERSION } from '../src/journal/format.js';
 import type { JournalRecord } from '../src/journal/format.js';
-import { endedHoldingLine, openJournalLocks, probeChildEnv, probeExclusiveInChild } from '../src/journal/locks.js';
+import { endedHoldingLine, firstProcessWarning, openJournalLocks, probeChildEnv, probeExclusiveInChild } from '../src/journal/locks.js';
 import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
 import { inspectJournal, recover } from '../src/journal/recover.js';
 import { busyTriesForTests, createWriteLock, inProcessWriteLock, waitForLock, yieldHandoff } from '../src/journal/wait.js';
@@ -1413,6 +1413,38 @@ describe('waiting for locks', () => {
       process.off('uncaughtException', handler);
       for (const other of others) process.on('uncaughtException', other);
     }
+
+    // The first process of a container: another program in its place, and never an abort.
+    const changed = (['pid', 'platform', 'execPath', 'execve'] as const).map((name) => [name, Object.getOwnPropertyDescriptor(process, name)] as const);
+    const set = (name: (typeof changed)[number][0], value: unknown): void => void Object.defineProperty(process, name, { value, configurable: true, writable: true, enumerable: true });
+    const abort = vi.spyOn(process, 'abort').mockReturnValue(undefined as never);
+    const execve = vi.fn();
+    const { execPath } = process;
+    try {
+      set('platform', 'linux');
+      set('execve', undefined);
+      expect(firstProcessWarning()).toBeUndefined();
+      set('pid', 1);
+      expect(firstProcessWarning()).toBe(
+        `MCPack: warning: the gate is the first process of its container (PID 1), and on Node ${process.version} MCPack can't keep the journal's write lock to the end of a write if the program exits during it. ` +
+          'Start the container with an init (docker run --init), or use Node 22.15 or later.',
+      );
+      expect(end()).toEqual([[], []]);
+      set('execve', execve);
+      expect(firstProcessWarning()).toBeUndefined();
+      expect(end()).toEqual([[], [expect.any(Error), endedHoldingLine(3, true)]]);
+      expect(execve.mock.calls).toEqual([[execPath, [execPath, '-e', 'process.exit(3)'], {}]]);
+      set('execPath', join(tmpdir(), 'no-such-node'));
+      expect(end()).toEqual([[], []]);
+      expect(execve).toHaveBeenCalledTimes(1);
+      expect(abort).not.toHaveBeenCalled();
+    } finally {
+      for (const [name, was] of changed) {
+        if (was === undefined) Reflect.deleteProperty(process, name);
+        else Object.defineProperty(process, name, was);
+      }
+    }
+
     // A log that throws doesn't keep the signal back.
     said.mockImplementation(() => {
       throw new Error('no stderr');

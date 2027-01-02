@@ -4,8 +4,8 @@
  * journal. What doesn't end is real too: each thread of Node's pool opens a FIFO nobody writes to, so the copy's write
  * waits behind them. Runs through `npm run test:multi`; its children run `dist/` (build first).
  */
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -14,7 +14,7 @@ import { lowerGenerationRefusal } from '../../src/journal/file-store.js';
 import { endedHoldingLine, probeExclusiveInChild } from '../../src/journal/locks.js';
 import { drainingLine, SUPERSEDED_EXIT_CODE } from '../../src/serve.js';
 import type { EvidenceRecord } from '../../src/state/store.js';
-import { copyDeployment, DIST, freeStuckFiles, journalVerify, makeStuckFiles, startLockHelper } from '../support/copy-runner.js';
+import { copyDeployment, DIST, freeStuckFiles, journalVerify, makeStuckFiles, REPO, startLockHelper } from '../support/copy-runner.js';
 import type { CallAnswer, CopyDeployment, CopyProcess, CopyTweak, StartOptions } from '../support/copy-runner.js';
 
 const deployments: CopyDeployment[] = [];
@@ -148,6 +148,51 @@ describe('a program that ends while its copy writes nothing keeps its own end', 
     expect(refusal).toContain(lowerGenerationRefusal(1, 2));
     expect(refusal).not.toContain('SIGKILL');
   }, 120_000);
+});
+
+// CI's journal-multi job has docker and the image.
+describe.skipIf(spawnSync('docker', ['image', 'inspect', 'node:22'], { stdio: 'ignore' }).status !== 0)('a gate that is the first process of its container (PID 1), which no signal of its own ends', () => {
+  const containers: string[] = [];
+  afterEach(() => {
+    for (const name of containers.splice(0)) spawnSync('docker', ['rm', '-f', name], { stdio: 'ignore' });
+  });
+
+  /** A copy that is PID 1 of a container of its own, its journal in the container's memory. `preload` runs first in every Node there. */
+  async function first(d: CopyDeployment, preload: string): Promise<CopyProcess> {
+    const [uid, gid, repo] = [process.getuid!(), process.getgid!(), REPO.replace(/\/$/, '')];
+    const name = `mcpack-exit-${process.pid}-${containers.length}-${Math.round(performance.now())}`;
+    containers.push(name);
+    mkdirSync(d.journalDir, { mode: 0o700 });
+    writeFileSync(join(d.root, 'preload.cjs'), preload);
+    const options = ['--name', name, '--user', `${uid}:${gid}`, '-v', `${repo}:${repo}:ro`, '-v', `${d.root}:${d.root}`, '--tmpfs', `${d.journalDir}:mode=0700,uid=${uid},gid=${gid}`, '-e', `NODE_OPTIONS=--require=${d.root}/preload.cjs`];
+    const proc = await d.start({ launch: (args) => spawn('docker', ['run', '--rm', '-i', ...options, 'node:22', 'node', ...args], { stdio: ['pipe', 'pipe', 'pipe'] }) });
+    procs.push(proc);
+    expect(proc.pid).toBe(1);
+    return proc;
+  }
+  const said = (proc: CopyProcess): string[] => proc.stderr.split('\n').filter((line) => /PID 1|write lock|preloaded|Warning|trace/.test(line));
+
+  it("ends with its own code although its write waits for the disk: another program takes its place, in which nothing of the gate's environment runs", async () => {
+    const d = deployment();
+    const proc = await first(d, "if (require('node:worker_threads').isMainThread) console.error('preloaded');");
+    await proc.request('stick');
+    const waiting = proc.request('call', { tool: 'tip', args: { amount: 1 } }).catch(() => undefined);
+    await stuck(d);
+    await proc.request('end', { how: 'exit', code: 3 });
+    // Left to process.exit() alone, it would wait for the files that don't answer.
+    expect(await Promise.race([proc.exited, new Promise((resolve) => setTimeout(() => resolve('still there'), 30_000))])).toEqual({ code: 3, signal: null });
+    await waiting;
+    expect(said(proc)).toEqual(['preloaded', endedHoldingLine(3, true)]);
+  }, 90_000);
+
+  it('on a Node without execve it says at the start what to do, once, and ends as it did', async () => {
+    const d = deployment();
+    const proc = await first(d, 'process.execve = undefined;');
+    expect(said(proc)).toEqual([expect.stringMatching(/^MCPack: warning: the gate is the first process of its container \(PID 1\), and on Node v22\.\d+\.\d+ MCPack can't keep the journal's write lock to the end of a write .* \(docker run --init\), or use Node 22\.15 or later\.$/)]);
+    await proc.close();
+    expect(await proc.exited).toEqual({ code: 0, signal: null });
+    expect(said(proc)).toHaveLength(1);
+  }, 90_000);
 });
 
 describe("the locks beside the write lock, and a gate outside the main thread", () => {
