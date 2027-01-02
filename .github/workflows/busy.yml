@@ -1,0 +1,84 @@
+name: Busy server
+
+# Copies of one gate on one journal under a steady stream of calls
+# (test/harness/busy/; plan 22, pieces 8 and 9). At the end three accounts that
+# don't know of each other must agree: what the callers were told, what the tool
+# server received, and the evidence.
+#
+# On pull requests that touch the test: its self-test. A short run with nothing
+# planted must pass, and each planted fault must be found under its own name.
+# The long run is started by hand, with its minutes as an input: first it finds
+# the rate the runner carries, then it runs at that rate with bursts at twice it.
+#
+# This repository's logs are public. A fault prints its name, a count and
+# decision IDs, and nothing that says how to repeat it: nothing is uploaded, and
+# `--details` stays off here. Uses no secrets.
+
+on:
+  pull_request:
+    paths:
+      - 'test/harness/busy/**'
+      - '.github/workflows/busy.yml'
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'Minutes at the rate the runner carries'
+        type: number
+        default: 60
+      hold:
+        description: 'Minutes a rate must be carried to count'
+        type: number
+        default: 5
+
+permissions:
+  contents: read
+
+concurrency:
+  group: busy-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  self-test:
+    name: busy (self-test)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: 'Self-test: a clean run passes, and every planted fault is found'
+        run: npm run busy:self-test
+
+  long:
+    name: busy (${{ inputs.minutes }} min)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: The rate this runner carries, then the run
+        env:
+          MINUTES: ${{ inputs.minutes }}
+          HOLD: ${{ inputs.hold }}
+        run: npm run busy -- --minutes "$MINUTES" --hold "$HOLD"
