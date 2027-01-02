@@ -486,7 +486,7 @@ describe('the store: a compaction beside callers that always commit', () => {
     await intact(h.dir);
   });
 
-  it('a store closed while a compaction waits for its turn: every commit is written, and the journal is not compacted', async () => {
+  it('a store closed after a compaction made its draft and before its turn: every commit is written, and the journal is not compacted', async () => {
     const h = await journalHome();
     const { store, count, callers } = await copyOver(h.dir, sharedLocks().copy());
     const writing = callers('caller', 3);
