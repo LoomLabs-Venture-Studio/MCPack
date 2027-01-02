@@ -342,7 +342,7 @@ Delivery is **at least once, in `seq` order**. Deduplicate by `eventId`. An even
 
 ### A subscriber that doesn't answer
 
-The journal keeps a hold event (about 0.5 KB) until every webhook and subscriber in the configuration has acknowledged it or a later one. That includes the events past a subscriber's 1,000. So one that never answers keeps them all, and the journal grows with every hold. `handle.metrics().holdEvents.subscribers` shows each one's `failures` and the position it acknowledged, `ackedThroughSeq`.
+The journal keeps a hold event (about 0.5 KB) until every webhook and subscriber in the configuration has acknowledged it or a later one, or, having none of its own waiting, has passed it as outside its scope. That includes the events past a subscriber's 1,000. So one that never answers an event of its own keeps that one and all after it, and the journal grows with every hold. `handle.metrics().holdEvents.subscribers` shows each one's `failures` and its position, `ackedThroughSeq`.
 
 Take one that is gone out of `holdEvents`, in the configuration of every copy, and restart the copies: the copy that compacts the journal goes by its own list. This needs no new `deployment.generation`. Then:
 
