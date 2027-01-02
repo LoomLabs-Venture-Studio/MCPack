@@ -25,8 +25,7 @@
  *   ({@link WriteLock}; after yielding one handoff window when another copy
  *   waits, the fairness rule), catch up on other copies' batches
  *   ({@link JournalWriterOptions.beforeWrite}: the store validates and
- *   applies them, and fails the queued batches they made stale, whose
- *   callers can queue again before the next step), take the
+ *   applies them, and fails the queued batches they made stale), take the
  *   queue, stamp the gate's time (after catch-up observed every header, so
  *   header times never go down, D-19-18), refuse batches whose `notAfter` it
  *   reached (and the queued batches that read their writes: the cascade),
@@ -259,8 +258,6 @@ export class JournalWriter {
   #stopped = false;
   #halted = false;
   #writing = false;
-  /** The catch-up of the flush in hand made queued batches stale. */
-  #lostToOthers = false;
   #releasedAt: number | undefined;
   /** A flush holds the write lock it took (not startup's, which the store took): released right after `fsync`. */
   #flushHolds = false;
@@ -337,7 +334,6 @@ export class JournalWriter {
    * their callers read again and retry (stages 6–9 for a reservation).
    */
   crossCopy(stale: ReadonlyMap<WriterEntry, string>): void {
-    this.#lostToOthers = true;
     const gone = new Set<string>();
     const kept: WriterEntry[] = [];
     for (const entry of this.#queue) {
@@ -542,20 +538,11 @@ export class JournalWriter {
         this.#flushHolds = true;
         try {
           let prepend: readonly PreparedRecord[];
-          this.#lostToOthers = false;
           try {
             prepend = (await this.#o.beforeWrite?.()) ?? [];
           } catch (error: unknown) {
             this.#enterFailed(error, []);
             return;
-          }
-          // What another copy's batch made stale is judged again now, while only this copy can write, and rides this flush.
-          // After the release, a copy that never rests would write first again, every time. One pass of the event loop: a
-          // caller that only reads the view and queues is back by then, and one that does more isn't waited for.
-          if (this.#lostToOthers) {
-            await new Promise((resolve) => setImmediate(resolve));
-            // A read in that pass refused the journal: keep the lock, as above.
-            if (this.#failure !== null) return;
           }
           this.#writing = true;
           // Taken under the lock and after catch-up, so batches queued while it waited ride this flush.

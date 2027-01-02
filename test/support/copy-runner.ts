@@ -42,8 +42,7 @@
  * (20-11b: answers once the listener's `whenActive()` resolves), `unlisten`,
  * `callOp` (an operation ID), `reads` (the authority reads), `decideTimed`,
  * `floodStart` (with `from`, every call's `amount` is its own, counted up from
- * there, and `floodStop` also answers each call's amount and answer; with `people`, every call is by a new person, whose
- * name begins with it, and an agent of theirs), `floodCount`
+ * there, and `floodStop` also answers each call's amount and answer), `floodCount`
  * (the flood's calls not refused, so far), `floodStop`; for T-M7, `holdFsync` (the copy's next fsync of
  * the journal file waits, inside a flush and holding the write lock; answers
  * once it does) and `releaseFsync`; `failFsync` (once what the copy has queued is on disk, its fsyncs `of` the journal file, `'journal'`,
@@ -736,14 +735,12 @@ const ops = {
     const result = await started.handle.approvals.decide(who, holdId, { decision: 'approve', statementDigest: view.statementDigest });
     return { ms: performance.now() - t0, result };
   },
-  floodStart: async ({ tool, args, concurrency, from, people }) => {
+  floodStart: async ({ tool, args, concurrency, from }) => {
     const state = { running: true, calls: 0, refused: 0, sent: 0, answers: from === undefined ? undefined : [] };
     const lane = async () => {
       while (state.running) {
         const amount = from === undefined ? args.amount : from + state.sent++;
-        const r = people === undefined
-          ? await call(tool, from === undefined ? args : { ...args, amount })
-          : await ops.callFor({ agent: 'agent-' + people + (state.sent += 1), userKey: people + state.sent, tool, args });
+        const r = await call(tool, from === undefined ? args : { ...args, amount });
         state.answers?.push({ amount, ...r });
         state.calls += 1;
         if (r.isError) state.refused += 1;

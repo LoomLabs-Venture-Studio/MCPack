@@ -305,36 +305,6 @@ describe('catch-up between copies (MC-1 … MC-4)', () => {
     expect((await a.store.get('k'))?.version).toBe((await b.store.get('k'))?.version);
   });
 
-  it('MC-1: a batch another copy made stale is judged again and written before this copy gives the write lock back', async () => {
-    const { a, b, path } = await pair();
-    expect(await a.store.commit({ put: { n: 1 } })).toEqual(OK);
-    /** Add one in B, as its callers do: read, queue, and again when another copy wrote first. */
-    let tries = 0;
-    const add = async (): Promise<void> => {
-      for (;;) {
-        tries += 1;
-        const seen = (await b.store.get<number>('n', { fresh: true }))!;
-        if ((await b.store.commit({ expect: { n: seen.version }, put: { n: seen.value + 1 } })).ok) return;
-      }
-    };
-    b.locks.paused = true;
-    const added = add();
-    while (b.locks.pausedTries === 0) await ticks(1);
-    // A writes first, and its next batch is ready before B has the lock: a copy that never rests.
-    const seen = (await a.store.get<number>('n'))!;
-    expect(await a.store.commit({ expect: { n: seen.version }, put: { n: 10 } })).toEqual(OK);
-    a.locks.paused = true;
-    const next = a.store.commit({ expect: { n: (await a.store.get('n'))!.version }, put: { n: 20 } });
-    while (a.locks.pausedTries === 0) await ticks(1);
-    const { flushes } = b.store.journalMetrics();
-    b.locks.paused = false;
-    await added;
-    expect([tries, b.store.journalMetrics().flushes - flushes]).toEqual([2, 1]);
-    a.locks.paused = false;
-    expect(await next).toEqual({ ok: false, conflict: 'version:n' });
-    expect((await recordsOn(path)).filter((r) => r.kind === 'state').map((r) => (r as { value: unknown }).value)).toEqual([1, 10, 11]);
-  });
-
   it('MC-2: the cascade fails the stale batch and exactly the later queued batches that share its keys; they retry', async () => {
     const { a, b } = await pair();
     expect(await a.store.commit({ put: { k1: 'a0', k2: 'a0', k3: 'a0' } })).toEqual(OK);
