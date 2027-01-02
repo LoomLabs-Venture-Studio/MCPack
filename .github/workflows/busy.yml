@@ -3,7 +3,8 @@ name: Busy server
 # Copies of one gate on one journal under a steady stream of calls
 # (test/harness/busy/; plan 22, pieces 8 and 9). At the end three accounts that
 # don't know of each other must agree: what the callers were told, what the tool
-# server received, and the evidence.
+# server received, and the evidence. The tool server is reached over stdio, or
+# over HTTPS, where it also loses answers now and then.
 #
 # On pull requests that touch the test: its self-test. A short run with nothing
 # planted must pass, and each planted fault must be found under its own name.
@@ -21,6 +22,11 @@ on:
       - '.github/workflows/busy.yml'
   workflow_dispatch:
     inputs:
+      transport:
+        description: 'How the gate reaches the tool server'
+        type: choice
+        options: [stdio, https]
+        default: stdio
       minutes:
         description: 'Minutes at the rate the runner carries'
         type: number
@@ -68,7 +74,7 @@ jobs:
         run: npm run busy:self-test
 
   long:
-    name: busy (${{ inputs.minutes }} min)
+    name: busy (${{ inputs.transport }}, ${{ inputs.minutes }} min)
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 350
@@ -91,4 +97,5 @@ jobs:
           HOLD: ${{ inputs.hold }}
           RATE: ${{ inputs.rate }}
           MOST: ${{ inputs.most }}
-        run: npm run busy -- --minutes "$MINUTES" --hold "$HOLD" ${RATE:+--rate "$RATE"} ${MOST:+--most "$MOST"}
+          TRANSPORT: ${{ inputs.transport }}
+        run: npm run busy -- --transport "$TRANSPORT" --minutes "$MINUTES" --hold "$HOLD" ${RATE:+--rate "$RATE"} ${MOST:+--most "$MOST"}
