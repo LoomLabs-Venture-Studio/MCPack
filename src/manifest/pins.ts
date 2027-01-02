@@ -218,6 +218,7 @@ export async function pinsFromUpstream(options: UpstreamPinsOptions): Promise<Pi
     command: options.command,
     args: options.args,
     env: upstreamEnv(options.env),
+    upstream: options.upstream,
   });
   const client = new ClientClass({ ...PINS_CLIENT_NAME });
   try {

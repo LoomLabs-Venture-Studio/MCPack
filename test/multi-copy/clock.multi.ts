@@ -108,7 +108,7 @@ describe('T-T1: a batch held at the write lock across its plan expiry is refused
   it(
     "T-T1: a direct call's reservation waits at the write lock (another process holds it) while the copy's clock reaches the plan's expiresAt exactly: refused by notAfter, nothing dispatched, the plan's version unchanged",
     async () => {
-      const d = copyDeployment(root(), { durableWaitTimeoutMs: 30_000 });
+      const d = copyDeployment(root(), { durableWaitTimeoutMs: 30_000, holdSweepMs: 0 });
       const [a, b] = await copies(d, 2);
       const lock = await startLockHelper(d.root);
       procs.push(lock);
@@ -116,6 +116,7 @@ describe('T-T1: a batch held at the write lock across its plan expiry is refused
       // Copy B declares the plan; copy A spends it.
       const declared = await b!.request<Declared>('declare', { tool: 'pay', calls: 5, seconds: 60 });
       expect(declared.status).toBe('approved');
+      await new Promise((resolve) => setTimeout(resolve, 900));
       const before = await a!.request<PlanState>('plan', { handle: declared.plan_handle });
       expect(before?.status).toBe('approved');
       const notAfter = (await a!.request<{ conflicts: { notAfter: number } }>('metrics')).conflicts.notAfter;
@@ -144,7 +145,7 @@ describe('T-T1: a batch held at the write lock across its plan expiry is refused
   it(
     "T-T1: a plan hold's approval waits at the write lock while the approving copy's clock reaches the plan's expiresAt: refused by notAfter, and the plan is never approved",
     async () => {
-      const d = copyDeployment(root(), { durableWaitTimeoutMs: 30_000 });
+      const d = copyDeployment(root(), { durableWaitTimeoutMs: 30_000, holdSweepMs: 0 });
       const [a, b] = await copies(d, 2);
       const lock = await startLockHelper(d.root);
       procs.push(lock);
@@ -152,6 +153,7 @@ describe('T-T1: a batch held at the write lock across its plan expiry is refused
       // Above the cap: held for the finance role.
       const declared = await b!.request<Declared>('declare', { tool: 'pay', calls: 200_000, seconds: 60 });
       expect(declared.status).toBe('held');
+      await new Promise((resolve) => setTimeout(resolve, 900));
       const before = await a!.request<PlanState>('plan', { handle: declared.plan_handle });
       expect(before?.status).toBe('pending');
       const notAfter = (await a!.request<{ conflicts: { notAfter: number } }>('metrics')).conflicts.notAfter;
@@ -307,13 +309,15 @@ describe('CL-4 (processes): two copies starting at once after a reset request', 
   it(
     'CL-4: after mcpack journal clock-reset, two copies started at once process the request exactly once; both run on the system clock and the expired plan stays expired',
     async () => {
-      const d = copyDeployment(root());
+      // No sweep: it would close the plan at the jumped time, or once it expired.
+      const d = copyDeployment(root(), { holdSweepMs: 0 });
       // A plan for an hour, then records a day ahead.
       const [z] = await copies(d, 1);
       const declared = await z!.request<Declared>('declare', { tool: 'pay', calls: 5, seconds: 3_600 });
       expect(declared.status).toBe('approved');
       await z!.request('setClock', { offsetMs: DAY });
       expect((await z!.request<CallAnswer>('call', { tool: 'note', args: {} })).text).toBe('noted');
+      await new Promise((resolve) => setTimeout(resolve, 1500));
       await z!.close();
 
       let stdout = '';

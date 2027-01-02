@@ -18,6 +18,7 @@ import { startApproverListener } from '../../src/approver/listener.js';
 import { createBuildBackend } from '../../src/backend.js';
 import type { BuildToolDefinition } from '../../src/backend.js';
 import type { Principal } from '../../src/contracts.js';
+import { createAnswers } from '../../src/transport/answers.js';
 import { startAssembled } from '../../src/serve.js';
 import type { Assembled } from '../../src/serve.js';
 import { createGateClock } from '../../src/state/memory-store.js';
@@ -30,7 +31,7 @@ import { cuts, mutate, render, twist } from './generate.js';
 import type { Json, Random } from './generate.js';
 import { check } from './model.js';
 import { HOSTS, ORIGINS, TYPES } from './raw.js';
-import { answersIn, exchange } from './wire.js';
+import { allLeft, answersIn, exchange } from './wire.js';
 import type { Answer } from './wire.js';
 
 const TOKEN = 'canary-token-9c2e';
@@ -51,6 +52,8 @@ interface Ask extends Readonly<Record<'method' | 'target' | 'host' | 'origin' | 
   readonly chunked: boolean;
   /** The client leaves before the last bytes of the body. */
   readonly short: boolean;
+  /** A second `Host` line, before or after the first. */
+  readonly again?: { readonly host: string; readonly before: boolean };
   /** Where the head is split. */
   readonly cuts: readonly number[];
 }
@@ -142,7 +145,7 @@ function makeAsk(r: Random, c: Pick<ApproverCase, 'holds' | 'people'>, on?: numb
     auth: r.chance(0.94) ? 'good' : r.pick(['list', 'caller', 'both', 'near', 'none', 'bare', 'basic', 'cookie', 'junk', 'stranger']),
     method: r.chance(0.98) ? (verb === undefined ? 'GET' : 'POST') : r.pick(['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS']),
     target, body,
-    host: mostly(HOSTS, '127.0.0.1'), origin: mostly(ORIGINS, ''), type: mostly(TYPES, 'application/json'),
+    host: mostly(HOSTS, '127.0.0.1'), ...(r.chance(0.03) ? { again: { host: r.pick(['127.0.0.1', r.pick(Object.keys(HOSTS))]), before: r.chance(0.5) } } : {}), origin: mostly(ORIGINS, ''), type: mostly(TYPES, 'application/json'),
     pad, chunked: r.chance(0.1), short: pad === 0 && r.chance(0.02),
     cuts: r.chance(0.9) ? [] : cuts(r, 400),
   };
@@ -314,6 +317,8 @@ async function meet(): Promise<void> {
 
 let places: Promise<Readonly<Record<'socket' | 'tcp', NetConnectOpts>>> | undefined;
 let stop: () => Promise<void> = async () => undefined;
+/** Where both listeners enter their requests. */
+const entered = createAnswers();
 /** One listener of each kind for the whole campaign, each asking the deployment of the case that runs. */
 async function listen(): NonNullable<typeof places> {
   const dir = mkdtempSync(join(tmpdir(), 'mcpack-fz-'));
@@ -325,7 +330,7 @@ async function listen(): NonNullable<typeof places> {
     },
   });
   const authenticate = (authorization: string | undefined): Promise<Principal> => world.assembled.runtime.authenticate('approver', authorization);
-  const start = (options: object) => startApproverListener({ queue, authenticate, options: { maxBodyBytes: LIMIT, ...options } });
+  const start = (options: object) => startApproverListener({ queue, authenticate, answers: entered, options: { maxBodyBytes: LIMIT, ...options } });
   const [socket, tcp] = [await start({ socketPath: join(dir, 'a.sock') }), await start({ tcp: {} })];
   stop = async () => void (await Promise.all([socket.close(), tcp.close()]));
   return { socket: { path: (socket.address as { socketPath: string }).socketPath }, tcp: tcp.address as { host: string; port: number } };
@@ -354,7 +359,10 @@ async function send(c: ApproverCase, s: State, ask: Ask): Promise<Sent> {
     Host: ask.host, Origin: ask.origin, 'Content-Type': ask.type, Authorization: authorization, Cookie: ask.auth === 'cookie' ? `token=${token}` : '', Connection: 'close',
     ...(chunked ? { 'Transfer-Encoding': 'chunked' } : { 'Content-Length': `${body.length}` }),
   };
-  const head = `${ask.method} ${target} HTTP/1.1\r\n${Object.entries(headers).filter(([, value]) => value !== '').map(([name, value]) => `${name}: ${value}\r\n`).join('')}\r\n`;
+  const lines = Object.entries(headers).filter(([, value]) => value !== '');
+  // `Host` is the first line, and never empty.
+  if (ask.again !== undefined) lines.splice(ask.again.before ? 0 : 1, 0, ['Host', ask.again.host]);
+  const head = `${ask.method} ${target} HTTP/1.1\r\n${lines.map(([name, value]) => `${name}: ${value}\r\n`).join('')}\r\n`;
   const parts = [body.subarray(0, body.length >> 1), body.subarray(body.length >> 1)].filter((part) => part.length > 0);
   const framed = chunked ? [...parts.flatMap((part) => [Buffer.from(`${part.length.toString(16)}\r\n`), part, Buffer.from('\r\n')]), Buffer.from('0\r\n\r\n')] : [body];
   const bytes = Buffer.concat([Buffer.from(head, 'latin1'), ...framed]);
@@ -365,14 +373,24 @@ async function send(c: ApproverCase, s: State, ask: Ask): Promise<Sent> {
   const answer = answers[0] ?? NONE;
   const good = ask.auth === 'good' || ask.auth === 'list' ? who : undefined;
   check(!JSON.stringify(answer).includes(TOKEN), 'no answer holds a token', answer);
-  return { request: { via: c.via, method: ask.method, target, host: ask.host, origin: ask.origin, type: ask.type, body, short, who: good }, answer };
+  return { request: { via: c.via, method: ask.method, target, host: ask.host, origin: ask.origin, type: ask.type, body, short, twoHosts: ask.again !== undefined, who: good }, answer };
 }
 
 function fits(answer: Answer, { status, body }: Outcome): boolean {
   if (answer.status !== status) return false;
-  if (body === undefined) return answer.body === '';
+  if (body === undefined || answer.body === '') return body === undefined && answer.body === '';
   const value = JSON.parse(answer.body) as unknown;
   return typeof body === 'function' ? (body as (value: unknown) => boolean)(value) : isDeepStrictEqual(value, body);
+}
+
+/**
+ * Two requests in one piece, without a token: the refusal of the first ends the connection while the second, already
+ * taken, waits for its turn. Every request above has a connection of its own, which leaves none waiting.
+ */
+async function pipelined(via: 'socket' | 'tcp'): Promise<void> {
+  const one = 'GET /v0/holds HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n';
+  const { answers } = answersIn((await exchange((await (places ??= listen()))[via], Buffer.from(one + one), [])).received);
+  check(answers.length === 1 && answers[0]!.status === 401, 'nothing is answered after a refusal that ends the connection', answers);
 }
 
 /** The `approval` and `dead_letter` records written since the last look. None may hold a token or an argument. */
@@ -501,6 +519,8 @@ async function runCase(c: ApproverCase): Promise<void> {
   }
   const more = await written();
   check(more.length === 0, 'every decision and action is recorded once, refused ones too', more);
+  await pipelined(c.via);
+  await allLeft(entered);
   await world.assembled.handle.destroy();
 }
 

@@ -3,9 +3,9 @@
  * Checks the threat list, `.planning/phases/22-hardening-docs-and-release/22-SECURITY.md`,
  * against the repository. It fails (exit 1) when:
  *
- * - a threat of the threat model (`16-THREAT-MODEL.md` section 2) or of the 21B
- *   contracts (section 9) has no row, or an ID has two rows, however the
- *   second one is spaced, padded or set in bold;
+ * - a threat of the threat model (`16-THREAT-MODEL.md` section 2), of the 21B or
+ *   21C contracts (section 9) or of the 21D design (section 11) has no row, or an
+ *   ID has two rows, however the second one is spaced, padded or set in bold;
  * - a row names a test that doesn't exist, or that never proves anything
  *   because of the test or a `describe` around it: `skip`, `todo`, `fails`
  *   (it passes when its body fails), or a `skipIf` or `runIf` whose condition
@@ -38,8 +38,8 @@ const PHASES = '.planning/phases';
 const LIST = `${PHASES}/22-hardening-docs-and-release/22-SECURITY.md`;
 const MODEL = `${PHASES}/16-sdk2-identity-spike/16-THREAT-MODEL.md`;
 const REMOTE = `${PHASES}/21-response-hook-and-watch-only-mode/21B-CONTRACTS-DRAFT.md`;
-/** 21B's threat n (section 9) is TM-200 + n here. */
-const REMOTE_BASE = 200;
+const HOOK = `${PHASES}/21-response-hook-and-watch-only-mode/21C-CONTRACTS-DRAFT.md`;
+const SERVERS = `${PHASES}/21-response-hook-and-watch-only-mode/21D-DESIGN.md`;
 const STATUSES = ['covered', 'limit', 'planned', 'open'];
 /** A shorter start of a title, or shorter words of a limit, could match by accident. */
 const MIN_WORDS = 12;
@@ -56,6 +56,26 @@ function section(text, start) {
   const end = rest.search(new RegExp(`\\n#{1,${level}} `));
   return end < 0 ? rest : rest.slice(0, end);
 }
+
+/** The threats of a numbered table, in the section from `start`: number n is TM-(base + n) here. */
+const numbered = (path, start, base) => [...section(read(path), start).matchAll(/^\| (\d+) \|/gm)].map((m) => `TM-${base + Number(m[1])}`);
+
+/** The threats of 21D's table, which has no numbers: the nth row is TM-(base + n) here. The table after it lists tests. */
+const inOrder = (path, start, base) =>
+  section(read(path), start)
+    .split('\n| Tests |')[0]
+    .split('\n')
+    .filter((line) => line.startsWith('| '))
+    .slice(1)
+    .map((_, index) => `TM-${base + index + 1}`);
+
+/** Every threat that must have a row, by its source, with how many the source has at least: fewer means that its format changed. */
+const sourcesOf = () => [
+  { path: MODEL, least: 63, ids: [...section(read(MODEL), '## 2. ').matchAll(/^\| (TM-\d+) \|/gm)].map((m) => m[1]) },
+  { path: REMOTE, least: 21, ids: numbered(REMOTE, '## 9. ', 200) },
+  { path: HOOK, least: 6, ids: numbered(HOOK, '## 9. ', 300) },
+  { path: SERVERS, least: 7, ids: inOrder(SERVERS, '## 11. ', 400) },
+];
 
 /**
  * The value of a condition that can't change between runs, as `{ value }`; undefined when it can. A `const` of the same
@@ -202,13 +222,11 @@ function problemsOf(list, release, conditional = []) {
     byId.set(row.id, row);
   }
 
-  // Every threat of the two sources has a row.
-  const expected = [
-    ...[...section(read(MODEL), '## 2. ').matchAll(/^\| (TM-\d+) \|/gm)].map((m) => m[1]),
-    ...[...section(read(REMOTE), '## 9. ').matchAll(/^\| (\d+) \|/gm)].map((m) => `TM-${REMOTE_BASE + Number(m[1])}`),
-  ];
-  if (expected.length < 80) problems.push(`only ${expected.length} threats found in the two sources: has their format changed?`);
-  for (const id of expected) if (!byId.has(id)) problems.push(`${id}: no row`);
+  // Every threat of the four sources has a row.
+  for (const { path, least, ids } of sourcesOf()) {
+    if (ids.length < least) problems.push(`only ${ids.length} threats found in ${path}, not ${least}: has its format changed?`);
+    for (const id of ids) if (!byId.has(id)) problems.push(`${id}: no row`);
+  }
   const plannedIds = new Set(section(read(REMOTE), '### 8.2 ').match(/\b(?:HU-[A-Z]\d+|TU-\d+)\b/g));
 
   for (const { id, cells, code, proof, checked, status } of rows) {
@@ -289,8 +307,11 @@ function selfTest(list) {
   const limit = rowWith('limit');
   const planned = rowWith('planned');
   const swap = (from, to) => list.replace(from, () => to);
+  const wrong = countsOf(rowsOf(list)).planned + countsOf(rowsOf(list)).open + 1;
   const cases = [
     ['a row removed', swap(`${rowsOf(list)[0].id} |`, 'TM-999 |'), /: no row$/m],
+    ["the row of 21C's last threat removed", swap('| TM-306 |', '| TM-998 |'), /^TM-306: no row$/m],
+    ["the row of 21D's last threat removed", swap('| TM-407 |', '| TM-998 |'), /^TM-407: no row$/m],
     ['a row twice', swap(covered, `${covered}\n${covered}`), /: two rows$/m],
     ['a test renamed', swap(covered, covered.replace(/(\.ts` › ")/, '$1no test has this title ')), /: no such test: /m],
     ['a test file gone', swap(covered, covered.replace(/`[^`]*test\/[^`]+`( › )/, '`test/gone.test.ts`$1')), /: no such file: test\/gone/m],
@@ -298,7 +319,7 @@ function selfTest(list) {
     ['a covered row without its test', swap(covered, covered.replace(/`[^`]+` › "[^"]+"/g, 'none')), /: covered, but it names no test/m],
     ['a limit the docs don\'t state', swap(limit, limit.replace(/(\.md` › ")/, '$1words no page has ')), /: the docs don't say it: /m],
     ['a limit without its page', swap(limit, limit.replace(/`[^`]+` › "[^"]+"/g, 'none')), /: a limit, but it names no public page/m],
-    ['a wrong count', swap(/^threats_open: \d+$/m, 'threats_open: 0'), /^threats_open is 0 /m],
+    ['a wrong count', swap(/^threats_open: \d+$/m, `threats_open: ${wrong}`), new RegExp(`^threats_open is ${wrong} `, 'm')],
   ];
   if (planned !== undefined) {
     cases.push(['an unknown planned test', swap(planned, planned.replace(/HU-[A-Z]\d+|TU-\d+/, 'HU-Z99')), /: HU-Z99 isn't a test/m]);

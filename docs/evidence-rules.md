@@ -80,7 +80,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.deployment_limit` | `plan` (deny) | The deployment's open plans and pending holds are at their limit (10,000 by default). |
 | `plan.approvers_incompatible` | `plan` (deny) | The caps hold the plan for one set of approver roles and the risk engine holds it naming a role that isn't exactly that set, so one hold can't ask both. The engine's rule IDs are kept after this rule. |
 | `plan.engine_deny` | `plan` (deny) | The risk engine denied the plan, or failed: an engine error or timeout fails closed. The engine's own rule IDs are kept after this rule. |
-| `plan.expired` | `denied`; `completed`, `dead_letter` (deny) | The plan has expired. Also on a run on approval whose plan expired before it ran, and on a retried uncertain call whose plan expired. |
+| `plan.expired` | `denied`; `completed`, `dead_letter` (deny) | The plan has expired. Once a compaction has dropped the plan, its handle gives `plan.unknown`. Also on a run on approval whose plan expired before it ran, and on a retried uncertain call whose plan expired. |
 | `plan.expired_at_commit` | `denied` | The plan expired between the plan check and the reservation's commit. Nothing was reserved. |
 | `plan.handle_not_string` | `denied` | The tool needs a plan, and the call's `plan_handle` isn't a string. |
 | `plan.invalid_request` | `plan` (deny) | The `declare_intent` arguments aren't a valid plan request. |
@@ -94,7 +94,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.not_the_holds` | `completed`, `dead_letter` (deny) | A run on approval: the held request has no plan handle, or its handle names another plan than the hold's. With `hold.plan_expired`. |
 | `plan.not_usable` | `denied` | A retry of an uncertain call found its plan gone, not approved, under another rulebook, without the tool, or replaced. Nothing ran again. |
 | `plan.open_limit` | `plan` (deny) | The person already has the most open plans allowed (32 by default). |
-| `plan.other_principal_or_closed` | `denied`; `completed`, `dead_letter` (deny) | The handle names another caller's plan, or a closed one: its plan hold was denied, or a key switch closed it. |
+| `plan.other_principal_or_closed` | `denied`; `completed`, `dead_letter` (deny) | The handle names another caller's plan, or a closed one that hasn't expired: its plan hold was denied, a key switch closed it, or it had expired by a clock that ran ahead and was reset since. |
 | `plan.over_cap_limit` | `denied`; `completed`, `dead_letter` (deny) | The call would go over a plan limit the agent didn't ask for: one taken from the role's cap, or a default. The caller gets the generic refusal, so the cap stays secret. |
 | `plan.over_limits` | `denied`; `completed`, `dead_letter` (deny) | The call would go over the calls or the measure the agent asked for in its plan. |
 | `plan.pending` | `denied` | The plan is still waiting for approval. |
@@ -112,7 +112,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.tool_forbidden` | `plan` (deny) | The rulebook forbids a tool in the plan for the caller's role. |
 | `plan.tool_not_in_plan` | `denied` | The called tool isn't in the plan. |
 | `plan.tool_not_visible` | `plan` (deny) | The plan names a tool the caller's role can't see, or one MCPack doesn't serve. |
-| `plan.unknown` | `denied`; `completed`, `dead_letter` (deny) | No plan has this handle. |
+| `plan.unknown` | `denied`; `completed`, `dead_letter` (deny) | No plan has this handle: it was never given out, or its plan ended and a compaction dropped it. |
 | `plan.unused_burst` | `plan` (allow) | An alert, in the same batch as the declare's own record: the person had let the burst count of approved plans expire unused (10 in an hour by default). The declare goes on, and the count starts again. |
 | `plan.upstream_changed` | `expired`, `plan` (deny); `denied` | The same as `hold.upstream_changed`, for a plan hold or a plan. A call naming such a plan is refused, and the agent declares again. |
 | `plan.watch_only` | `denied`; `completed`, `dead_letter` (deny) | An enforcing deployment found a plan that a watch copy approved, which no person did. The plan is refused as an expired one and nothing runs: the agent declares again. Also on a run on approval and on a retried uncertain call. |
@@ -156,7 +156,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.threshold` | `held` | The rulebook holds the call: its measure plus the person's usage in the window is over the tool's `approvalThreshold` (0 holds every call). |
 | `hold.too_many_rules` | `denied` | The call would be held, but more than 16 distinct rules fired for the hold, counted on the engine's full list before its own cap of 16. The record names this rule first, then the hits the engine kept (cut to 16, with `cut: ["rulesFired"]`). |
 | `hold.tool_error` | `uncertain`, `completed` | A run on approval of a tool with side effects returned an error: an error result, a build-mode handler's own throw, or a JSON-RPC error from the wrapped server or upstream. The error is kept for the operator, and the run becomes a dead letter. |
-| `hold.tool_not_available` | `completed`, `dead_letter` (deny) | A run on approval was refused: under the current role mapping, the caller's role no longer sees the tool. With `role.not_visible`. |
+| `hold.tool_not_available` | `completed`, `dead_letter` (deny) | A run on approval was refused: under the current role mapping, the caller's role no longer sees the tool, or the gate no longer serves it. With `role.not_visible`. |
 | `hold.uncertain` | `uncertain`, `completed` | A run on approval's outcome is unknown, and it becomes a dead letter. With its cause: `hold.handler_timeout`, `hold.lost_reply`, `hold.copy_died`, `hold.switch` or `hold.tool_error`. On a `completed` record: a tool error after an operator's settlement. |
 | `hold.upstream_changed` | `expired`; `completed`, `dead_letter` (deny) | A held call was still waiting when MCPack started with another `id`, address or credential for its tool server, or for one that its plan names (for a stdio upstream: another command, argument, variable or secret), or without the tool of your own that it names, so it was ended; the agent asks again. On a run on approval or a run-again: refused for the same reason. The record doesn't say what changed. |
 
@@ -187,7 +187,7 @@ Each decision an approver makes on a hold is an `approval` record, and so is eac
 
 ### `dead_letter.*`: operators' actions
 
-A run whose outcome is unknown is a dead letter, which only an operator settles or runs again. Each action, and each action MCPack refuses, is a `dead_letter` record. A refused action changes nothing, and is recorded only when the operator is a usable principal.
+A run whose outcome is unknown is a dead letter, which only an operator settles or runs again. Each action, and each action MCPack refuses, is a `dead_letter` record. On `approval` and `dead_letter` records, `outcome` `allow` means the decision or action was taken, and `deny` means a denial or a refusal; `dead_letter.retention_ended` is `deny`. A refused action changes nothing, and is recorded only when the operator is a usable principal.
 
 | Rule ID | Records | Meaning |
 |---|---|---|
@@ -252,7 +252,7 @@ These are the causes of a refusal because evidence couldn't be written (decision
 
 | Rule ID | Records | Meaning |
 |---|---|---|
-| `role.not_visible` | `denied`; `completed`, `dead_letter` (deny) | The caller's role doesn't see the tool, and the caller is told `Unknown tool`. On a run on approval: under the current role mapping, the caller's role no longer sees it; with `hold.tool_not_available`. |
+| `role.not_visible` | `denied`; `completed`, `dead_letter` (deny) | The caller's role doesn't see the tool, and the caller is told `Unknown tool`. On a run on approval: under the current role mapping, the caller's role no longer sees it, or the gate no longer serves it; with `hold.tool_not_available`. |
 
 ### `tool.*`: the tools MCPack serves
 

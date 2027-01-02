@@ -41,6 +41,7 @@ import { runStartupSwitch } from '../../src/journal/switch.js';
 import type { SwitchReport } from '../../src/journal/switch.js';
 import { keyCheckValue } from '../../src/keys/provider.js';
 import type { LoadedKey, LoadedKeyRing } from '../../src/keys/provider.js';
+import { sweepPlans } from '../../src/plans/over-time.js';
 import { snapshotRoleConfig } from '../../src/roles.js';
 import type { Rulebook } from '../../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../../src/rulebook/validate.js';
@@ -182,6 +183,8 @@ export interface StartGateOptions {
   readonly roles?: Readonly<Record<string, { readonly tools: readonly string[] }>>;
   /** What a tool answers (also once {@link JournalGate.release} lets a hanging call go). Default `done <tool>`. */
   readonly answer?: (tool: string) => unknown;
+  /** The gate's own sweep timer. Default 0: none, and a test sweeps by {@link JournalGate.sweep}. */
+  readonly holdSweepMs?: number;
 }
 
 /** One start of the gate over a journal home. */
@@ -293,7 +296,7 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
     contentKey: () => keys.content,
     principalKey: () => keys.principal,
     requestKey: () => keys.request,
-    holdSweepMs: 0,
+    holdSweepMs: options.holdSweepMs ?? 0,
     // As serve.ts: an engine's response hook works with sessions in use.
     ...(options.riskEngine === undefined ? {} : { riskEngine: options.riskEngine, sessions: { log: (line: string) => void home.logs.push(line) } }),
     ...(options.evidenceProfile === undefined ? {} : { evidenceProfile: options.evidenceProfile }),
@@ -355,16 +358,19 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
       hanging.clear();
       for (const go of waiting.splice(0)) go();
     },
-    // As the gate's sweep (gate.ts): a dead letter is kept for its tool's retention.
-    sweep: () =>
-      createHoldStore({
+    // As the gate's sweep (gate.ts): a dead letter is kept for its tool's retention; then the plans that have expired.
+    async sweep() {
+      const report = await createHoldStore({
         store,
         contentKey: () => keys.content,
         principalKey: () => keys.principal,
         requestKey: () => keys.request,
         now: () => clock.now(),
         deadLetterMs: (tool) => deadLetterRetentionMs(Object.hasOwn(rb.tools, tool) ? rb.tools[tool] : undefined),
-      }).sweep(),
+      }).sweep();
+      await sweepPlans(store, { now: clock.now() });
+      return report;
+    },
     settled,
     advance(ms) {
       home.clock.t += ms;

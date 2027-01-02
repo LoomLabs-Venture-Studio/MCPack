@@ -1,8 +1,9 @@
-/** The lines of the front door and of the gate's decisions a campaign reached (22-4, 22-5), from V8's own counts, so a blind spot of the generator shows. */
+/** The lines of the files the targets are about that a campaign reached (22-4 to 22-6), from V8's own counts, so a blind spot of the generator shows. */
 import { findSourceMap } from 'node:module';
 import { Session } from 'node:inspector/promises';
 
-const FILES = ['transport/raw-scan', 'transport/id-echo', 'transport/ingress', 'transport/stdio', 'transport/http-edge', 'approver/routes', 'approver/listener', 'approvals/rule-ar', 'pipeline/stages', 'pipeline/reserve', 'pipeline/rolling', 'pipeline/refusals', 'plans/admission', 'plans/declare', 'plans/plan-store', 'canonical', 'rulebook/target'];
+const FILES = ['transport/raw-scan', 'transport/id-echo', 'transport/ingress', 'transport/stdio', 'transport/http-edge', 'approver/routes', 'approver/listener', 'approvals/rule-ar', 'pipeline/stages', 'pipeline/reserve', 'pipeline/rolling', 'pipeline/refusals', 'plans/admission', 'plans/declare', 'plans/plan-store', 'canonical', 'rulebook/target',
+  'transport/upstream-http', 'transport/upstream-messages', 'transport/upstream-secrets', 'http-sessions', 'http-backend', 'meta/result', 'engine/response', 'engine/answer-check', 'engine/projection', 'session/record', 'session/store', 'journal/recover', 'journal/format', 'journal/chain'];
 
 /** Starts counting; the function it gives back stops and reports. A line counts when it holds code; any part of it run is enough. */
 export async function startCoverage(): Promise<() => Promise<string>> {

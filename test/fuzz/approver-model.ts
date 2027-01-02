@@ -74,6 +74,8 @@ export interface Request extends Readonly<Record<'via' | 'method' | 'target' | '
   readonly body: Buffer;
   /** Not all of it came. */
   readonly short: boolean;
+  /** It has a second `Host` line. */
+  readonly twoHosts: boolean;
   /** Whom the token names, when it is good for this API. */
   readonly who: Who | undefined;
 }
@@ -351,9 +353,12 @@ export function swept(s: State): { readonly after: State; readonly records: read
 /** Every answer the text allows to `q`; the order of the listener's own refusals is left open. */
 export function expected(s: State, q: Request): Outcome[] {
   const early: Outcome[] = [];
-  if (q.via === 'tcp' ? HOSTS[q.host] !== true || ORIGINS[q.origin] !== true : q.origin !== '') early.push(other(s, 403));
   // Node itself answers a target that is neither a path nor a URL.
-  if (!q.target.startsWith('/')) early.push({ status: 400, body: undefined, after: s });
+  const unread: Outcome[] = q.target.startsWith('/') ? [] : [{ status: 400, body: undefined, after: s }];
+  // On TCP a second `Host` line is refused before anything else is looked at. The socket doesn't look at `Host`.
+  if (q.via === 'tcp' && q.twoHosts) return [...unread, error(s, 400, 'invalid_request')];
+  if (q.via === 'tcp' ? HOSTS[q.host] !== true || ORIGINS[q.origin] !== true : q.origin !== '') early.push(other(s, 403));
+  early.push(...unread);
   const [, route, id, verb, query] = /^\/v0\/(holds|dead-letters)(?:\/([\w-]{1,128})(?:\/(decision|action))?)?(?:\?(.*))?$/s.exec(q.target) ?? [];
   if (route === undefined || (id !== undefined && query) || (verb !== undefined && (verb === 'decision') !== (route === 'holds'))) return [...early, error(s, 404, 'not_found')];
   if (q.method !== (verb === undefined ? 'GET' : 'POST')) early.push(other(s, 405));

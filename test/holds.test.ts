@@ -993,9 +993,11 @@ describe('holds through the gate, and the hold sweep', () => {
     current = fence;
     await g.tick(1000);
     expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 1, expired: 2, errors: 0 });
-    expect(batches).toHaveLength(2);
+    // The two holds, then their plan, which expired with them.
+    expect(batches).toHaveLength(3);
     for (const batch of batches) expect(batch.expect).toMatchObject(fence);
     expect(await statuses()).toEqual(['expired', 'expired']);
+    expect(Object.values(batches[2]!.put)).toMatchObject([{ status: 'closed', tools: ['push'] }]);
   });
 
   it('19-FIX-duties I-2: the fence reads null in the middle of a sweep: it stops there, and no error is counted', async () => {

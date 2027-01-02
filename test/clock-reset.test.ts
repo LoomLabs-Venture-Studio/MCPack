@@ -45,6 +45,7 @@ import { COPY_RUNNING, MCPACK_EXIT, MCPACK_USAGE, noConfirmation, NOTHING_TO_RES
 import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
+import { sweepPlans } from '../src/plans/over-time.js';
 import { expirePlansAtReset, planKeyOf } from '../src/plans/plan-store.js';
 import { PLAN_HINT_TEXTS, CLOCK_UNAVAILABLE_TEXT } from '../src/pipeline/refusals.js';
 import { snapshotRoleConfig } from '../src/roles.js';
@@ -829,6 +830,39 @@ describe('FU-07: recovering from a forward clock step with mcpack journal clock-
 
     // Nothing more to reset: the system clock is past the lowered mark.
     expect(await cli(['journal', 'clock-reset', d.dir, '--yes'], T0 + 4 * HOUR)).toMatchObject({ code: MCPACK_EXIT.refused, stderr: `mcpack: ${NOTHING_TO_RESET}\n` });
+  });
+});
+
+describe('FU-07: plans and the sweep around a clock jump', () => {
+  it('a plan the sweep closed at the jumped time stays closed through the reset and the next sweep; one it had not reached is set to the request\'s time; neither can be used', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const d = deployment();
+    const a = await d.start(T0);
+    const sweep = async (copy: Copy): Promise<void> => sweepPlans(copy.assembled.journal!.store()!, { now: copy.assembled.gate.now() });
+    const swept = await a.declare(2, 6 * 3_600);
+    const missed = await a.declare(2, 12 * 3_600);
+    a.wall = T0 + 8 * HOUR;
+    await sweep(a);
+    a.wall = T0 + DAY;
+    const during = await a.declare(2, 3_600);
+    await a.stop();
+    expect((await cli(['journal', 'clock-reset', d.dir, '--yes'], T0 + 2 * HOUR)).code).toBe(MCPACK_EXIT.ok);
+
+    const b = await d.start(T0 + 2 * HOUR + SECOND);
+    expect(b.assembled.gate.now()).toBe(T0 + 2 * HOUR + SECOND);
+    expect(await b.plan(swept.plan_handle!)).toMatchObject({ status: 'closed', expiresAt: T0 + 6 * HOUR });
+    expect(await b.plan(missed.plan_handle!)).toMatchObject({ status: 'approved', expiresAt: T0 + 2 * HOUR });
+    expect(b.log[0]).toBe(clockResetLine(T0 + DAY, T0 + 2 * HOUR + SECOND, 1));
+    for (let i = 0; i < 2; i += 1) {
+      // Closed, and by the gate's time not yet expired again: it answers as any closed plan, and can't be used.
+      expect(plain(await b.call('pay', { plan_handle: swept.plan_handle }))).toBe(PLAN_HINT_TEXTS.invalid);
+      expect(plain(await b.call('pay', { plan_handle: missed.plan_handle }))).toBe(PLAN_HINT_TEXTS.expired);
+      await sweep(b);
+      expect(await b.plan(missed.plan_handle!)).toMatchObject({ status: 'closed' });
+    }
+    // Made during the jump: it keeps its later expiry, as before, and the sweep leaves it.
+    expect(await b.call('pay', { plan_handle: during.plan_handle })).toBe('paid');
+    await b.stop();
   });
 });
 
