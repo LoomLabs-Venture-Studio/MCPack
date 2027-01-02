@@ -527,6 +527,8 @@ async function prepareApprover(input: ApproverListenerInput, env: ListenerEnviro
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     // 1. Host and Origin (TCP); no Origin at all on the socket.
     if (place.kind === 'tcp') {
+      // A second `Host` line is refused (RFC 9112 3.2): `headers.host` keeps only the first.
+      if ((req.headersDistinct.host?.length ?? 0) > 1) return writeEarly(req, res, ANSWERS.repeatedHost);
       if (!validateHostHeader(req.headers.host, options.allowedHosts).ok) return writeEarly(req, res, ANSWERS.forbidden);
       if (!validateOriginHeader(req.headers.origin, options.allowedOrigins).ok) return writeEarly(req, res, ANSWERS.forbidden);
     } else if (req.headers.origin !== undefined) {

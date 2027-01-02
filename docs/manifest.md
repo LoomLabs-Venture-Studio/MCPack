@@ -247,8 +247,8 @@ Every startup refusal throws an `Error` whose text starts with `MCPack:`.
 
 | Case | Text |
 |---|---|
-| Inline rulebook in enforce mode | `MCPack: config.rulebook is inline, but enforce mode needs a sealed rulebook: put it in the manifest and set config.manifest = { file, hash }. Run: mcpack manifest hash <file>.` |
-| Risk engine without a manifest | `MCPack: config.riskEngine is set, but enforce mode needs a sealed manifest: …` |
+| Inline rulebook | `MCPack: config.rulebook is inline, but a gate needs a sealed rulebook, in watch and enforce mode: put it in the manifest and set config.manifest = { file, hash }. Run: mcpack manifest hash <file>.` |
+| Risk engine without a manifest | `MCPack: config.riskEngine is set, but a gate needs a sealed manifest, in watch and enforce mode: …` |
 | Rulebook in both places | `MCPack: config.rulebook and config.manifest are both set, but a sealed deployment's rulebook is the manifest's (manifest.rulebook). Remove config.rulebook.` |
 | Hash mismatch | `MCPack: the manifest's hash is sha384:… but config.manifest.hash is sha384:…. If the change was reviewed, update config.manifest.hash.` |
 | Tool drift | `MCPack: tool surface drift: …` with the entry to paste or remove (above) |

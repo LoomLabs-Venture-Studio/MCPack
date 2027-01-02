@@ -156,7 +156,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.threshold` | `held` | The rulebook holds the call: its measure plus the person's usage in the window is over the tool's `approvalThreshold` (0 holds every call). |
 | `hold.too_many_rules` | `denied` | The call would be held, but more than 16 distinct rules fired for the hold, counted on the engine's full list before its own cap of 16. The record names this rule first, then the hits the engine kept (cut to 16, with `cut: ["rulesFired"]`). |
 | `hold.tool_error` | `uncertain`, `completed` | A run on approval of a tool with side effects returned an error: an error result, a build-mode handler's own throw, or a JSON-RPC error from the wrapped server or upstream. The error is kept for the operator, and the run becomes a dead letter. |
-| `hold.tool_not_available` | `completed`, `dead_letter` (deny) | A run on approval was refused: under the current role mapping, the caller's role no longer sees the tool. With `role.not_visible`. |
+| `hold.tool_not_available` | `completed`, `dead_letter` (deny) | A run on approval was refused: under the current role mapping, the caller's role no longer sees the tool, or the gate no longer serves it. With `role.not_visible`. |
 | `hold.uncertain` | `uncertain`, `completed` | A run on approval's outcome is unknown, and it becomes a dead letter. With its cause: `hold.handler_timeout`, `hold.lost_reply`, `hold.copy_died`, `hold.switch` or `hold.tool_error`. On a `completed` record: a tool error after an operator's settlement. |
 | `hold.upstream_changed` | `expired`; `completed`, `dead_letter` (deny) | A held call was still waiting when MCPack started with another `id`, address or credential for its tool server, or for one that its plan names (for a stdio upstream: another command, argument, variable or secret), or without the tool of your own that it names, so it was ended; the agent asks again. On a run on approval or a run-again: refused for the same reason. The record doesn't say what changed. |
 
@@ -187,7 +187,7 @@ Each decision an approver makes on a hold is an `approval` record, and so is eac
 
 ### `dead_letter.*`: operators' actions
 
-A run whose outcome is unknown is a dead letter, which only an operator settles or runs again. Each action, and each action MCPack refuses, is a `dead_letter` record. A refused action changes nothing, and is recorded only when the operator is a usable principal.
+A run whose outcome is unknown is a dead letter, which only an operator settles or runs again. Each action, and each action MCPack refuses, is a `dead_letter` record. On `approval` and `dead_letter` records, `outcome` `allow` means the decision or action was taken, and `deny` means a denial or a refusal; `dead_letter.retention_ended` is `deny`. A refused action changes nothing, and is recorded only when the operator is a usable principal.
 
 | Rule ID | Records | Meaning |
 |---|---|---|
@@ -252,7 +252,7 @@ These are the causes of a refusal because evidence couldn't be written (decision
 
 | Rule ID | Records | Meaning |
 |---|---|---|
-| `role.not_visible` | `denied`; `completed`, `dead_letter` (deny) | The caller's role doesn't see the tool, and the caller is told `Unknown tool`. On a run on approval: under the current role mapping, the caller's role no longer sees it; with `hold.tool_not_available`. |
+| `role.not_visible` | `denied`; `completed`, `dead_letter` (deny) | The caller's role doesn't see the tool, and the caller is told `Unknown tool`. On a run on approval: under the current role mapping, the caller's role no longer sees it, or the gate no longer serves it; with `hold.tool_not_available`. |
 
 ### `tool.*`: the tools MCPack serves
 

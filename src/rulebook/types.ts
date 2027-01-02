@@ -70,7 +70,8 @@ export interface Rulebook {
   /** In enforce mode EVERY tool must have an entry; `{ needsPlan: false }` for harmless tools. */
   readonly tools: Readonly<Record<string, ToolRule>>;
   /**
-   * Automatic-approval caps for plans: '*' is the default table, other keys are role names. Secret.
+   * Automatic-approval caps for plans: '*' is the default table, other keys are role names. No answer names one, but
+   * approved versus held says which side of it a request was on (docs/limits.md).
    * A role table overrides '*' per tool; a tool missing from the role table falls back to '*';
    * a tool in neither is always plan-held (D-18-33).
    */

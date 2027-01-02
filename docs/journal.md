@@ -199,6 +199,7 @@ Copies on several machines, for example behind a load balancer, would each keep 
 - **Fairness.** A busy copy that writes batch after batch gives the lock up for 0.2 ms after a flush when another copy has written in the last 5 seconds, so an occasional copy isn't kept waiting. A copy alone never waits.
 - **Gate time** is shared too: see [the gate's clock](#the-gates-clock).
 - **A copy that is paused or stuck while it holds the write lock stops the whole deployment.** No other copy takes the lock over. Until that copy goes on or its process ends, every copy refuses gated calls, plans and approvals once their wait runs out (`durableWaitTimeoutMs`), and a new copy doesn't start. Find the process (`ps` shows a stopped one as `T`), then let it go on (`kill -CONT`) or end it (`kill -9`; a plain `kill` doesn't reach a stopped process): the system then frees the lock and the other copies go on by themselves. Look again at any hold approved meanwhile: it can end `uncertain` without having run.
+- **Give your supervisor a pause between restarts** (systemd `RestartSec=`). A start that fails and is restarted at once holds the journal's write lock for most of the time, and the copies that serve refuse calls.
 
 ### Single duties
 
@@ -395,7 +396,7 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 
 | Case | Text |
 |---|---|
-| Journal missing | `MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.` |
+| Journal missing | `MCPack: config.journal.dir is required when a rulebook or a risk engine is configured, in watch and enforce mode: quotas, holds and evidence are kept on disk.` |
 | Not absolute | `MCPack: config.journal.dir must be an absolute path, but it is "…".` |
 | Ownership or mode | `MCPack: the journal directory must belong to this user with mode 0700, but it has mode 0755.` |
 | Network or virtual filesystem | `MCPack: the journal directory is on a network or virtual filesystem (9p), where locks and flushes aren't reliable. Use a local disk (for example ext4, xfs or APFS).` |
