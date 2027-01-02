@@ -969,12 +969,12 @@ export function normaliseRulebook(raw: unknown, context: RulebookContext): Norma
     if (missing.length > 0) {
       fail(
         `${path}.tools`,
-        `has no entry for ${missing.map(q).join(', ')}. In enforce mode every tool needs one; ` +
+        `has no entry for ${missing.map(q).join(', ')}. Every tool needs one, in watch and enforce mode; ` +
           'use { needsPlan: false } for a harmless tool.',
       );
     }
     if (!context.keys) {
-      fail(path, 'is set in enforce mode, but config.keys is missing; plans and holds need the deployment keys.');
+      fail(path, 'is set, but config.keys is missing; plans and holds need the deployment keys, in watch and enforce mode.');
     }
   }
 

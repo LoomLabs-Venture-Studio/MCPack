@@ -42,7 +42,7 @@ Limits you should know before you rely on it:
 - **Declared is the operator's word.** `declared` and `unreadable` are never shown as `pass`. They don't refuse a start on their own, because the `declaration` check, which must pass, covers them.
 - **It checks the launch, not what the upstream does.** The upstream's tool pins check what it says, the `upstream` check checks what runs. A proxy upstream's start and its `initialize` and `tools/list` happen before the generation check and the pins can be judged (they need the running upstream), with its credentials. **An upstream whose start or discovery acts on something outside itself (a send, a write, a charge) isn't supported in enforce mode.** MCPack can't check this, as it can't check the tools themselves.
 - **Give a stdio server you don't trust like the gate [its own user](#the-tool-server-as-its-own-user).** A gate of its own isn't enough: a server MCPack starts can read that gate's keys and change its journal. An upstream also sees every inner request of every caller of its gate.
-- **Evidence files aren't yours to rotate by hand.** Don't rotate, move or replace files in the evidence directory while MCPack runs: the sink doesn't notice a replaced file and keeps appending to the old one. In enforce mode the agent's user can't write there (it is in the private set, below).
+- **Evidence files aren't yours to rotate by hand.** Don't rotate, move or replace evidence files by hand while MCPack runs. The file sink opens a newest file again when it finds it replaced under its name at its next write, but other changes by hand aren't promised to be noticed. In enforce mode the agent's user can't write there (it is in the private set, below).
 
 ## The reference layout
 
@@ -284,7 +284,7 @@ The detail is fixed text. Operator paths are display-escaped, and no secret or e
 | `ancestor_user` | `process <pid> ("<name>"), an ancestor, runs as the gate's user <uid>; start the gate through the launcher, which must exec Node` / `the gate's ancestors changed during each of <n> walks (a process vanished mid-walk)` / `process <pid>, an ancestor, can't be read` / `the gate's user IDs can't be read` / `process <pid>, an ancestor, hides its user IDs (/proc is mounted hidepid); config.enforce.declaration.noAgentRunsAsGateUser covers it` |
 | `owner` | `<path> belongs to user <uid>, not root` (or `not user <uid>`) / `<path> is a symbolic link` / `<component> belongs to user <uid>` / `<link> in the code tree leads outside it` / `<path> is on Windows storage` / `<path> can't be examined (<code>)` / `the code trees have more than 100,000 entries` |
 | `mode` | `<path> has mode <octal>; it must have no group or other access` / `<component> is writable by group or others` / `<path> has an ACL entry allowing another user or group` / `the ACLs of <path> can't be listed` |
-| `secrets` | `the key file <path> is on a disk in plain text: keep it only in memory, or give config.keys a KeyProvider` / `upstream "<id>": the secret file for <NAME> (<path>) is on a disk in plain text: keep it only in memory` (`secret file <n>` for a header; `the secret file <path> is on a disk …` for a file `mcpack enforce check --secret` names) / `config.keys holds the keys themselves: give a KeyProvider that fetches them, or fileKeyProvider with a file in memory` / `config.enforce.launcher.env names <NAME>, which looks like a credential, in plain text in the launcher: give a tool server's in secretFiles, and your own through a KeyProvider` / `<path> isn't there: a file in memory is gone after a restart, so put it back first` / `<path>: MCPack can't tell on this system whether a file is in memory`. The first finding, then `(and <n> more)` |
+| `secrets` | `the key file <path> is on a disk in plain text: keep it only in memory, or give config.keys a KeyProvider` / `upstream "<id>": the secret file for <NAME> (<path>) is on a disk in plain text: keep it only in memory` (`secret file <n>` for a header; `the secret file <path> is on a disk …` for a file `mcpack enforce check --secret` names) / `config.keys holds the keys themselves: give a KeyProvider that fetches them, or fileKeyProvider with a file in memory` / `config.enforce.launcher.env names <NAME>, which looks like a credential, in plain text in the launcher: give a tool server's in secretFiles, and your own through a KeyProvider` / `<path> isn't there: a file in memory is gone after a restart, so put it back first` / `<path>: MCPack can't tell on this system whether a file is in memory` / `<path>: MCPack was refused permission to ask whether a file is in memory`. The first finding, then `(and <n> more)` |
 | `launcher` | `config.enforce isn't given` / `the working directory isn't config.enforce.launcher.cwd` / `the command line differs from config.enforce.launcher.command at element <n>` / `Node option <option> isn't on the allow-list` / `the environment has <n> names config.enforce.launcher.env doesn't list` / `…lacks <n> names …lists` / `the environment has <n> values that differ` / `the script isn't an absolute path of a regular file` |
 | `upstream` | `config.enforce.upstreamCode isn't given; a proxy deployment needs it in enforce mode` / `upstream "<id>": its command <command> isn't an absolute path` / `upstream "<id>" runs <command>, which isn't Node or a native executable inside config.enforce.upstreamCode` / `…, which isn't an executable for this machine (<wanted>)` / `…, which config.enforce.upstreamCode doesn't name itself` / `…, an interpreter, launcher or process wrapper MCPack refuses in enforce mode` / `upstream "<id>": Node option <option> isn't on the allow-list` / `upstream "<id>": its entry point <path> isn't inside config.enforce.upstreamCode` / `upstream "<id>": its argument <path> belongs to user <uid>` / `upstream "<id>": args[<n>] (<path>) would be created in <dir>, which belongs to user <uid>: use a folder owned by the gate's user that no one else can write to` / `upstream "<id>": env names <NAME>, a launch-sensitive variable` / `upstream "<id>": <path> can't be examined (<code>)` / `upstream "<id>": config.enforce.declaredPrograms names <program>, which doesn't lead to its command <command>` |
 | `sudo` | `<file>:<line> lets another user run something other than the launcher with no arguments as the gate's user` / `<file>:<line> can't be judged` / `<file>:<line> includes <path>, which doesn't exist` / `<file>:<line> grants an administrator's right` (`declared`) / `<path> can't be read` (`unreadable`) / `/etc/nsswitch.conf:<line> names a sudoers source other than files` (`unreadable`) / `/etc/sudo.conf:<line> names a sudo policy other than /etc/sudoers` (`unreadable`) / `/etc/sudo.conf:<line> developer_mode lets sudo load plugins root doesn't own` |
@@ -433,6 +433,8 @@ rm -r "$d"
 **Name only `--with-key=tpm2`.** The default, `auto`, can quietly use a key file on the same disk (`/var/lib/systemd/credential.secret`) when it finds no chip, and then whoever takes the disk can open the files. MCPack can't see that. `tpm2` fails instead.
 
 **`--tpm2-pcrs=` binds the files to the chip alone.** By default they are also tied to the Secure Boot state (PCR 7), and after an update of it they don't open. Bound to the chip alone they still do, and another chip still can't open them. This was tried with a virtual chip, not a real one.
+
+**Bound to the chip alone, whoever has the whole machine and can start another system on it may be able to open them.** This wasn't tried. A disk password stops reading the files from the disk, but then a restart waits for someone to type it. A firmware password can stop the machine starting another system. Binding to PCR 7 as well helps when Secure Boot is turned off or its keys are changed, not necessarily against another system signed under the same keys, and after an update of the Secure Boot state the files don't open and have to be made again.
 
 **The service.** One `LoadCredentialEncrypted=` line and one name after `ExecStart=` for each file:
 
@@ -846,7 +848,7 @@ This is about a tool server MCPack starts itself, which runs as the gate's own u
 - in enforce mode, [in memory](#keys-at-rest);
 - POSIX only.
 
-A file that fails refuses startup, in both modes, with `MCPack: upstream "<id>": secret file for <NAME> (<path>) <reason>; see docs/proxy.md.` The reasons are `is a symbolic link`, `is not a regular file`, `is readable or writable by group or others (mode <octal>)`, `is not owned by the user running MCPack`, `is over 4,096 bytes`, `holds a NUL or a line break`, **`isn't UTF-8`** and **`can't be read (<code>)`**; in enforce mode also `is on a disk in plain text: keep it only in memory` and `may be on a disk: MCPack can't tell on this system whether a file is in memory`. A name on the launch-sensitive list is refused before any file is read: `MCPack: upstream "<id>": secretFiles can't set <NAME>, a launch-sensitive variable; see docs/enforce-mode.md.`
+A file that fails refuses startup, in both modes, with `MCPack: upstream "<id>": secret file for <NAME> (<path>) <reason>; see docs/proxy.md.` The reasons are `is a symbolic link`, `is not a regular file`, `is readable or writable by group or others (mode <octal>)`, `is not owned by the user running MCPack`, `is over 4,096 bytes`, `holds a NUL or a line break`, **`isn't UTF-8`** and **`can't be read (<code>)`**; in enforce mode also `is on a disk in plain text: keep it only in memory`, `may be on a disk: MCPack can't tell on this system whether a file is in memory` and `may be on a disk: MCPack was refused permission to ask whether a file is in memory`. A name on the launch-sensitive list is refused before any file is read: `MCPack: upstream "<id>": secretFiles can't set <NAME>, a launch-sensitive variable; see docs/enforce-mode.md.`
 
 In enforce mode each file and its directories are in the private set too, so their parents are checked first. Under the reference launcher MCPack's environment is `PATH` and `HOME`, so a credential reaches a proxy upstream only through `secretFiles`.
 
@@ -929,6 +931,8 @@ declaredPrograms: [{
 perl -V
 python3 -c 'import sys; print(sys.path)'
 ```
+
+On Debian, make a declared Python program's virtual environment with `python3 -m venv --copies`, and list in `code` the environment, `/usr/lib/python3.11` and `/etc/python3.11` (your version). Without these the `owner` check fails, saying a link in the code tree "leads outside it".
 
 A Python-aware form that finds the interpreter and its packages itself isn't built; a declared Python program runs in enforce mode as `declared`.
 
@@ -1292,6 +1296,8 @@ It needs a root-owned Node and a layout outside Homebrew's prefix (Homebrew's be
 
 ### A service manager
 
+Give the service a pause between restarts (`RestartSec=`): a start that fails and is restarted at once holds the journal's write lock for most of the time, and the copies that serve refuse calls.
+
 An HTTP gate starts the same launcher from a root-owned unit file that sets the gate's user. Name the unit in `launcher.serviceFile`, so the check requires it to be root's and not writable by group or others. **Unverified on a real machine** (the CI job tries a transient system service as a spike):
 
 ```ini
@@ -1360,6 +1366,6 @@ The same facts are in `handle.metrics().copy`: `mode` (`'enforce'` with `config.
 
 - Native Windows. Use WSL, where enforce mode is experimental, not verified on a real machine.
 - Copies of one deployment on several machines: every copy of a deployment runs on one machine and shares one `journal.dir`.
-- Screening of a tool's response. Watch mode and enforce mode decide on the request.
+- Changing or blocking a tool's response. A risk engine of your own can [score and mark an answer](contracts.md#35-the-response-hook-public-stable); watch mode and enforce mode decide on the request ([limits](limits.md#what-the-gate-doesnt-cover)).
 - A Python-aware program form: a Python upstream runs in enforce mode as a [declared program](#declared-programs).
 - A guarantee against an administrator, or against a machine that lies to the check: see [what the check proves](#what-the-check-proves-and-what-it-doesnt).

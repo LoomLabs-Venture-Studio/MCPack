@@ -28,8 +28,14 @@ export interface StorageIo {
   readonly fileSystem?: FileSystemRead;
 }
 
-/** Where a file is; `untold` when MCPack can't tell. Only `memory` is accepted. */
-export type Storage = 'memory' | 'disk' | 'missing' | 'untold';
+/**
+ * Where a file is; `denied` when the system refused permission to ask, `untold` when MCPack can't tell for another
+ * reason. Only `memory` is accepted.
+ */
+export type Storage = 'memory' | 'disk' | 'missing' | 'denied' | 'untold';
+
+/** The ways a file MCPack couldn't judge is refused. */
+export type NotJudged = 'denied' | 'untold';
 
 /** The file systems that are memory. An overlay, a FUSE mount or `hugetlbfs` isn't one, whatever is below it. */
 const MEMORY: ReadonlySet<number> = new Set([FS_MAGIC.TMPFS_MAGIC, FS_MAGIC.RAMFS_MAGIC]);
@@ -50,6 +56,7 @@ export function storageOf(at: string | number, io: StorageIo): Storage {
   if ((io.platform ?? process.platform) !== 'linux') return 'untold';
   const read = (io.fileSystem ?? systemFileSystem)(at);
   if (typeof read === 'number') return MEMORY.has(read) ? 'memory' : 'disk';
+  if (read.error === 'EACCES' || read.error === 'EPERM') return 'denied';
   return typeof at === 'string' && (read.error === 'ENOENT' || read.error === 'ENOTDIR') ? 'missing' : 'untold';
 }
 
@@ -61,9 +68,16 @@ export function keyFileOnDisk(path: string): string {
   return `the key file ${showPath(path)} ${ON_DISK}, or give config.keys a KeyProvider`;
 }
 
-/** The refusal for a file MCPack can't judge. */
-export function cannotTell(path: string): string {
-  return `${showPath(path)}: MCPack can't tell on this system whether a file is in memory`;
+/** Why MCPack couldn't judge a file, without naming it. */
+export function notJudgedReason(why: NotJudged): string {
+  return why === 'denied'
+    ? 'MCPack was refused permission to ask whether a file is in memory'
+    : "MCPack can't tell on this system whether a file is in memory";
+}
+
+/** The refusal for a file MCPack couldn't judge. */
+export function cannotTell(path: string, why: NotJudged): string {
+  return `${showPath(path)}: ${notJudgedReason(why)}`;
 }
 
 /** One enforce start while it loads its secrets. `refusal`: the key file's, once its reader refused it. */
@@ -80,10 +94,11 @@ export function enforceStart(): EnforceStart | undefined {
 }
 
 /** The second look: where the file open as `fd` is, unless it is in memory or no enforce start is reading it. */
-export function refusedStorage(fd: number): 'disk' | 'untold' | undefined {
+export function refusedStorage(fd: number): 'disk' | NotJudged | undefined {
   const start = STARTS.getStore();
   const storage = start === undefined ? 'memory' : storageOf(fd, start.io);
-  return storage === 'memory' ? undefined : storage === 'disk' ? 'disk' : 'untold';
+  if (storage === 'memory') return undefined;
+  return storage === 'disk' || storage === 'denied' ? storage : 'untold';
 }
 
 /** Read an enforce start's credential files: every one MCPack's readers open in `read` must be in memory. `internals`: `assemble`'s own input. */
