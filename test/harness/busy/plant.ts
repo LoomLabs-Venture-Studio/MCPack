@@ -126,6 +126,10 @@ const copyOf = ({ ref }: Call): number => Number(ref.slice(1)) % 2;
 const CHANGED: readonly Changed[] = [
   // What ran, and should not have, or not so.
   { what: 'a refund runs that was neither held nor approved', finds: { 'arrived without an approval': 1 }, how: (read) => void Object.assign(story(read, ran('refund')).pass, { rulesFired: ['quota.reserved'], holdId: null }) },
+  { what: "a refund runs on another call's approval", finds: { 'arrived without an approval': 1 }, how: (read) => {
+    const { call, pass } = story(read, ran('refund'));
+    Object.assign(pass, { holdId: story(read, (other) => ran('refund')(other) && other !== call).call.hold });
+  } },
   { what: 'the gate writes no record of an approval', finds: { 'arrived without an approval': 1 }, how: (read) => cut(read, story(read, ran('refund')).approval) },
   { what: 'the gate writes no record that it held a call', finds: { 'arrived without an approval': 1, 'answered without a record': 1 }, how: (read) => cut(read, story(read, ran('refund')).held) },
   { what: 'the gate sends a call that it refused', finds: { 'arrived without a record': 1, 'arrived against the rules': 1, 'told otherwise': 1, 'wrong usage': 2 }, how: (read) => {

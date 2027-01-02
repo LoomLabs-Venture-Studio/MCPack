@@ -18,7 +18,7 @@ import type { Call, Plan, Told } from './load.js';
 export const FAULTS = {
   'arrived twice': 'the tool server got one call more than once',
   'arrived without a record': 'the tool server got a call that no record says was let through',
-  'arrived without an approval': 'the tool server got a held call, and no record says that it was held and approved',
+  'arrived without an approval': 'the tool server got a held call, and no record says that this call was held and approved',
   'arrived against the rules': 'the tool server got a call that the rules refuse, or more calls than a plan allows',
   'arrived changed': 'the tool server got another tool, amount or text than the caller sent',
   'lost': 'a call was let through or said to have run, the tool server never got it, and nothing explains that',
@@ -193,7 +193,8 @@ export async function judge(accounts: Accounts): Promise<Verdict> {
   };
   const refs = new Map<string, string>();
   const denied = new Map<string, string>();
-  const held = new Set<string>();
+  /** The call that each hold is for. */
+  const held = new Map<string, string | undefined>();
   const decided = new Map<string, 'approve' | 'deny'>();
   const records = new Map<string, number>();
   for await (const { phase, decisionId, holdId, rulesFired = [], outcome, args } of accounts.records) {
@@ -216,7 +217,7 @@ export async function judge(accounts: Accounts): Promise<Verdict> {
     } else if (phase === 'denied') {
       denied.set(decisionId, rulesFired[0] ?? '');
     } else if (phase === 'held' && typeof holdId === 'string') {
-      held.add(holdId);
+      held.set(holdId, refOf(args));
     } else if (phase === 'approval' && typeof holdId === 'string' && /^approval\.(approved|denied)$/.test(rulesFired[0] ?? '')) {
       decided.set(holdId, rulesFired[0] === 'approval.approved' ? 'approve' : 'deny');
     }
@@ -243,7 +244,7 @@ export async function judge(accounts: Accounts): Promise<Verdict> {
     if (arrival !== undefined) {
       if (one.arrived > 1) fault('arrived twice', id, `${ref} ${one.arrived} times`);
       if (one.passed === undefined) fault('arrived without a record', id, ref);
-      else if (call?.tool === 'refund' && (one.hold === undefined || !held.has(one.hold) || decided.get(one.hold) !== 'approve')) fault('arrived without an approval', id, ref);
+      else if (call?.tool === 'refund' && (one.hold === undefined || held.get(one.hold) !== ref || decided.get(one.hold) !== 'approve')) fault('arrived without an approval', id, ref);
       if (call === undefined || call.expect === 'refuse' || (call.expect === 'hold' && call.approver === 'deny')) fault('arrived against the rules', id, ref);
       if (call !== undefined && arrival.digest !== call.digest) fault('arrived changed', id, `${ref} ${call.tool} ${call.amount}, arrived as ${arrival.tool} ${arrival.amount}`);
     }
