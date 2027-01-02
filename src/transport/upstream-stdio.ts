@@ -111,6 +111,8 @@ export interface UpstreamStdioOptions {
    * messages for another reason (a write to it failed, or it sent a message over the limit and is being stopped).
    */
   readonly onGone?: (exited: boolean) => void;
+  /** The server's ID, which that line names when given. */
+  readonly upstream?: string;
   /** The operator log, for the line about a child that `close()` gave up; default `console.error`. */
   readonly log?: (line: string) => void;
 }
@@ -310,8 +312,10 @@ export class UpstreamStdioTransport implements Transport {
   private giveUp(child: ChildProcess): void {
     child.unref();
     const log = this.options.log ?? ((line: string) => console.error(line));
+    const { upstream } = this.options;
+    const whose = upstream === undefined ? '' : `upstream ${JSON.stringify(upstream)}: `;
     log(
-      `MCPack: a tool server it started (process ${child.pid}) did not exit after SIGKILL, or MCPack may not signal it. ` +
+      `MCPack: ${whose}a tool server it started (process ${child.pid}) did not exit after SIGKILL, or MCPack may not signal it. ` +
         'It may still be running: stop it yourself.',
     );
   }

@@ -466,6 +466,7 @@ export async function createProxyBackend(
     cwd: Object.hasOwn(upstream, 'cwd') ? upstream.cwd : undefined,
     ...opts.transport,
     onGone: monitor.onGone,
+    upstream: upstream.id,
     ...(opts.log === undefined ? {} : { log: opts.log }),
   });
   // The client's default, said here because "never sent" rests on it: it sends each call once. In 2026-07-28 mode it sends

@@ -24,7 +24,7 @@ const STAYS = `
     }
   });
 `;
-const GIVEN_UP = /^MCPack: a tool server it started \(process (\d+)\) did not exit after SIGKILL, or MCPack may not signal it\. It may still be running: stop it yourself\.$/;
+const GIVEN_UP = /^MCPack: upstream "u": a tool server it started \(process (\d+)\) did not exit after SIGKILL, or MCPack may not signal it\. It may still be running: stop it yourself\.$/;
 
 const realKill = process.kill.bind(process);
 const left: number[] = [];
@@ -65,7 +65,7 @@ describe('a tool server that may not be signalled', () => {
     async () => {
       const { signals, unref, givenUp } = refuseSignals();
       const onclose = vi.fn();
-      const transport = new UpstreamStdioTransport({ ...server([]), env: {}, closeGraceMs: 50, termGraceMs: 50 });
+      const transport = new UpstreamStdioTransport({ ...server([]), env: {}, upstream: 'u', closeGraceMs: 50, termGraceMs: 50 });
       transport.onclose = onclose;
       await transport.start();
       const pid = transport.pid!;
