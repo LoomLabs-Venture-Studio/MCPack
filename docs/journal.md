@@ -374,6 +374,14 @@ Without a compaction in progress, both fit a 10-second stop grace (Docker's defa
 
 **Past a deadline, the order still holds.** A step still running is no longer waited for, but the next step doesn't run under it. The sink is closed only once no write to it is in flight, even a write that ignores its abort. The journal's close writes everything the store took, then waits, within its own bound, for the drain's last write and checkpoint append before it releases its locks. So no other copy takes the drain and writes to the same sink meanwhile. A sink write still running past the journal's bound is the one case left: the locks are released all the same.
 
+**When the disk doesn't answer,** a flush can still be in flight at the end of the journal's bound. It can't be given up, since its bytes may still reach the journal. `destroy()` waits half a second more, past the worst case above, then goes on and resolves as usual. It logs:
+
+```
+MCPack: at shutdown, closing the journal failed (it didn't finish within the shutdown's bound, as when the disk doesn't answer; this copy keeps the journal's locks until it does, or until the process ends); the shutdown went on.
+```
+
+Until then no other copy can write, as beside [any copy that is stuck](#how-copies-share-the-journal). So end the process with `kill -9`, as a supervisor does when its stop grace runs out: `process.exit()` alone may not end it, because Node waits there for a file operation still in flight. The system frees the locks once the process is gone, which can take until the disk answers.
+
 A process that exits right after calling `destroy()` without awaiting it cuts the later steps short. That is safe (the operating system frees the locks, and the next start repairs a torn last batch), but runs on approval cut short become dead letters, and the sink and the checkpoint store fall behind until a copy runs again.
 
 ## The gate's clock
@@ -412,6 +420,7 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | The same (at run time) | `MCPack: a newer version of MCPack is taking over this journal; this copy (writer 3, pid 4121) stops taking new calls, finishes 1 run in flight, and exits.` (then exit code 75) |
 | The same (`mcpack journal restore`, `accept-truncation`, `clock-reset`; exit 1) | `mcpack: a newer version of MCPack is taking over this journal: let it finish or stop it, then run this again with the version that runs on the journal; nothing was changed` |
 | A copy stopped writing (at run time) | `MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: …` |
+| A shutdown that couldn't close the journal in time | `MCPack: at shutdown, closing the journal failed (it didn't finish within the shutdown's bound, as when the disk doesn't answer; …); the shutdown went on.` [What to do](#stopping-a-copy) |
 | A duty taken over (at run time) | `MCPack: took over the drain duty at epoch 4 from writer 2, whose heartbeat hadn't moved for 15.2 s.` (`from a copy with no epoch record`, or `from writer unknown`, when the record doesn't name one) |
 | A duty lost (at run time) | `MCPack: lost the drain duty: its epoch 3 was replaced by epoch 4 (writer 3); this copy stops its work and stands by.`, or `… its epoch 3 is no longer in the journal; …` |
 | A duty given up (at run time) | `MCPack: gave up the drain duty at epoch 3: the journal couldn't be read (…); this copy stops its work and takes no duty until it can read the journal again.` |

@@ -23,6 +23,8 @@ import type { Principal, ResponseOutput, RiskEngine } from '../src/contracts.js'
 import { SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
 import { dutyLockName, heartbeatFile } from '../src/journal/duties.js';
+import { locksDir } from '../src/journal/dir.js';
+import { probeExclusiveInChild } from '../src/journal/locks.js';
 import type { LockProvider } from '../src/journal/locks.js';
 import { JOURNAL_FILE } from '../src/journal/file-store.js';
 import { createFileOps } from '../src/journal/fileops.js';
@@ -1078,7 +1080,9 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
   }, 60_000);
 
   it('a spent bound and a duty stop that never settles: destroy() resolves within the journal\'s bound', async () => {
-    const d = await deployment({ journalConfig: { durableWaitTimeoutMs: 200 } });
+    // The bound is also what the start's own records have to reach the disk.
+    const bound = 2_000;
+    const d = await deployment({ journalConfig: { durableWaitTimeoutMs: bound } });
     const duties = d.started.journal!.duties()!;
     const unregister = duties.unregister.bind(duties);
     duties.unregister = async (name) => {
@@ -1088,8 +1092,10 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     const t0 = performance.now();
     await d.started.handle.destroy({ timeoutMs: 0 });
     const took = performance.now() - t0;
-    expect(took).toBeGreaterThanOrEqual(200 - 10);
-    expect(took).toBeLessThan(200 + 1_000);
+    expect(took).toBeGreaterThanOrEqual(bound - 10);
+    expect(took).toBeLessThan(bound + 2_000);
+    // The journal did close, in the little time it gets past the bound: nothing says that it didn't.
+    expect(d.logs.filter((line) => line.includes('closing the journal'))).toEqual([]);
   }, 60_000);
 
   // 20-RV-10 (CTO, item 3): step 8 is one deadline. A sink write that never settles holds the release back for the
@@ -1132,6 +1138,54 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     await d.started.handle.destroy({ timeoutMs: 0 });
     expect(performance.now() - t0).toBeLessThan(bound + 600);
   }, 60_000);
+
+  // A flush can't be given up: its bytes may still reach the journal, so no other copy may write until it has ended. The
+  // locks are the real ones here, and another process asks for them.
+
+  for (const D of [0, 1_000]) {
+    for (const when of ['a flush in flight', "the shutdown's own first flush"] as const) {
+      it(`a disk that never answers, D = ${D}, ${when}: destroy() resolves within D + the journal's bound and logs one line, and the write and presence locks are free only once the flush has ended`, async () => {
+        const disk = faultFs();
+        const hung = latch();
+        let hang = false;
+        disk.before('fsync', async () => {
+          if (!hang) return;
+          hung.enter();
+          await hung.wait;
+        });
+        const d = await deployment({ journalIo: { raw: disk.raw } });
+        cleanups.push(() => hung.open());
+        const askedElsewhere = async (): Promise<string[]> =>
+          Promise.all(['write', 'presence'].map((name) => probeExclusiveInChild(join(locksDir(d.journalDir!), `${name}.lock`))));
+        expect(textOf(await call(d, 'ping'))).toBe('done');
+        hang = true;
+        const waiting = when === 'a flush in flight' ? call(d, 'ping', { n: 1 }) : undefined;
+        if (waiting !== undefined) await vi.waitFor(() => expect(hung.entered).toBe(1), { timeout: 20_000, interval: 1 });
+        const t0 = performance.now();
+        const resolved = d.started.handle.destroy({ timeoutMs: D }).then(() => performance.now() - t0);
+        const took = await Promise.race([resolved, new Promise<'never'>((resolve) => setTimeout(() => resolve('never'), 20_000))]);
+        expect(took).not.toBe('never');
+        // The journal's bound (2 s), and half a second for a close that is nearly done.
+        expect(took).toBeGreaterThanOrEqual(2_000 - 10);
+        expect(took).toBeLessThan(D + 2_000 + 500 + 2_000);
+        expect(hung.entered).toBe(1);
+        expect(await askedElsewhere()).toEqual(['blocked', 'blocked']);
+        expect(d.logs.filter((line) => line.startsWith('MCPack: at shutdown, closing the journal failed'))).toEqual([
+          "MCPack: at shutdown, closing the journal failed (it didn't finish within the shutdown's bound, as when the disk doesn't answer; " +
+            "this copy keeps the journal's locks until it does, or until the process ends); the shutdown went on.",
+        ]);
+        if (waiting !== undefined) expect(textOf(await waiting)).toMatch(REFUSED);
+        // The disk answers: the flush ends, then both locks go, and the journal is whole for the next copy.
+        hang = false;
+        hung.open();
+        await vi.waitFor(async () => expect(await askedElsewhere()).toEqual(['acquired', 'acquired']), { timeout: 20_000, interval: 50 });
+        const again = await deployment({ root: d.root, keys: d.keys });
+        expect(textOf(await call(again, 'ping', { n: 2 }))).toBe('done');
+        // The refused call never ran, although its record reached the disk after all.
+        expect(d.tools.calls.count).toBe(1);
+      }, 60_000);
+    }
+  }
 
   // 20-RV-4 (finding 2 (b)): §15.1 step 5, "its position is committed ... after each acknowledgement and before it
   // sends again or stops", for an acknowledgement just before the drain deadline.

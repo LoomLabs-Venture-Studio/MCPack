@@ -1783,6 +1783,19 @@ async function flushForDrain(slot: JournalSlot): Promise<void> {
 }
 
 /**
+ * How long past the journal's bound its close may still take: by then the store has stopped waiting for its write lock,
+ * and only ends a flush and closes its files.
+ */
+const JOURNAL_CLOSE_GRACE_MS = 500;
+
+/**
+ * Why step 8 logs the journal's close as failed when a flush outlasts the journal's bound, as on a disk that doesn't
+ * answer: {@link shutdownStepFailedLine}'s message for `closing the journal`.
+ */
+const JOURNAL_NOT_CLOSED =
+  "it didn't finish within the shutdown's bound, as when the disk doesn't answer; this copy keeps the journal's locks until it does, or until the process ends";
+
+/**
  * The journal's close (19-07; 19-14 CL-1): the clock records the gate logged
  * but hasn't written go to the store while it is still open (unless step 3
  * handed them over), so its close drain writes them; the store closes within
@@ -1809,6 +1822,11 @@ async function flushForDrain(slot: JournalSlot): Promise<void> {
  * `checked` (21C contracts §6.5) is waited for in the same way: the settlements of the answers the response hook was
  * asked about. Those of one person take turns, so at the end of step 2 most of them aren't queued yet, and a closed store
  * takes no more. With D = 0 nothing else waits for them. What isn't settled when the bound is over is withheld.
+ *
+ * A flush can't be given up: until the disk answers, its bytes may still land in the journal. So the close isn't cut
+ * short: {@link JOURNAL_CLOSE_GRACE_MS} past the bound it is only waited for no longer, which the step logs, and the
+ * locks go when the flush has ended, after the store's close as always. Another copy that took them sooner could write
+ * where the flush still does.
  */
 async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundMs = 0, stops: readonly Promise<void>[] = [], checked?: Promise<void>): Promise<void> {
   const closeBy = performance.now() + boundMs;
@@ -1817,9 +1835,12 @@ async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundM
   // epoch and zero the heartbeat (a surviving copy takes the duty at once), and no stop runs under the released locks.
   await within(closeBy, Promise.all([released, checked, ...stops]));
   // One deadline for step 8: the store closes in the time left, then stops waiting, as its own bound does.
-  await slot.store?.close({ timeoutMs: Math.max(0, Math.floor(closeBy - performance.now())) }).catch(() => undefined);
-  await clockRecords;
-  slot.locks?.close();
+  const closing = (async (): Promise<void> => {
+    await slot.store?.close({ timeoutMs: Math.max(0, Math.floor(closeBy - performance.now())) }).catch(() => undefined);
+    await clockRecords;
+    slot.locks?.close();
+  })();
+  if (!(await within(closeBy + JOURNAL_CLOSE_GRACE_MS, closing))) throw new Error(JOURNAL_NOT_CLOSED);
 }
 
 /** Step 7's sink close (20-RV-10): called once nothing writes to the sink, unless `cancelled` first. */
