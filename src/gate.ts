@@ -268,8 +268,8 @@ export interface GateOptions {
   /**
    * Internal: how often the hold sweep runs (expire pending holds, delete
    * results past retention and tombstones past their end, operation records
-   * past their retention and spent usage windows), in ms; default 60,000; 0
-   * disables it. Only with a rulebook or a risk engine: engine holds and
+   * past their retention and spent usage windows; then close expired plans
+   * and delete ended sessions), in ms; default 60,000; 0 disables it. Only with a rulebook or a risk engine: engine holds and
    * MCPack-named operations exist without a rulebook too (R1-C-6). Phase 19
    * moves sweeping onto the journal's compaction.
    */
