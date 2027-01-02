@@ -178,7 +178,8 @@ const until = (test: () => boolean): boolean => {
 function person(): void {
   // /run in memory, as on a Linux machine with systemd.
   const name = start('mcpack-hosts-person', ['--tmpfs', '/run:exec,mode=0755'], IMAGE);
-  const passphrase = `${randomBytes(24).toString('base64url')}\r`;
+  // gpg asks again, in a box these steps don't expect, about a passphrase of letters only (about 1 random one in 800).
+  const passphrase = `${randomBytes(24).toString('base64url')}-1\r`;
   const made = make(name);
   // This server also has a tool server with a user of its own: the page's steps for its key and credential.
   install(name, '/usr/local/sbin/mcpack-hand-out', handOutScript(true));
