@@ -11,7 +11,7 @@
  * handler timeouts are 50 ms of real time. Nothing else waits on a timer.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { Server } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
@@ -35,6 +35,8 @@ import { contentHashOf, createHoldStore, holdKeyOf, holdRulesDigestOf, requestKe
 import type { CallHoldRecord, StoredRequest, StoredResult } from '../src/holds/hold-store.js';
 import { admissionKeyOfPerson, createPlanStore, planKeyOf, principalDigest, requesterOf } from '../src/plans/plan-store.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
+import { HOLD_TEXTS } from '../src/holds/check-back.js';
+import { keyCheckValue } from '../src/keys/index.js';
 import { GENERIC_REFUSAL_TEXT, newDecisionId, PLAN_HINT_TEXTS } from '../src/pipeline/refusals.js';
 import { createQuotas } from '../src/pipeline/reserve.js';
 import type { OperationRecord } from '../src/pipeline/reserve.js';
@@ -1128,6 +1130,7 @@ describe('FU-11', () => {
       mode: 'enforce',
       holds, quotas: createQuotas({ store: f.memory, contentKey: () => f.content, rulebook: f.rulebook, policyHash: policyHash(f.rulebook), now: () => f.now(), requestKey: () => f.request }),
       plans, rulebook: f.rulebook, policyHash: policyHash(f.rulebook), isVisible: (tool, role) => isToolAllowed(tool, role, roles),
+      toolNames: new Set(NAMES),
       roleOf: (p) => f.roleMap[p.subject], queue: createReservationQueue(), now: () => f.now(),
       dispatch: async (_call, run) => {
         dispatched.push(run.executionId);
@@ -1354,6 +1357,60 @@ describe('run on approval: what the stored request and the rules say at run time
     const after = await f.record(holdId);
     expect(after.status).toBe('completed');
     expect(after.executions[0]!.deadline).toBe(after.executions[0]!.startedAt + 30_000 + RUN_DEADLINE_MARGIN_MS);
+  });
+});
+
+describe('what changed while a call was held: a tool that is gone, a key that is gone', () => {
+  it('a tool that is gone after a restart is refused at approval under role \'*\' and no rulebook: no run, no dead letter', async () => {
+    const { engine, state } = testEngine();
+    state.mode = 'hold';
+    const f = fixture({ rulebook: null, riskEngine: engine });
+    const holdId = await f.held('wire_funds', { amount: 900 });
+
+    // The restart: the same store and keys, every role allows '*', and wire_funds is no longer served.
+    const names = NAMES.filter((name) => name !== 'wire_funds');
+    const roles = snapshotRoleConfig({ ...ROLES, agent: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
+    const restarted = createGate({ ...f.options, roles, toolNames: new Set(names) });
+    gates.push(restarted);
+    const { statementDigest } = await f.record(holdId);
+    expect(await restarted.approvals.decide(BOB, holdId, { decision: 'approve', statementDigest })).toEqual({ ok: true, status: 'refused', refusal: 'tool_not_available' });
+    await restarted.runsIdle();
+    expect(f.calls).toEqual([]);
+    expect(await f.record(holdId)).toMatchObject({ status: 'refused', refusal: 'tool_not_available', executions: [] });
+    const refused = (await f.evidence()).filter((e) => e.holdId === holdId && e.phase === 'completed');
+    expect(refused.map((e) => [e.outcome, e.rulesFired])).toEqual([['deny', ['hold.tool_not_available', 'role.not_visible']]]);
+  });
+
+  it.each([
+    ['completed', (): string => 'refunded', HOLD_TEXTS.completed],
+    ['failed', (): CallToolResult => ({ content: [{ type: 'text', text: 'no' }], isError: true }), HOLD_TEXTS.failed],
+  ] as const)('a check-back for a %s run whose result is sealed under a request key that is not loaded gets the fixed text, with a denied record', async (status, answer, text) => {
+    const f = fixture();
+    // `failed` needs a tool with no side effects: a side-effecting tool's error is `uncertain`.
+    const tool = status === 'failed' ? 'export_customers' : 'issue_refund';
+    f.behave[tool] = answer;
+    const args = status === 'failed' ? { segment: 'eu', plan_handle: await f.planHandle([tool]) } : REFUND(await f.planHandle());
+    const holdId = await f.held(tool, args);
+    expect(await f.decide(status === 'failed' ? CAROL : BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    expect((await f.record(holdId)).status).toBe(status);
+
+    // The restart: the key the result was sealed under is gone.
+    const key = new Uint8Array(randomBytes(32));
+    const active = { id: 'next', key, checkValue: keyCheckValue(key) };
+    const other = { active, retired: [], byId: (id: string) => (id === active.id ? active : undefined) };
+    const restarted = createGate({ ...f.options, requestKey: () => other });
+    gates.push(restarted);
+    const reply = json(await restarted.callTool(ALICE, tool, { hold_id: holdId }, new AbortController().signal));
+    expect(reply).toMatchObject({ status, hold_id: holdId });
+    expect(plain(reply.message as string)).toBe(text);
+    const denied = (await f.evidence()).filter((e) => e.phase === 'denied' && e.decisionId === reply.decision);
+    expect(denied.map((e) => e.rulesFired)).toEqual([['hold.check_back']]);
+
+    // A stored result that is damaged, under a loaded key, is answered the same.
+    const [[resultKey, stored]] = await f.scan<StoredResult>('hold-result/') as [[string, StoredResult]];
+    expect((await f.memory.commit({ put: { [resultKey]: { ...stored, sealed: `${stored.sealed.slice(0, -4)}AAAA` } } })).ok).toBe(true);
+    expect(plain(json(await f.call(ALICE, tool, { hold_id: holdId })).message as string)).toBe(text);
   });
 });
 
