@@ -58,6 +58,8 @@
     "example:gateway": "tsx examples/gateway/run.ts",
     "fuzz": "tsx test/fuzz/run.ts",
     "fuzz:self-test": "tsx test/fuzz/plant.ts",
+    "busy": "tsx --max-old-space-size=8192 test/harness/busy/run.ts",
+    "busy:self-test": "tsx test/harness/busy/plant.ts",
     "prepublishOnly": "node scripts/release-guard.mjs && npm run typecheck && npm run build && npm test"
   },
   "peerDependencies": {
