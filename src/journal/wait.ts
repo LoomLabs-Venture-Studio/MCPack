@@ -27,6 +27,9 @@
  *   its one-row table (RT-17 rule 2); a worker error fails every later
  *   acquisition; the worker is referenced while an acquisition or close
  *   waits on it, so a copy waiting at startup doesn't exit.
+ * - The worker ends, and its lock with it, before a write in flight does when
+ *   the process exits: {@link guardExit} ends a process that holds the lock by
+ *   `SIGKILL` (`locks.ts`, "The process's end").
  *
  * An injected {@link LockProvider} (in-process tests, D-19-35) can't be handed
  * to a worker: {@link inProcessWriteLock} polls it on the event loop instead.
@@ -44,6 +47,7 @@
  * @since v2.0 (Phase 19)
  */
 import { Worker } from 'node:worker_threads';
+import { guardExit } from './locks.js';
 import type { JournalLocks, LockProvider } from './locks.js';
 
 /**
@@ -228,6 +232,11 @@ class WorkerWriteLock implements WriteLock {
   #contended = false;
   /** Acquisitions waiting: while any does, the worker keeps the event loop alive (Atomics.waitAsync doesn't). */
   #waiting = 0;
+  /**
+   * From the acquisition that answered `true` to the release this thread asked for: the time in which it may write. Unlike
+   * {@link held}, it doesn't change while the worker carries out a release.
+   */
+  #writing = false;
 
   /** `handBack` runs once the worker's thread has exited (its connection closed with it), before `close()` resolves. */
   constructor(file: string, timer: () => number, withholdErrors: boolean, handBack: () => void) {
@@ -252,8 +261,10 @@ class WorkerWriteLock implements WriteLock {
     this.#worker.on('error', (error: Error) => {
       this.#error ??= error.message;
     });
+    const unguard = guardExit(() => this.#writing);
     this.#exited = new Promise<void>((resolve) => {
       this.#worker.once('exit', () => {
+        unguard();
         this.#error ??= 'its worker thread exited';
         // The thread is gone and its connection with it (any exit: close, a failure): the file has no opener in this
         // process, so a later worker may take it (21A-fix1).
@@ -323,6 +334,7 @@ class WorkerWriteLock implements WriteLock {
     Atomics.notify(this.#ctrl, REQ);
     if (await this.#until((s) => s === STATE_HELD, stop)) {
       this.#contended = Atomics.load(this.#ctrl, ATTEMPTS) > 1;
+      this.#writing = true;
       return true;
     }
     // Abandoned: stop the worker trying; if it took the lock meanwhile, give it back.
@@ -335,6 +347,7 @@ class WorkerWriteLock implements WriteLock {
   }
 
   release(): void {
+    this.#writing = false;
     if (Atomics.load(this.#ctrl, STATE) !== STATE_HELD || Atomics.load(this.#ctrl, REQ) !== REQ_NONE) return;
     Atomics.store(this.#ctrl, REQ, REQ_RELEASE);
     Atomics.notify(this.#ctrl, REQ);

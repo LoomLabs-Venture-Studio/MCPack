@@ -1152,6 +1152,23 @@ describe('evidence that is gone: the drain (Phase 22)', () => {
     expect(buffer.bytes).toBe(0);
   });
 
+  it('a record read after the gap takes its room in the buffer until the sink has it', async () => {
+    let accepts = true;
+    const sink = fakeSink(async (batch) => {
+      if (!accepts) throw new Error('down');
+      accepts = false;
+      return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+    });
+    const { store, buffer, drain } = holed(sink);
+    const sizes = (await standInStore(8).readAfter(0)).flatMap((r) => (r.kind === 'evidence' ? [Buffer.byteLength(JSON.stringify(r.record))] : []));
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(sink.seen.length).toBeGreaterThan(1), { timeout: 30_000, interval: 2 });
+    // 1 and 2 are acknowledged, 3 to 5 are gone, and 6 to 8 wait.
+    expect([buffer.ackedEvidenceSeq, buffer.headEvidenceSeq]).toEqual([5, 8]);
+    expect(buffer.bytes).toBe(sizes[5]! + sizes[6]! + sizes[7]!);
+  });
+
   const unreadable = (): KeptFileUnreadableError => new KeptFileUnreadableError(Object.assign(new Error('injected'), { code: 'EIO' }));
 
   it('the look before evidence is named as gone fails once, and no new evidence comes: it is made again, then the rest is sent', async () => {

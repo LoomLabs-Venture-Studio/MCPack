@@ -1,8 +1,11 @@
 name: Fuzz
 
-# Seeded fuzzing of the front door, the approver API and the gate's decisions on
-# calls and plans (test/fuzz/; plan 22, section 6), on pull requests: the self-test (planted faults must be found), then the saved cases
-# and a set count of new ones from seed 1.
+# Seeded fuzzing of the front door, the approver API, the gate's decisions on
+# calls and plans, a remote tool server's answers, the response hook and damaged
+# journals (test/fuzz/; plan 22, section 6), on pull requests and on pushes to
+# main: the self-test (planted faults must be found), then the saved cases and a
+# set count of new ones from seed 1. On main because two pull requests that merge
+# one after the other can break the self-test unseen.
 #
 # Nothing here runs a new seed. This repository's logs are public, and a seed
 # and a case number are enough to replay a fault before it is fixed. Long
@@ -16,6 +19,8 @@ name: Fuzz
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read

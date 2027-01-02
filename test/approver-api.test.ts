@@ -477,6 +477,28 @@ describe('the approver listener: a Unix socket in a 0700 directory by default, l
     );
   });
 
+  it('two Host lines on TCP get 400 before authentication, whichever is allowed', async () => {
+    const d = await deployment({ listener: { tcp: {} } });
+    const where = d.listener.address as { host: string; port: number };
+    const exchange = (hosts: readonly string[]): Promise<string> =>
+      new Promise((resolve) => {
+        const socket = createConnection(where.port, where.host);
+        let data = '';
+        socket.on('data', (chunk: Buffer) => (data += chunk.toString('utf8')));
+        socket.on('error', () => undefined);
+        socket.on('close', () => resolve(data));
+        const lines = hosts.map((host) => `Host: ${host}\r\n`).join('');
+        socket.write(`GET /v0/holds HTTP/1.1\r\n${lines}Authorization: Bearer ${token(BOB)}\r\nConnection: close\r\n\r\n`);
+      });
+    expect(await exchange(['localhost'])).toMatch(/^HTTP\/1\.1 200 /);
+    for (const hosts of [['localhost', '127.0.0.1'], ['localhost', 'evil.example.com'], ['evil.example.com', 'localhost']]) {
+      const answer = await exchange(hosts);
+      expect(answer).toMatch(/^HTTP\/1\.1 400 /);
+      expect(answer).toContain('{"error":"invalid_request"}');
+      expect(answer.toLowerCase()).toContain('connection: close');
+    }
+  });
+
   it('Host case on TCP: a header matches whatever its case; an allowedHosts or allowedOrigins entry with a capital is refused at startup (21A-29e)', async () => {
     const d = await deployment({ listener: false });
     const lower = await d.surface.createApproverListener({ tcp: { host: 'localhost' }, allowedHosts: ['approvals.example.com'] });
@@ -1176,7 +1198,7 @@ describe('AP-12 (server side): a static approver only with the developer approve
         enforce,
       });
     await expect(http(false)).rejects.toThrow(
-      'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP in enforce mode (identity.resources.mcp is set); approvers there present verified tokens.',
+      'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP, in watch or enforce mode (identity.resources.mcp is set); approvers there present verified tokens.',
     );
     // In enforce mode the separate-OS-user check refuses it first, HTTP or not (B-21A-4).
     await expect(http(true)).rejects.toThrow(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: developer_approver \(config\.developerApprover is set; /);

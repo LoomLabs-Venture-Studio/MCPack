@@ -115,6 +115,7 @@ delete_account: { needsPlan: false, denyIf: [{ id: 'after_unchecked', session: '
 - **A label is coarse.** After one customer read, a harmless email waits for approval too.
 - **Different persons share nothing.** Data that one person's agent passes to another person's agent isn't noticed.
 - **24 quiet hours end a session.** An agent that never rests keeps one for good.
+- **A clock that jumps ahead ends sessions and `unscreened` marks early,** so rules on `reached` and `unscreened` stop applying to that person until the data is read again, or another answer goes unchecked. A [clock reset](journal.md#recovering-from-a-clock-jump) doesn't bring them back: it deletes the sessions that had ended by then.
 - **Two direct calls at the same moment can both run,** even when each tool's rule would refuse it once the other had run. What must be kept apart for certain needs, beside the session rule, a hold on both tools that doesn't depend on the session (above a threshold, or on a condition about its arguments). An approval of one is then checked again when it runs.
 - **An approval can end because the session got worse while it waited.** The rules are checked again when it runs.
 - **Answers that keep raising a kept score** can make an approval ask you to try again.

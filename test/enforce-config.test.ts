@@ -371,7 +371,7 @@ describe('EN-9d: admission is the same in both modes, so watch can\'t weaken it 
       }
       return undefined;
     };
-    expect(fails({ allowAll: true, rulebook } as MCPackConfig, durable)).toMatch(/config\.rulebook is inline, but enforce mode needs a sealed rulebook/);
+    expect(fails({ allowAll: true, rulebook } as MCPackConfig, durable)).toMatch(/config\.rulebook is inline, but a gate needs a sealed rulebook, in watch and enforce mode/);
     const engine = { name: 'e', version: '1', evaluateCall: () => ({}) } as never;
     expect(fails({ allowAll: true, riskEngine: engine }, durable)).toMatch(/needs a sealed|manifest/);
   });

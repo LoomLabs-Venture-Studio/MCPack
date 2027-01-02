@@ -160,9 +160,9 @@ export interface MCPackConfig {
   /**
    * Per tool: what needs a plan, what is held, who approves and what limits
    * apply (`18-RULEBOOK-DRAFT.md`). Validated at startup against the tools and
-   * roles; a refusal names the path. In enforce mode every tool needs an entry
-   * (`{ needsPlan: false }` for a harmless one) and `keys` must be set.
-   * Since Phase 19, enforce mode refuses an inline rulebook: it goes in the
+   * roles; a refusal names the path. In watch and enforce mode every tool needs
+   * an entry (`{ needsPlan: false }` for a harmless one) and `keys` must be set.
+   * Since Phase 19, an inline rulebook is refused in both modes: it goes in the
    * manifest (`manifest`), so only a reviewed rulebook runs.
    *
    * @since v2.0 (Phase 18)
