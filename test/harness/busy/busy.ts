@@ -18,15 +18,18 @@ import type { Call, Stage, Told } from './load.js';
 const MiB = 1024 * 1024;
 /** The plan's bound on a copy's growth after the warm-up. */
 const MEMORY_BOUND = 256 * MiB;
+/** About what one call leaves on the disk, without its text; each byte of text is on it twice. */
+export const BYTES_A_CALL = 3_000;
 /**
  * The soak test's bound on the journal's file (`journal-soak.ts`): the larger of the size that starts a compaction and
- * twice what a compaction keeps, and 32 MiB for what is written until it has run. Two things differ here. What is kept
+ * twice what a compaction keeps, and room for what is written until it has run. Two things differ here. What is kept
  * grows with the held calls and the plans, which MCPack keeps for a day: up to 8 KiB each, beside the soak's 2 MiB. And
- * a copy looks every 5 s whether a compaction is due: 32 MiB last 6 s at 1,200 calls a second, so above that rate they
- * grow with it.
+ * the room is what two looks of the compaction duty (every 5 s, so 10 s) write at the run's burst rate: the file passes
+ * the size that starts a compaction up to one look before it is seen, and the compaction then runs beside the load. A
+ * fixed room is too little on a fast machine, where a bound can be passed though compaction works.
  */
-const journalBound = (kept: number, burst: number): number =>
-  Math.max(SIZE_TRIGGER.atBytes, SIZE_TRIGGER.snapshotFactor * (2 * MiB + kept * 8 * 1024)) + 32 * MiB * Math.max(1, burst / 1_200);
+const journalBound = (kept: number, burst: number, note: number): number =>
+  Math.max(SIZE_TRIGGER.atBytes, SIZE_TRIGGER.snapshotFactor * (2 * MiB + kept * 8 * 1024)) + Math.max(32 * MiB, 10 * burst * (BYTES_A_CALL + 2 * note));
 
 /** What the self-test changes (`plant.ts`): `plant` goes to the tool server and the copies, the rest is done here. */
 export interface Planted {
@@ -169,7 +172,7 @@ export async function runBusy(options: BusyOptions): Promise<BusyResult> {
     usage: journal.usage,
     // While the rate is looked for, the gate gets more than it can take, and no bound is promised for that.
     memory: { grewBy, bound: stage === undefined ? Infinity : MEMORY_BOUND },
-    journal: { largest, bound: stage === undefined ? Infinity : journalBound(kept, 2 * rate) },
+    journal: { largest, bound: stage === undefined ? Infinity : journalBound(kept, 2 * rate, options.note) },
   });
 
   // ── What a person reads ──
@@ -191,7 +194,7 @@ export async function runBusy(options: BusyOptions): Promise<BusyResult> {
     }),
     row('approver', `${load.decisions.length} decisions, the slowest ${ms(Math.max(0, ...load.decisions))}; ${load.plans.length} plans, ${load.plansRefused} refused`),
     row('memory', `${mib(Math.max(...deployment.memory.map(({ rss }) => rss)))} at most in one copy; ${stage === undefined ? 'not judged here' : `${mib(grewBy)} more than after the warm-up (bound ${mib(MEMORY_BOUND)})`}`),
-    row('journal', `${mib(largest)} at most (${stage === undefined ? 'not judged here' : `bound ${mib(journalBound(kept, 2 * rate))}`}); ${deployment.compactions()} compactions; ${[...verdict.records.values()].reduce((sum, n) => sum + n, 0)} records of evidence`),
+    row('journal', `${mib(largest)} at most (${stage === undefined ? 'not judged here' : `bound ${mib(journalBound(kept, 2 * rate, options.note))}`}); ${deployment.compactions()} compactions; ${[...verdict.records.values()].reduce((sum, n) => sum + n, 0)} records of evidence`),
     row('charged, not run', `${verdict.chargedUnrun} (recorded too late, or given up before they were sent)`),
     row('refusals without a record', `${verdict.unrecordedRefusals}`),
     ...(stage !== undefined && stage.behindMs > 250 ? [row('the test itself', `was up to ${ms(stage.behindMs)} late in sending`)] : []),

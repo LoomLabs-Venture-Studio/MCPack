@@ -29,6 +29,14 @@ on:
         description: 'Minutes a rate must be carried to count'
         type: number
         default: 5
+      rate:
+        description: 'Calls a second (empty: find what the runner carries)'
+        type: string
+        default: ''
+      most:
+        description: 'Never more calls a second than this, but for the bursts (empty: 3200)'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -81,4 +89,6 @@ jobs:
         env:
           MINUTES: ${{ inputs.minutes }}
           HOLD: ${{ inputs.hold }}
-        run: npm run busy -- --minutes "$MINUTES" --hold "$HOLD"
+          RATE: ${{ inputs.rate }}
+          MOST: ${{ inputs.most }}
+        run: npm run busy -- --minutes "$MINUTES" --hold "$HOLD" ${RATE:+--rate "$RATE"} ${MOST:+--most "$MOST"}

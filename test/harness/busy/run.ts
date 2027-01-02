@@ -2,7 +2,7 @@
 import { statfsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { parseArgs } from 'node:util';
-import { runBusy, verdictLines } from './busy.js';
+import { BYTES_A_CALL, runBusy, verdictLines } from './busy.js';
 import type { BusyResult } from './busy.js';
 import { stdioLink } from './link-stdio.js';
 
@@ -37,8 +37,6 @@ const number = (name: 'minutes' | 'rate' | 'most' | 'hold' | 'copies' | 'note' |
   if (!Number.isFinite(value) || value < 0) throw new Error(`--${name} must be a number`);
   return value;
 };
-/** What one call leaves on the disk, without its text. */
-const BYTES_A_CALL = 3_000;
 const say = (line: string): void => console.log(line);
 
 if (values.help) {
