@@ -49,6 +49,10 @@ import { faultFs } from './support/fault-fs.js';
 import { manualClock, sampleEvent, sampleEvidence } from './support/store-contract.js';
 import { formatOf, switchCheckpoint, withHeader, writerRecord } from './support/journal-builder.js';
 
+/** Whether the process is a single-file program (`node:sea`), for the tests that replace it. */
+const sea = vi.hoisted(() => ({ is: false }));
+vi.mock('node:sea', () => ({ isSea: () => sea.is }));
+
 // ─── Fixtures ────────────────────────────────────────────────────────────────
 
 const SETTING: HashSetting = Object.freeze({ alg: 'sha384', contentKeyId: 'k1', principalKeyId: 'k1' });
@@ -1431,6 +1435,15 @@ describe('waiting for locks', () => {
       );
       expect(end()).toEqual([[], []]);
       set('execve', execve);
+      // A single-file program: `execPath` is the program, which would start again.
+      sea.is = true;
+      expect(firstProcessWarning()).toBe(
+        "MCPack: warning: the gate is the first process of its container (PID 1), and as a single-file program MCPack can't keep the journal's write lock to the end of a write if the program exits during it. " +
+          'Start the container with an init (docker run --init).',
+      );
+      expect(end()).toEqual([[], []]);
+      expect(execve).not.toHaveBeenCalled();
+      sea.is = false;
       expect(firstProcessWarning()).toBeUndefined();
       expect(end()).toEqual([[], [expect.any(Error), endedHoldingLine(3, true)]]);
       expect(execve.mock.calls).toEqual([[execPath, [execPath, '-e', 'process.exit(3)'], {}]]);
@@ -1439,6 +1452,7 @@ describe('waiting for locks', () => {
       expect(execve).toHaveBeenCalledTimes(1);
       expect(abort).not.toHaveBeenCalled();
     } finally {
+      sea.is = false;
       for (const [name, was] of changed) {
         if (was === undefined) Reflect.deleteProperty(process, name);
         else Object.defineProperty(process, name, was);

@@ -68,6 +68,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, linkSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { isSea } from 'node:sea';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { isMainThread } from 'node:worker_threads';
 import { locksDir } from './dir.js';
@@ -428,9 +429,12 @@ function keepFatal(error: unknown): void {
 /** The first process of a container (PID 1): Linux delivers no signal that such a process sends itself, `SIGKILL` included. */
 const isFirst = (): boolean => process.platform === 'linux' && process.pid === 1;
 
-/** Node's `process.execve`, from 22.15 on; `args` begins with the program's own name. */
+/**
+ * Node's `process.execve`, from 22.15 on; `args` begins with the program's own name. Not in a single-file program (SEA):
+ * there `process.execPath` is the program itself, which would start again.
+ */
 const execveOf = (): ((file: string, args: readonly string[], env: Readonly<Record<string, string>>) => void) | undefined =>
-  (process as { execve?: (file: string, args: readonly string[], env: Readonly<Record<string, string>>) => void }).execve;
+  isSea() ? undefined : (process as { execve?: (file: string, args: readonly string[], env: Readonly<Record<string, string>>) => void }).execve;
 
 /**
  * The operator line when a process that holds the write lock ends **[DOCUMENTED]**: by `SIGKILL`, or, as the first process
@@ -446,16 +450,17 @@ export function endedHoldingLine(code: number, first = isFirst()): string {
 }
 
 /**
- * The operator line at the start of a gate that is the first process of a container on a Node without `execve`, where
- * nothing keeps the write lock to the end of a write **[DOCUMENTED]**; undefined for every other gate.
+ * The operator line at the start of a gate that is the first process of a container on a Node without `execve`, or as a
+ * single-file program, where nothing keeps the write lock to the end of a write **[DOCUMENTED]**; undefined for every other gate.
  *
  * @since v2.0 (Phase 22)
  */
 export function firstProcessWarning(): string | undefined {
   if (!isFirst() || execveOf() !== undefined) return undefined;
+  const [what, otherWay] = isSea() ? ['as a single-file program', ''] : [`on Node ${process.version}`, ', or use Node 22.15 or later'];
   return (
-    `MCPack: warning: the gate is the first process of its container (PID 1), and on Node ${process.version} MCPack can't keep the journal's write lock ` +
-    'to the end of a write if the program exits during it. Start the container with an init (docker run --init), or use Node 22.15 or later.'
+    `MCPack: warning: the gate is the first process of its container (PID 1), and ${what} MCPack can't keep the journal's write lock ` +
+    `to the end of a write if the program exits during it. Start the container with an init (docker run --init)${otherWay}.`
   );
 }
 
