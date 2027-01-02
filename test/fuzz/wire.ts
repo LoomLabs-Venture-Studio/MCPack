@@ -2,6 +2,7 @@
 import { connect } from 'node:net';
 import type { NetConnectOpts } from 'node:net';
 import { setTimeout as sleep, setImmediate as turn } from 'node:timers/promises';
+import type { Answers } from '../../src/transport/answers.js';
 import { split } from './generate.js';
 import { Finding, check } from './model.js';
 
@@ -48,6 +49,17 @@ export async function exchange(place: NetConnectOpts, bytes: Buffer, cuts: reado
   } else if (half) socket.end();
   await closed;
   return { received, reset: held === undefined || stalled ? undefined : failed?.message };
+}
+
+/** How long a server may take to let go of a connection that is gone. Wide, for a stalled runner. */
+const LEFT_MS = 10_000;
+
+/** Nothing is kept for a connection that is gone: every request entered in `answers` has left. Call it with every client closed. */
+export async function allLeft(answers: Answers): Promise<void> {
+  const bound = new AbortController();
+  const left = await Promise.race([answers.left().then(() => true), sleep(LEFT_MS, false, { signal: bound.signal })]);
+  bound.abort();
+  check(left, 'nothing is kept for a connection that is gone');
 }
 
 /** The answers in what a server sent, in order; `100 Continue` is counted apart. Anything that isn't a whole answer is a finding. */

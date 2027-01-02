@@ -42,7 +42,7 @@ Limits you should know before you rely on it:
 - **Declared is the operator's word.** `declared` and `unreadable` are never shown as `pass`. They don't refuse a start on their own, because the `declaration` check, which must pass, covers them.
 - **It checks the launch, not what the upstream does.** The upstream's tool pins check what it says, the `upstream` check checks what runs. A proxy upstream's start and its `initialize` and `tools/list` happen before the generation check and the pins can be judged (they need the running upstream), with its credentials. **An upstream whose start or discovery acts on something outside itself (a send, a write, a charge) isn't supported in enforce mode.** MCPack can't check this, as it can't check the tools themselves.
 - **Give a stdio server you don't trust like the gate [its own user](#the-tool-server-as-its-own-user).** A gate of its own isn't enough: a server MCPack starts can read that gate's keys and change its journal. An upstream also sees every inner request of every caller of its gate.
-- **Evidence files aren't yours to rotate by hand.** Don't rotate, move or replace files in the evidence directory while MCPack runs: the sink doesn't notice a replaced file and keeps appending to the old one. In enforce mode the agent's user can't write there (it is in the private set, below).
+- **Evidence files aren't yours to rotate by hand.** Don't rotate, move or replace evidence files by hand while MCPack runs. The file sink opens a newest file again when it finds it replaced under its name at its next write, but other changes by hand aren't promised to be noticed. In enforce mode the agent's user can't write there (it is in the private set, below).
 
 ## The reference layout
 
@@ -434,6 +434,8 @@ rm -r "$d"
 
 **`--tpm2-pcrs=` binds the files to the chip alone.** By default they are also tied to the Secure Boot state (PCR 7), and after an update of it they don't open. Bound to the chip alone they still do, and another chip still can't open them. This was tried with a virtual chip, not a real one.
 
+**Bound to the chip alone, whoever has the whole machine and can start another system on it may be able to open them.** This wasn't tried. A disk password stops reading the files from the disk, but then a restart waits for someone to type it. A firmware password can stop the machine starting another system. Binding to PCR 7 as well helps when Secure Boot is turned off or its keys are changed, not necessarily against another system signed under the same keys, and after an update of the Secure Boot state the files don't open and have to be made again.
+
 **The service.** One `LoadCredentialEncrypted=` line and one name after `ExecStart=` for each file:
 
 ```ini
@@ -661,6 +663,8 @@ Tried in one container, with a stand-in for both addresses and for the store: ro
 RUN groupadd --system --gid 61000 mcpack-gate && useradd --system --uid 61000 --gid 61000 --home-dir /srv/mcpack-gate --no-create-home --shell /usr/sbin/nologin mcpack-gate
 CMD ["setpriv", "--reuid=mcpack-gate", "--regid=mcpack-gate", "--init-groups", "/usr/local/sbin/mcpack-gate-launcher"]
 ```
+
+**Put Node 22.15 or later in it.** In every form here, Compose and Kubernetes included, the gate is the container's first process. On Node 22.13 and 22.14, MCPack can't keep the journal's write lock to the end of a write when such a process exits during it, and says so at every start ([why, and the other way out](journal.md#when-the-process-ends-during-a-write)).
 
 **Nobody on the host may have that number.** Only the number counts there: an account that has it can read the keys, in either form below. The low numbers `useradd --system` gives are often taken (systemd's list calls 60706 to 61183 unused). On the host this must print nothing, or take another number everywhere (rootless Docker and `userns-remap`, where the host sees other numbers, weren't tried):
 
@@ -1364,6 +1368,6 @@ The same facts are in `handle.metrics().copy`: `mode` (`'enforce'` with `config.
 
 - Native Windows. Use WSL, where enforce mode is experimental, not verified on a real machine.
 - Copies of one deployment on several machines: every copy of a deployment runs on one machine and shares one `journal.dir`.
-- Screening of a tool's response. Watch mode and enforce mode decide on the request.
+- Changing or blocking a tool's response. A risk engine of your own can [score and mark an answer](contracts.md#35-the-response-hook-public-stable); watch mode and enforce mode decide on the request ([limits](limits.md#what-the-gate-doesnt-cover)).
 - A Python-aware program form: a Python upstream runs in enforce mode as a [declared program](#declared-programs).
 - A guarantee against an administrator, or against a machine that lies to the check: see [what the check proves](#what-the-check-proves-and-what-it-doesnt).

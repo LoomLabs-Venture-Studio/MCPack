@@ -273,7 +273,7 @@ export function judge(s: State, { book, schemas }: Setup, who: Who, tool: string
     plan = s.plans.find((one) => one.handle === handle);
     if (typeof handle !== 'string') return only(HINTS.invalid, 'plan.handle_not_string');
     if (plan === undefined) return only(HINTS.invalid, 'plan.unknown');
-    if (plan.by.owner !== who.owner || plan.status === 'denied') return only(HINTS.invalid, 'plan.other_principal_or_closed');
+    if (plan.by.owner !== who.owner || (plan.status === 'denied' && s.now < plan.expiresAt)) return only(HINTS.invalid, 'plan.other_principal_or_closed');
     if (s.now >= plan.expiresAt) {
       const late = only(HINTS.expired, 'plan.expired');
       return plan.status === 'pending' ? { verdicts: [...late.verdicts, { deny: HINTS.pending, rules: ['plan.pending'] }] } : late;
@@ -362,7 +362,7 @@ export function expectedCall(s: State, setup: Setup, who: Who, tool: string, sen
     const twin = s.holds.find((hold) => hold.by.owner === who.owner && hold.tool === tool && hold.status === 'pending' && s.now < hold.expiresAt && hold.key === key);
     const full: Outcome[] = waiting(s, who) >= book.admission!.pendingHolds ? [{ says: GENERIC, record: { phase: 'denied', rules: ['hold.pending_hold_limit'] }, after: stays }] : [];
     // Sent together with the one that was held, it may meet the full count before it sees that hold.
-    if (twin !== undefined) return [{ says: { held: twin.id, until, decision: twin.decision }, record: undefined, after: stays }, ...(twin.at === s.now ? full : [])];
+    if (twin !== undefined) return [{ says: { held: twin.id, until: twin.expiresAt, decision: twin.decision }, record: undefined, after: stays }, ...(twin.at === s.now ? full : [])];
     if (full.length > 0) return full;
     const hold = (told: Told): State => ({ ...s, holds: [...s.holds, { by: who, id: told.hold_id!, decision: told.decision!, tool, sent, args: read!.args, key, fired: verdict.hold, at: s.now, planEnds: plan?.expiresAt ?? 0, expiresAt: Date.parse(told.expires_at!), status: 'pending' }] });
     return [{ says: { held: s.holds.map(({ id }) => id), until }, record, after: hold }];

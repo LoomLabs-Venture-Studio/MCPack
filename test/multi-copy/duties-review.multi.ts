@@ -464,7 +464,8 @@ describe('handing duties over between real copies (19-FIX-duties)', () => {
     await until(a, (s) => holdsAll(s, ['sweep']), 5_000);
     // Before the fix the bound's timer was unref'd: nothing kept the process alive, and it exited before answering.
     const took = await a.request<number>('shutdown');
-    expect(took).toBeGreaterThanOrEqual(bound - 1);
+    // The child times the shutdown on another clock than the sweep's timer, which can fire a little early by it.
+    expect(took).toBeGreaterThanOrEqual(bound - 100);
     expect(await a.exited).toEqual({ code: 0, signal: null });
   }, 60_000);
 
