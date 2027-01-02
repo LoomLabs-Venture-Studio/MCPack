@@ -35,8 +35,12 @@ const BLOCK = 512;
 
 /** Text whose bytes pass a header's checksum when the block after them never reached the disk. */
 const BEFORE_A_LOST_BLOCK = 'MCJ1aaaaaaaaaaaaaaaaaaaaaaaacnbkgliicaaa';
+/** Text whose bytes pass it when the block after its 20 characters is lost: then an empty payload's checksum is right too. */
+const BEFORE_A_LOST_BLOCK_WHOLE = 'MCJ1ibmcdghikaaaaaaa';
 /** Text whose bytes pass it at a record's end, together with the start of a 512-byte state record after it. */
 const BEFORE_A_RECORD = 'MCJ1aaaabbbonnbakaaaaa';
+/** The same with the length before that record in the last bytes of a header's time. */
+const LATE_BEFORE_A_RECORD = 'MCJ1n`j`kajkaaaaaaaaaaaaaaaaaa';
 const NEUTRAL = 'z'.repeat(LIKE_A_HEADER.length);
 
 const APPROVAL = { decision: 'approve', approverKey: keyedTag(SETTING.alg, SETTING.principalKeyId), statementDigest: digestTag(SETTING.alg), actionDigest: digestTag(SETTING.alg) };
@@ -150,7 +154,7 @@ describe("a torn batch is a torn tail whatever a caller's text in it says", () =
 
   it('text that ends where a lost block begins, and a marker with one byte before it', async () => {
     // The state value moves by one byte at a time, so each text meets a block's end at each of its bytes.
-    for (const text of [BEFORE_A_LOST_BLOCK, LIKE_A_HEADER]) {
+    for (const text of [BEFORE_A_LOST_BLOCK, BEFORE_A_LOST_BLOCK_WHOLE, LIKE_A_HEADER]) {
       const wrong: string[] = [];
       for (let pad = 0; pad < BLOCK; pad += 1) {
         const { bytes, last } = journalWithText((t) => stateRecord('usage/a', 'x'.repeat(pad) + t), text);
@@ -172,15 +176,22 @@ describe("a torn batch is a torn tail whatever a caller's text in it says", () =
   });
 
   it("text at a record's end, read together with the next record's start", async () => {
-    const make = (pad: number): { readonly bytes: Uint8Array; readonly last: BuiltBatch } => {
+    const make = (text: string, pad: number): { readonly bytes: Uint8Array; readonly last: BuiltBatch } => {
       const b = smallJournal(1);
-      const last = b.add([stateRecord('usage/a', BEFORE_A_RECORD), stateRecord('usage/b', 'x'.repeat(pad))]);
+      const last = b.add([stateRecord('usage/a', text), stateRecord('usage/b', 'x'.repeat(pad))]);
       return { bytes: b.bytes(), last };
     };
-    const { bytes, last } = make(512 - encodeRecord(make(0).last.records[1]!).length);
-    const at = Buffer.from(bytes).indexOf(BEFORE_A_RECORD);
-    expect(crc32(bytes.subarray(at, at + 40))).toBe(Buffer.from(bytes).readUInt32LE(at + 40));
-    expect(await misjudged(last.offset, tornWays(bytes, last))).toEqual([]);
+    for (const text of [BEFORE_A_RECORD, LATE_BEFORE_A_RECORD]) {
+      const pad = 512 - encodeRecord(make(text, 0).last.records[1]!).length;
+      const { bytes, last } = make(text, pad);
+      const at = Buffer.from(bytes).indexOf(text);
+      expect(crc32(bytes.subarray(at, at + 40))).toBe(Buffer.from(bytes).readUInt32LE(at + 40));
+      expect(await misjudged(last.offset, tornWays(bytes, last))).toEqual([]);
+      // It isn't even looked at as a batch: the search reads what it reads for any other text.
+      const [crafted, plain] = [memory(nulOut(bytes, last.offset, HEADER_BYTES)), memory(nulOut(make('z'.repeat(text.length), pad).bytes, last.offset, HEADER_BYTES))];
+      for (const { ops } of [crafted, plain]) expect((await inspectJournal('journal', ops)).tornTail).not.toBeNull();
+      expect(crafted.reads).toBe(plain.reads);
+    }
   });
 
   it("a whole batch's bytes sent as text are escaped, so they are no batch behind a broken one", async () => {

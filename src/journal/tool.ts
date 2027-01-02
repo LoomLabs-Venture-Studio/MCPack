@@ -115,7 +115,7 @@ import { createFileOps, type FileOps } from './fileops.js';
 import { decodeHeader, decodePayload, encodeBatch, encodeRecord, HEADER_BYTES, isUnknownPhase, MAX_SEQ, parseDigest, type JournalRecord } from './format.js';
 import { HANDOVER_COMMAND_REFUSAL, handoverHeld } from './handover.js';
 import { openJournalLocks } from './locks.js';
-import { discardListAfter, inspectJournal, lookForNewerFormat, unknownPhasesOf, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
+import { discardListAfter, inspectJournal, lookForNewerFormat, unknownPhasesOf, unreadableBecause, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
 import { CLOCK_RESET_KEY, clockResetIn, type ClockResetRequest } from './file-store.js';
 
 // ── Exit codes and usage ─────────────────────────────────────────────────────
@@ -1235,7 +1235,10 @@ function discardLines(list: DiscardList): string[] {
 function batchLines(list: DiscardList): string[] {
   const lines: string[] = [];
   for (const b of list.batches) {
-    lines.push(`  seq ${seqRange(b.firstSeq, b.lastSeq)}, writer ${b.writer}, byte offset ${b.offset}, ${new Date(b.time).toISOString()}:`);
+    // A batch the chain hasn't checked can hold a time no date has.
+    const date = new Date(b.time);
+    const time = Number.isNaN(date.valueOf()) ? `time ${b.time}` : date.toISOString();
+    lines.push(`  seq ${seqRange(b.firstSeq, b.lastSeq)}, writer ${b.writer}, byte offset ${b.offset}, ${time}:`);
     const groups: [string, readonly string[]][] = [
       ['calls', b.calls],
       ['holds', b.holds],
@@ -1244,9 +1247,11 @@ function batchLines(list: DiscardList): string[] {
     ];
     const listed = groups.filter(([, ids]) => ids.length > 0);
     const later = unknownPhasesOf(b);
-    if (listed.length === 0 && later.length === 0) lines.push('    no calls, holds, approvals or quota changes');
+    const unreadable = unreadableBecause(b);
+    if (listed.length === 0 && later.length === 0 && unreadable === null) lines.push('    no calls, holds, approvals or quota changes');
     for (const [label, ids] of listed) lines.push(`    ${label}: ${ids.join(', ')}`);
     if (later.length > 0) lines.push(`    ${laterText({ records: later.length, phases: new Set(later) })}`);
+    if (unreadable !== null) lines.push(`    it ${unreadable}, so it may have recorded more than is named here`);
   }
   return lines;
 }

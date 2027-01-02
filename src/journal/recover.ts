@@ -19,7 +19,10 @@
  * - it doesn't start inside the compaction snapshot the file opens with
  *   (`JournalChain.snapshotProblem`): a snapshot is flushed whole before it
  *   replaces the journal, so a crash never leaves part of one;
- * - no complete batch appears anywhere after it, at any byte offset;
+ * - no whole batch appears anywhere after it, at any byte offset: one whose
+ *   header and payload pass their checksums, whatever its flags, format,
+ *   limits or framing say. One that this version can't read is listed with
+ *   the IDs of the records it can;
  * - it is at most one batch: 4 MiB of payload and its 44-byte header;
  * - when its header is readable: it is the next batch (its first seq follows
  *   the last good one) and only NUL bytes follow its declared end.
@@ -28,8 +31,9 @@
  * arguments and other strings a caller chose are in the payload as they are,
  * and a checksum has no key, so a valid one proves nothing about who wrote the
  * bytes. {@link BatchReader.findHeader} therefore also needs a byte that no
- * text holds ({@link TEXT_BYTE_MIN}), and so does a newer format's header in
- * any place ({@link isNewerFormat}).
+ * text holds ({@link TEXT_BYTE_MIN}) or, where the format number could be
+ * text, other bytes that text can't put there ({@link textCanSpell}). A newer
+ * format's header needs the first in any place ({@link isNewerFormat}).
  *
  * {@link recover} copies a torn tail to `quarantine/torn-<first seq>-<unix
  * ms>.bin` and `fsync`s the copy, then truncates the journal, `fsync`s it and
@@ -55,6 +59,7 @@ import { canonicalise } from '../canonical.js';
 import type { Digest } from '../crypto/digest.js';
 import type { HashSetting } from '../state/store.js';
 import { JournalChain, type BatchProblem, type ChainOptions, type SettingChange } from './chain.js';
+import { batchChecksum } from './checksum.js';
 import { createFileDurably } from './dir.js';
 import type { FileOps } from './fileops.js';
 import {
@@ -62,6 +67,7 @@ import {
   decodeHeader,
   decodePayload,
   decodeRecord,
+  FRAME_PREFIX_BYTES,
   HEADER_BYTES,
   isUnknownPhase,
   MAX_PAYLOAD_BYTES,
@@ -98,6 +104,22 @@ const SCAN_CHUNK = 1024 * 1024;
  *   makes that checksum right.
  */
 const TEXT_BYTE_MIN = 0x20;
+
+/**
+ * Whether a caller's text in a torn batch can be what stands at `at` with a
+ * marker and a right header checksum. Not with a control character in byte 5
+ * ({@link TEXT_BYTE_MIN}). With text there, the rest tells: a real header has
+ * a NUL in byte 27 (the top of its payload's length, under 16 MiB) and in
+ * byte 35 (the top of its time), and checksums (bytes 36 to 43) that aren't
+ * all NUL. Text has no NUL, so what follows it would have to put them there:
+ * - a lost block runs on past the header, so the checksums are NUL too;
+ * - the length before the next record can reach byte 27, but then that
+ *   record's own text, 8 bytes or more of it, is in byte 35.
+ */
+function textCanSpell(bytes: Buffer, at: number): boolean {
+  if ((bytes[at + 5] as number) < TEXT_BYTE_MIN) return false;
+  return bytes[at + 27] !== 0 || bytes[at + 35] !== 0 || bytes.readBigUInt64LE(at + 36) === 0n;
+}
 
 /** The payload buffer's first size; it doubles as needed, up to one batch. */
 const MIN_PAYLOAD_BUFFER = 64 * 1024;
@@ -198,7 +220,9 @@ export interface JournalDamage {
 
 /**
  * One complete batch a truncation would discard, IDs only (no arguments or
- * identities).
+ * identities). Or, behind the damage, one that was written whole and that this
+ * version can't read ({@link unreadableBecause}): then the IDs are those of
+ * the records it can.
  *
  * @since v2.0 (Phase 19)
  */
@@ -221,7 +245,7 @@ export interface DiscardedBatch {
 }
 
 /**
- * Every complete batch a truncation after `afterSeq` would discard. Its
+ * Every whole batch a truncation after `afterSeq` would discard. Its
  * {@link discardListDigest} is what `accept-truncation` must be given.
  *
  * @since v2.0 (Phase 19)
@@ -421,7 +445,7 @@ export function damagedJournalMessage(journalPath: string, damage: JournalDamage
 
 // ── Reading ──────────────────────────────────────────────────────────────────
 
-/** A batch whose checksums and framing are valid. */
+/** A batch whose checksums and framing are valid; from {@link BatchReader.whole}, whose checksums are. */
 interface CompleteBatch {
   readonly header: BatchHeader;
   readonly frames: readonly Uint8Array[];
@@ -483,8 +507,43 @@ class BatchReader {
   }
 
   /**
+   * The batch at `offset` when it was written whole, which its two checksums
+   * tell, whatever its flags, format, limits and framing say: its header's
+   * fields as written and its frames up to where the framing breaks. Else
+   * null, and for a payload over the limit: no tail that holds one is short
+   * enough to be a torn one.
+   */
+  async whole(offset: number): Promise<CompleteBatch | null> {
+    const decoded = await this.header(offset);
+    if (!decoded.ok && decoded.fields === undefined) return null;
+    const h = this.#header;
+    const header: BatchHeader = {
+      format: h.readUInt16LE(4),
+      writer: h.readUInt32LE(8),
+      firstSeq: Number(h.readBigUInt64LE(12)),
+      count: h.readUInt32LE(20),
+      payloadBytes: h.readUInt32LE(24),
+      time: Number(h.readBigUInt64LE(28)),
+      payloadCrc: h.readUInt32LE(36),
+      headerCrc: h.readUInt32LE(40),
+    };
+    if (header.payloadBytes > MAX_PAYLOAD_BYTES || offset + HEADER_BYTES + header.payloadBytes > this.size) return null;
+    const payload = await this.payload(offset + HEADER_BYTES, header.payloadBytes);
+    if (batchChecksum(payload) !== header.payloadCrc) return null;
+    const view = Buffer.from(payload.buffer, payload.byteOffset, payload.length);
+    const frames: Uint8Array[] = [];
+    for (let at = 0; at + FRAME_PREFIX_BYTES <= view.length; ) {
+      const end = at + FRAME_PREFIX_BYTES + view.readUInt32LE(at);
+      if (end > view.length) break;
+      frames.push(view.subarray(at + FRAME_PREFIX_BYTES, end));
+      at = end;
+    }
+    return { header, frames };
+  }
+
+  /**
    * The next batch header at or after `from`, at any byte offset, or null: a
-   * marker, a format number that can't be text ({@link TEXT_BYTE_MIN}) and a
+   * marker, bytes that can't be text ({@link textCanSpell}) and a
    * valid header checksum. Everything is checked in the scan buffer, so bytes
    * full of markers cost no more reads than any others. Each chunk after the
    * first starts 43 bytes before the previous one ended, so a header that
@@ -495,7 +554,7 @@ class BatchReader {
     for (let at = from; at + HEADER_BYTES <= this.size; at += SCAN_CHUNK - (HEADER_BYTES - 1)) {
       const chunk = await this.chunk(at);
       for (let i = chunk.indexOf(BATCH_MAGIC); i >= 0 && i + HEADER_BYTES <= chunk.length; i = chunk.indexOf(BATCH_MAGIC, i + 1)) {
-        if ((chunk[i + 5] as number) >= TEXT_BYTE_MIN) continue;
+        if (textCanSpell(chunk, i)) continue;
         const decoded = decodeHeader(chunk.subarray(i, i + HEADER_BYTES));
         if (newerOnly ? newerFormatIn(decoded, at + i) !== null : decoded.ok || decoded.problem !== 'header_checksum') return { offset: at + i, decoded };
       }
@@ -557,6 +616,20 @@ const LATER_PHASES = new WeakMap<DiscardedBatch, readonly string[]>();
  */
 export function unknownPhasesOf(batch: DiscardedBatch): readonly string[] {
   return LATER_PHASES.get(batch) ?? [];
+}
+
+/** Beside each listed batch that this version can't read, as {@link LATER_PHASES} is. */
+const UNREADABLE = new WeakMap<DiscardedBatch, string>();
+
+/**
+ * Why this version can't read a listed batch that was written whole ("has
+ * unknown flags 0x0008"), or null when it can. Such a batch may have recorded
+ * more than its entry names.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function unreadableBecause(batch: DiscardedBatch): string | null {
+  return UNREADABLE.get(batch) ?? null;
 }
 
 /** The phases whose records count as calls, holds and approvals in a discard list. */
@@ -635,26 +708,58 @@ function newerFormatIn(decoded: DecodedHeader | null, offset: number): NewerBatc
   return isNewerFormat(decoded.fields.format) ? { format: decoded.fields.format, offset } : null;
 }
 
+/** Whether a header's numbers, whose checksum is valid, can name a batch's records: its seq range and time are within the format's limits. */
+function namesRecords({ firstSeq, count, time }: BatchHeader): boolean {
+  return count >= 1 && count <= MAX_RECORDS && firstSeq >= 1 && firstSeq <= MAX_SEQ - count + 1 && time <= MAX_SEQ;
+}
+
+/** The batches a search found ({@link batchesFrom}). */
+interface FoundBatches {
+  /** For the discard list: every complete batch, and each unreadable one whose header names its records. */
+  readonly batches: readonly DiscardedBatch[];
+  /** Whether one of them is complete. */
+  readonly complete: boolean;
+  /** The first batch behind `from` that was written whole and that this version can't read. */
+  readonly unreadable: Invalid | null;
+  readonly newer: NewerBatch | null;
+}
+
 /**
- * Every complete batch at or after `from`, and the first header of a newer
- * format outside them, found at any byte offset. A header whose batch isn't
- * complete doesn't say where the next one starts (bytes may be missing from
- * its payload), so the search goes on right after its first byte.
+ * Every whole batch at or after `from`, and the first header of a newer
+ * format outside the complete ones, found at any byte offset. A header whose
+ * batch isn't complete doesn't say where the next one starts (bytes may be
+ * missing from its payload), so the search goes on right after its first byte.
+ * An unreadable batch at `from` itself is the damage, which the refusal
+ * describes, so it isn't listed.
  */
-async function batchesFrom(reader: BatchReader, from: number): Promise<{ readonly batches: readonly DiscardedBatch[]; readonly newer: NewerBatch | null }> {
+async function batchesFrom(reader: BatchReader, from: number): Promise<FoundBatches> {
   const batches: DiscardedBatch[] = [];
+  let complete = false;
+  let unreadable: Invalid | null = null;
   let newer: NewerBatch | null = null;
   for (let at = from; ; ) {
     const found = await reader.findHeader(at);
-    if (found === null) return { batches, newer };
-    newer ??= newerFormatIn(found.decoded, found.offset);
-    const batch = await reader.complete(found.offset);
+    if (found === null) return { batches, complete, unreadable, newer };
+    const { offset } = found;
+    const newerHere = newerFormatIn(found.decoded, offset);
+    newer ??= newerHere;
+    const batch = await reader.complete(offset);
     if (isComplete(batch)) {
-      batches.push(describeBatch(found.offset, batch));
-      at = found.offset + HEADER_BYTES + batch.header.payloadBytes;
-    } else {
-      at = found.offset + 1;
+      batches.push(describeBatch(offset, batch));
+      complete = true;
+      at = offset + HEADER_BYTES + batch.header.payloadBytes;
+      continue;
     }
+    at = offset + 1;
+    if (offset === from || newerHere !== null) continue;
+    const whole = await reader.whole(offset);
+    if (whole === null) continue;
+    const invalid: Invalid = { offset, kind: batch.problem, header: batch.header ?? null, decoded: batch.decoded ?? null, problem: null };
+    unreadable ??= invalid;
+    if (!namesRecords(whole.header)) continue;
+    const listed = describeBatch(offset, whole);
+    UNREADABLE.set(listed, predicateOf(invalid));
+    batches.push(listed);
   }
 }
 
@@ -715,19 +820,19 @@ async function judgeTail(journalPath: string, reader: BatchReader, invalid: Inva
   // The batch's own header is judged first: one of a newer format is that, however long the tail.
   const own = newerFormatIn(invalid.decoded, at);
   if (own !== null) return { torn: false, newer: own };
-  const { batches, newer } = await batchesFrom(reader, at);
+  const { batches, complete, unreadable, newer } = await batchesFrom(reader, at);
   if (newer !== null) return { torn: false, newer };
   const tail = reader.size - at;
   let why: string | null = null;
   if (TEAR_KINDS.has(invalid.kind)) {
     if (at === 0) why = 'no valid batch comes before it';
     else if (chain.snapshotProblem !== null) why = chain.snapshotProblem;
-    else if (batches.length > 0) why = 'valid batches follow it';
+    else if (complete) why = 'valid batches follow it';
     else if (tail > TORN_TAIL_MAX_BYTES) why = `the damaged tail is ${tail} bytes, more than one batch (4 MiB)`;
     else if (invalid.header !== null && invalid.header.firstSeq !== afterSeq + 1) why = `it isn't the batch after seq ${afterSeq}`;
     else if (invalid.header !== null && !(await reader.allNul(at + HEADER_BYTES + invalid.header.payloadBytes))) {
       why = 'bytes other than NUL follow its end';
-    }
+    } else if (unreadable !== null) why = `a whole batch follows it, at byte offset ${unreadable.offset}, that ${predicateOf(unreadable)}`;
     if (why === null) return { torn: true, offset: at, bytes: tail };
   }
   const subject = subjectOf(invalid, afterSeq);
