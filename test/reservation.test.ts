@@ -23,6 +23,7 @@ import { addTo, bucketOf, bucketWidth, capHasRoom, EMPTY_WINDOW, prune, rollingC
 import type { WindowRecord } from '../src/pipeline/rolling.js';
 import { CallMemo, createPipeline, createReservationQueue, MAX_QUEUED_PER_PERSON, MAX_RESERVE_ATTEMPTS, onceFor } from '../src/pipeline/stages.js';
 import type { PipelineHooks, PipelineOutcome, PlanLookup, ReservationQueue } from '../src/pipeline/stages.js';
+import { sweepPlans } from '../src/plans/over-time.js';
 import { principalDigest, PRINCIPAL_DIGESTS_KEPT } from '../src/plans/plan-store.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
 import { createHoldStore } from '../src/holds/hold-store.js';
@@ -426,8 +427,13 @@ describe('reservations', () => {
     f.upstream.loseNext(1);
     await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-exp' });
     f.advance(60_000);
-    const retry = await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-exp' });
-    expect(retry.rulesFired).toEqual(['plan.expired']);
+    // As it expired, closed by the sweep, and dropped by a compaction.
+    for (const then of ['expired', 'closed', 'dropped']) {
+      if (then === 'closed') await sweepPlans(f.memory, { now: f.now() });
+      if (then === 'dropped') for await (const [key] of f.memory.scan('plan/')) await f.memory.commit({ put: { [key]: null } });
+      const retry = await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-exp' });
+      expect([then, retry.rulesFired]).toEqual([then, ['plan.expired']]);
+    }
     expect(f.upstream.received).toHaveLength(1);
   });
 
