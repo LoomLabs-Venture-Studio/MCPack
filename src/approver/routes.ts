@@ -114,6 +114,8 @@ export const ANSWERS = Object.freeze({
   /** A hold or dead letter the principal may not see, or that doesn't exist: the same body. */
   holdNotFound: jsonAnswer(404, { error: 'not_found' }),
   invalidRequest: jsonAnswer(400, { error: 'invalid_request' }),
+  /** More than one `Host` line, before anything is read: the connection closes. */
+  repeatedHost: jsonAnswer(400, { error: 'invalid_request' }, {}, true),
   unavailable: jsonAnswer(503, { error: 'unavailable' }),
   /** D9 (19-09): the journal can't take a decision; the hold stays pending (§11.2's wire text). */
   journalUnavailable: jsonAnswer(503, { error: 'journal_unavailable' }),

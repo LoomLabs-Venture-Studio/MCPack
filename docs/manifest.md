@@ -106,7 +106,7 @@ $ mcpack manifest pins --upstream payments --env PAYMENTS_TOKEN -- node /srv/pay
 ]
 ```
 
-It starts the command as proxy mode starts an upstream (no shell; `PATH` plus each `--env` variable, the names in your upstream's `env`), lists its tools over every page of `tools/list` by the same rules as startup, prints the `tools` array, and stops the command (stdin closed, then `SIGTERM` after 2 s, then `SIGKILL` after 2 s more; it returns only once the command has exited). The output is a JSON array sorted by name, one entry per line, ready to paste into `"tools"`; names outside printable ASCII are written as `\u` escapes, which the manifest reads back exactly. The command's own stderr is passed through as it is.
+It starts the command as proxy mode starts an upstream (no shell; `PATH` plus each `--env` variable, the names in your upstream's `env`), lists its tools over every page of `tools/list` by the same rules as startup, prints the `tools` array, and stops the command (stdin closed, then `SIGTERM` after 2 s, then `SIGKILL` after 2 s more; it returns once the command has exited, or 2 s after `SIGKILL` with a line that names a process it could not stop). The output is a JSON array sorted by name, one entry per line, ready to paste into `"tools"`; names outside printable ASCII are written as `\u` escapes, which the manifest reads back exactly. The command's own stderr is passed through as it is.
 
 | Option | |
 |---|---|
@@ -247,8 +247,8 @@ Every startup refusal throws an `Error` whose text starts with `MCPack:`.
 
 | Case | Text |
 |---|---|
-| Inline rulebook in enforce mode | `MCPack: config.rulebook is inline, but enforce mode needs a sealed rulebook: put it in the manifest and set config.manifest = { file, hash }. Run: mcpack manifest hash <file>.` |
-| Risk engine without a manifest | `MCPack: config.riskEngine is set, but enforce mode needs a sealed manifest: …` |
+| Inline rulebook | `MCPack: config.rulebook is inline, but a gate needs a sealed rulebook, in watch and enforce mode: put it in the manifest and set config.manifest = { file, hash }. Run: mcpack manifest hash <file>.` |
+| Risk engine without a manifest | `MCPack: config.riskEngine is set, but a gate needs a sealed manifest, in watch and enforce mode: …` |
 | Rulebook in both places | `MCPack: config.rulebook and config.manifest are both set, but a sealed deployment's rulebook is the manifest's (manifest.rulebook). Remove config.rulebook.` |
 | Hash mismatch | `MCPack: the manifest's hash is sha384:… but config.manifest.hash is sha384:…. If the change was reviewed, update config.manifest.hash.` |
 | Tool drift | `MCPack: tool surface drift: …` with the entry to paste or remove (above) |

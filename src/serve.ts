@@ -95,7 +95,7 @@ import { NATIVE_WINDOWS_REFUSAL, prepareJournalDir } from './journal/dir.js';
 import { createFileOps } from './journal/fileops.js';
 import type { RawFs } from './journal/fileops.js';
 import { HANDOVER_START_REFUSAL, handoverDrainLine, handoverHeld, watchHandover } from './journal/handover.js';
-import { openJournalLocks } from './journal/locks.js';
+import { firstProcessWarning, openJournalLocks } from './journal/locks.js';
 import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
 import { lookForNewerFormat } from './journal/recover.js';
 import { waitForLock } from './journal/wait.js';
@@ -733,8 +733,8 @@ export interface AssembleInput extends AssembleInternals {
  *    a tool that no server lists (21D);
  * 3. the role snapshot (RR-1 to RR-4), shared by the engine and the gate,
  *    then the rulebook (`config.rulebook` or `manifest.rulebook`) against the
- *    tools and roles (18-06; in enforce mode every tool needs an entry and
- *    `config.keys` must be set); then the manifest's tool pins against the
+ *    tools and roles (18-06; in watch and enforce mode every tool needs an
+ *    entry and `config.keys` must be set); then the manifest's tool pins against the
  *    served tools (§5.4 step 4), under each `input.upstream`'s ID, else
  *    `input.toolUpstream`, else `'local'`;
  * 4. `defaultRole` together with `identity` (ambiguous; refused);
@@ -778,8 +778,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   if (manifestConfig !== undefined && config.rulebook !== undefined) throw new Error(RULEBOOK_BESIDE_MANIFEST);
   const sealed = manifestConfig === undefined ? undefined : sealManifest(manifestConfig, { enforce: mode === 'enforce' });
   const rulebookSource = config.rulebook ?? sealed?.manifest.rulebook ?? undefined;
-  // The journal (19-07; board Q1 (b), Q7 (a)): required in enforce mode with a rulebook or a risk engine,
-  // unless a store is injected (tests); never on native Windows. Then the store guard (D-18-07) for an
+  // The journal (19-07; board Q1 (b), Q7 (a)): required with a rulebook or a risk engine, in watch and
+  // enforce mode, unless a store is injected (tests); never on native Windows. Then the store guard (D-18-07) for an
   // injected store, then sealing, then what a journal needs.
   const journalConfig = readJournalConfig(config.journal);
   const gated = (input.rulebook ?? rulebookSource ?? config.riskEngine) !== undefined;
@@ -1403,7 +1403,7 @@ function readDeveloperApprover(value: unknown, roles: RoleConfig | undefined, id
   const options = readOptions(value, ['principal', 'tokenFile'], 'config.developerApprover');
   if (identity.resources.mcp !== undefined) {
     throw new Error(
-      'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP in enforce mode ' +
+      'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP, in watch or enforce mode ' +
         '(identity.resources.mcp is set); approvers there present verified tokens.',
     );
   }
@@ -1783,6 +1783,19 @@ async function flushForDrain(slot: JournalSlot): Promise<void> {
 }
 
 /**
+ * How long past the journal's bound its close may still take: by then the store has stopped waiting for its write lock,
+ * and only ends a flush and closes its files.
+ */
+const JOURNAL_CLOSE_GRACE_MS = 500;
+
+/**
+ * Why step 8 logs the journal's close as failed when a flush outlasts the journal's bound, as on a disk that doesn't
+ * answer: {@link shutdownStepFailedLine}'s message for `closing the journal`.
+ */
+const JOURNAL_NOT_CLOSED =
+  "it didn't finish within the shutdown's bound, as when the disk doesn't answer; this copy keeps the journal's locks until it does, or until the process ends";
+
+/**
  * The journal's close (19-07; 19-14 CL-1): the clock records the gate logged
  * but hasn't written go to the store while it is still open (unless step 3
  * handed them over), so its close drain writes them; the store closes within
@@ -1809,6 +1822,11 @@ async function flushForDrain(slot: JournalSlot): Promise<void> {
  * `checked` (21C contracts §6.5) is waited for in the same way: the settlements of the answers the response hook was
  * asked about. Those of one person take turns, so at the end of step 2 most of them aren't queued yet, and a closed store
  * takes no more. With D = 0 nothing else waits for them. What isn't settled when the bound is over is withheld.
+ *
+ * A flush can't be given up: until the disk answers, its bytes may still land in the journal. So the close isn't cut
+ * short: {@link JOURNAL_CLOSE_GRACE_MS} past the bound it is only waited for no longer, which the step logs, and the
+ * locks go when the flush has ended, after the store's close as always. Another copy that took them sooner could write
+ * where the flush still does.
  */
 async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundMs = 0, stops: readonly Promise<void>[] = [], checked?: Promise<void>): Promise<void> {
   const closeBy = performance.now() + boundMs;
@@ -1817,9 +1835,12 @@ async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundM
   // epoch and zero the heartbeat (a surviving copy takes the duty at once), and no stop runs under the released locks.
   await within(closeBy, Promise.all([released, checked, ...stops]));
   // One deadline for step 8: the store closes in the time left, then stops waiting, as its own bound does.
-  await slot.store?.close({ timeoutMs: Math.max(0, Math.floor(closeBy - performance.now())) }).catch(() => undefined);
-  await clockRecords;
-  slot.locks?.close();
+  const closing = (async (): Promise<void> => {
+    await slot.store?.close({ timeoutMs: Math.max(0, Math.floor(closeBy - performance.now())) }).catch(() => undefined);
+    await clockRecords;
+    slot.locks?.close();
+  })();
+  if (!(await within(closeBy + JOURNAL_CLOSE_GRACE_MS, closing))) throw new Error(JOURNAL_NOT_CLOSED);
 }
 
 /** Step 7's sink close (20-RV-10): called once nothing writes to the sink, unless `cancelled` first. */
@@ -1837,7 +1858,7 @@ interface SinkClose {
 async function finishSinkClose(closing: SinkClose, by: number): Promise<void> {
   if (await within(by, closing.done)) return;
   closing.cancelled = true;
-  throw new Error(closing.started ? "it didn't finish within the shutdown's bound" : 'it was not called, as a sink write was still running');
+  throw new Error(closing.started ? "it didn't finish within the shutdown's bound" : "it was not called, as a sink write or the drain duty's release was still running");
 }
 
 /**
@@ -1917,7 +1938,7 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
 
 /** §11.1 "Journal missing" (board Q1 (b)). @since v2.0 (Phase 19) */
 export const JOURNAL_REQUIRED =
-  'MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.';
+  'MCPack: config.journal.dir is required when a rulebook or a risk engine is configured, in watch and enforce mode: quotas, holds and evidence are kept on disk.';
 
 /** `config.evidence.enableCheckpointsAtSeq` with a sink that keeps no checkpoints (19-13). @since v2.0 (Phase 19) */
 export const ENABLE_CHECKPOINTS_NEEDS_STORE =
@@ -2143,22 +2164,25 @@ export function unanchoredSwitchWarning(report: SwitchReport): string {
  * The startup warning when a switch closed running holds without their `uncertain` record (20-FIX-1;
  * {@link SwitchReport.unrecorded}): the old content key isn't loaded (neither active nor retired), or the record
  * couldn't be built (a hold ID that doesn't open, an execution that isn't running, a record that wouldn't fit the
- * old setting). The holds are dead letters all the same **[DOCUMENTED]**.
+ * old setting). The old principal key is named when the switch changed it too: a hold that an earlier change of that key
+ * left under a still older one needs it. The holds are dead letters all the same **[DOCUMENTED]**.
  *
  * @since v2.0 (Phase 20)
  */
 export function unrecordedSwitchWarning(report: SwitchReport): string {
   const n = report.unrecorded ?? 0;
+  const changedPrincipal = report.from.principalKeyId === report.to.principalKeyId ? '' : `or the old principal key "${report.from.principalKeyId}" `;
   return (
     `MCPack: warning: the hash or key switch closed ${n} running ${n === 1 ? 'hold' : 'holds'} without an evidence record ` +
-    `(the old content key "${report.from.contentKeyId}" isn't loaded, or the record couldn't be built).`
+    `(the old content key "${report.from.contentKeyId}" ${changedPrincipal}isn't loaded, or the record couldn't be built).`
   );
 }
 
 /**
  * The startup warning when a switch ended holds or plans written before 21A without their `hold.legacy` or
- * `plan.legacy` record (21A-16b; {@link SwitchReport.legacyUnrecorded}): the same causes as
- * {@link unrecordedSwitchWarning}. They are ended all the same **[DOCUMENTED]**.
+ * `plan.legacy` record (21A-16b; {@link SwitchReport.legacyUnrecorded}): the old content key isn't loaded, the item names
+ * its person under an older principal key than the journal's (a change of that key gives plans no new pseudonym), or the
+ * record couldn't be built. They are ended all the same **[DOCUMENTED]**.
  *
  * @since v2.0 (Phase 21)
  */
@@ -2166,7 +2190,8 @@ export function legacyUnrecordedSwitchWarning(report: SwitchReport): string {
   const n = report.legacyUnrecorded ?? 0;
   return (
     `MCPack: warning: the hash or key switch ended ${n} ${n === 1 ? 'hold or plan' : 'holds and plans'} written before this version ` +
-    `without an evidence record (the old content key "${report.from.contentKeyId}" isn't loaded, or the record couldn't be built).`
+    `without an evidence record (the old content key "${report.from.contentKeyId}" isn't loaded, they were made under a principal key ` +
+    `older than "${report.from.principalKeyId}", or the record couldn't be built).`
   );
 }
 
@@ -2906,6 +2931,8 @@ export async function startAssembled(
       await assembled.handle.destroy({ timeoutMs: 0 });
       throw error;
     }
+    const first = firstProcessWarning();
+    if (first !== undefined) (EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line)))(first);
   }
   reportStartup(assembled, journalSlot?.sink);
   // Hold events start only now: webhooks sign with the webhook key and the duty reads under the content key.

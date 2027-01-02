@@ -17,7 +17,8 @@
  * @since v2.0 (Phase 18)
  */
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync } from 'node:fs';
-import { ON_DISK, cannotTell, enforceStart, keyFileOnDisk, refusedStorage } from '../enforce/storage.js';
+import { ON_DISK, cannotTell, enforceStart, keyFileOnDisk, notJudgedReason, refusedStorage } from '../enforce/storage.js';
+import type { NotJudged } from '../enforce/storage.js';
 import { KEY_PURPOSES, ringFromConfig, type KeyProvider, type KeyPurpose, type KeyRing } from './provider.js';
 
 /**
@@ -91,7 +92,7 @@ export type FileFinding =
 /** Why an enforce start doesn't accept a secret's file: it is on a disk, or MCPack can't tell. @internal */
 export interface StorageFinding {
   readonly kind: 'storage';
-  readonly storage: 'disk' | 'untold';
+  readonly storage: 'disk' | NotJudged;
 }
 
 /** The members of a `Stats` the checks read. */
@@ -138,7 +139,7 @@ export function checkedFileReason(finding: FileFinding | StorageFinding): string
     case 'owner':
       return 'is not owned by the user running MCPack';
     case 'storage':
-      return finding.storage === 'disk' ? ON_DISK : "may be on a disk: MCPack can't tell on this system whether a file is in memory";
+      return finding.storage === 'disk' ? ON_DISK : `may be on a disk: ${notJudgedReason(finding.storage)}`;
   }
 }
 
@@ -242,6 +243,6 @@ function keyFileRefusal(finding: FileFinding | StorageFinding, path: string): st
     case 'owner':
       return 'MCPack: the key file is not owned by the user running MCPack.';
     case 'storage':
-      return `MCPack: ${finding.storage === 'disk' ? keyFileOnDisk(path) : cannotTell(path)}. See docs/enforce-mode.md.`;
+      return `MCPack: ${finding.storage === 'disk' ? keyFileOnDisk(path) : cannotTell(path, finding.storage)}. See docs/enforce-mode.md.`;
   }
 }

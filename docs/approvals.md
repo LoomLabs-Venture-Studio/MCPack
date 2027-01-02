@@ -133,7 +133,7 @@ A decision body is `{ "decision": "approve" | "deny", "statementDigest": "…", 
 | Status | When |
 |---|---|
 | 200 | Done, including an approval whose run was refused at its checks (`status: 'refused'`) |
-| 400 | `attestation_invalid`; a malformed body, action or query (`invalid_request`) |
+| 400 | `attestation_invalid`; a malformed body, action or query, or more than one `Host` line on TCP (`invalid_request`) |
 | 401 | A missing, malformed or refused token (`invalid_token`) |
 | 403 | `self_approval`, `override_required`; a refused `Host` or `Origin` |
 | 404 | `not_found`: unknown, or not this approver's; an unknown path |
@@ -314,6 +314,7 @@ holdEvents: {
 - **URL.** `https:`, or `http:` to a loopback host only: even hold IDs and timing tell an observer about approval activity. A URL can carry credentials, so it is never repeated in a refusal, a name or a metric.
 - **Names.** At most 128 characters, unique across webhooks and subscribers; a name keys the subscriber's stored delivery position. A webhook's default name is `webhook <origin>` (scheme, host and port only), so two webhooks to one origin need names.
 - **Lifecycle.** Delivery starts once the keys load and stops with `handle.destroy()`. With a journal it is a single duty across the deployment's copies: the copy holding it reads only the journal entries after the stored positions and delivers; when another copy takes the duty over, it goes on from the stored positions, so a subscriber may get an event again under the same `eventId`.
+- **Position.** It also moves past events outside the subscriber's scope, without a delivery, while the subscriber has none of its own waiting or dropped, so one that gets no holds doesn't keep events in the journal. A scope widened at a restart starts from that position: events already passed aren't sent. List the pending holds.
 
 ### Events
 
@@ -505,6 +506,8 @@ async function onButton(buttonId: string, presser: ChatUser): Promise<void> {
 ```
 
 The connector's token decides with the connector's approver role. If different people in the channel must approve with their own identities, give each decision that person's own approver token (`createApproverClient` per person) rather than one shared token, so MCPack's evidence names who approved.
+
+**A shared token hides self-approval.** MCPack compares the identity of the token that decides with the caller's, not the person who pressed the button. With one shared token, a person can approve their own agent's call: the connector has to check that, or use each person's own token.
 
 ## The developer CLI: `mcpack-approve`
 

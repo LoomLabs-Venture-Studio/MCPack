@@ -52,6 +52,14 @@ jobs:
       - name: Install
         run: npm ci
 
+      # The threat list names tests and quotes the public pages: a renamed test
+      # or a lost sentence fails here. Reads TypeScript, so after the install.
+      - name: Check the threat list
+        if: matrix.node == '22'
+        run: |
+          node scripts/check-threats.mjs
+          node scripts/check-threats.mjs --self-test
+
       - name: Typecheck
         run: npm run typecheck
 

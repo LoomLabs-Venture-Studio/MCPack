@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
-import type { CallToolResult, JSONRPCMessage } from '@modelcontextprotocol/server';
+import type { CallToolResult, JSONRPCMessage, Server } from '@modelcontextprotocol/server';
 import { createBuildBackend } from '../../src/backend.js';
 import type { Principal } from '../../src/contracts.js';
 import type { Condition, Rulebook } from '../../src/rulebook/types.js';
@@ -275,11 +275,11 @@ function toolServer(arrived: Arrival[]): ReturnType<typeof createBuildBackend> {
 }
 
 const ownerOf = (principal: Principal): string => `${principal.subject}/${principal.clientId}`;
-const principalOf = (person: string, client: string): Principal => testPrincipal({ kind: 'verified', issuer: 'https://issuer.test.invalid', subject: person, clientId: client, tenant: 'corp/t1' });
+export const principalOf = (person: string, client: string): Principal => testPrincipal({ kind: 'verified', issuer: 'https://issuer.test.invalid', subject: person, clientId: client, tenant: 'corp/t1' });
 /** The same keys in each run, so that a case is the same again but for its random IDs. */
-const KEYS = Object.fromEntries(['request', 'requestState', 'content', 'webhook', 'principal'].map((id) => [id, { active: { id, key: createHash('sha256').update(id).digest() } }])) as unknown as MCPackConfig['keys'];
+export const KEYS = Object.fromEntries(['request', 'requestState', 'content', 'webhook', 'principal'].map((id) => [id, { active: { id, key: createHash('sha256').update(id).digest() } }])) as unknown as MCPackConfig['keys'];
 
-interface Reply {
+export interface Reply {
   readonly result?: CallToolResult;
   readonly error?: { readonly code: number; readonly message: string };
 }
@@ -291,6 +291,24 @@ interface Entry {
   readonly facts: Readonly<Record<string, unknown>> | null;
   readonly holdId: string | null;
   readonly outcome: string;
+}
+
+/** One MCP connection to `server`, and how to ask something over it. */
+export async function connect(server: Pick<Server, 'connect'>): Promise<(method: string, params: string) => Promise<Reply>> {
+  const [far, near] = InMemoryTransport.createLinkedPair();
+  const waiting = new Map<unknown, (reply: Reply) => void>();
+  near.onmessage = (message) => void ('id' in message && waiting.get(message.id)?.(message as Reply));
+  await server.connect(far);
+  await near.start();
+  const ask = (method: string, params: string): Promise<Reply> => {
+    const id = waiting.size + 1;
+    const answer = new Promise<Reply>((resolve) => waiting.set(id, resolve));
+    void near.send(JSON.parse(`{"jsonrpc":"2.0","id":${id},"method":${JSON.stringify(method)},"params":${params}}`) as JSONRPCMessage);
+    return answer;
+  };
+  await ask('initialize', '{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fuzz","version":"1.0.0"}}');
+  await near.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  return ask;
 }
 
 async function startWorld(limits: Limits) {
@@ -310,20 +328,7 @@ async function startWorld(limits: Limits) {
   /** One MCP connection for each caller. */
   const connections = await Promise.all(WHO.map(async ({ owner }) => {
     const [person, client] = owner.split('/') as [string, string];
-    const [far, near] = InMemoryTransport.createLinkedPair();
-    const waiting = new Map<unknown, (reply: Reply) => void>();
-    near.onmessage = (message) => void ('id' in message && waiting.get(message.id)?.(message as Reply));
-    await gate.newServer(principalOf(person, client)).connect(far);
-    await near.start();
-    const ask = (method: string, params: string): Promise<Reply> => {
-      const id = waiting.size + 1;
-      const answer = new Promise<Reply>((resolve) => waiting.set(id, resolve));
-      void near.send(JSON.parse(`{"jsonrpc":"2.0","id":${id},"method":${JSON.stringify(method)},"params":${params}}`) as JSONRPCMessage);
-      return answer;
-    };
-    await ask('initialize', '{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fuzz","version":"1.0.0"}}');
-    await near.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
-    return ask;
+    return connect(gate.newServer(principalOf(person, client)));
   }));
   const read = new Set<string>();
   /** The records written since the last look, once nothing runs any more. */

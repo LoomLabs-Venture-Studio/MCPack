@@ -112,7 +112,7 @@ export function secretsCheck(input: EnforceCheckInput, io: StorageIo & PathCheck
     const storage = judge(path, io);
     if (storage === 'disk') found.push(onDisk);
     else if (storage === 'missing') found.push(SECRETS_DETAIL.missing(path));
-    else if (storage === 'untold') found.push(cannotTell(path));
+    else if (storage === 'denied' || storage === 'untold') found.push(cannotTell(path, storage));
   }
   for (const name of Object.keys(input.enforce?.launcher.env ?? {})) {
     if (name !== WORKING_DIRECTORY && credentialMatch(name) !== undefined) found.push(SECRETS_DETAIL.launcherEnv(name));

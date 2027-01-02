@@ -16,8 +16,8 @@ import { assertStoreAllowed, createTestMemoryStateStore } from '../src/state/tes
 import { manualClock, runStoreContract, sampleEvent, sampleEvidence } from './support/store-contract.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const REFUSAL = 'MCPack: the in-memory state store is for tests only; enforce mode needs the durable journal (Phase 19).';
-const JOURNAL_REFUSAL = 'MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured';
+const REFUSAL = 'MCPack: the in-memory state store is for tests only; a gate needs the durable journal, in watch and enforce mode (Phase 19).';
+const JOURNAL_REFUSAL = 'MCPack: config.journal.dir is required when a rulebook or a risk engine is configured, in watch and enforce mode';
 /** A minimal rulebook stub; the rulebook types arrive in 18-06. */
 const RULEBOOK = { version: 1, tools: {} };
 
