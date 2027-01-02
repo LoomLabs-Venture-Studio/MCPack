@@ -339,6 +339,15 @@ Delivery is **at least once, in `seq` order**. Deduplicate by `eventId`. An even
 - At most 100 events per delivery. Each subscriber keeps at most 1,000 undelivered events; past that the oldest are dropped and the next delivery's `missed` counts them. On `missed`, list the pending holds to resynchronise: the approver API is the source of truth.
 - A subscriber with no stored position starts at the beginning of the outbox.
 
+### A subscriber that doesn't answer
+
+The journal keeps a hold event (about 0.5 KB) until every webhook and subscriber in the configuration has acknowledged it or a later one. That includes the events past a subscriber's 1,000. So one that never answers keeps them all, and the journal grows with every hold. `handle.metrics().holdEvents.subscribers` shows each one's `failures` and the position it acknowledged, `ackedThroughSeq`.
+
+Take one that is gone out of `holdEvents`, in the configuration of every copy, and restart the copies: the copy that compacts the journal goes by its own list. This needs no new `deployment.generation`. Then:
+
+- **The events** that the others have acknowledged are dropped at the next [compaction](journal.md#compaction), which a running copy does at least daily; all of them when no webhook or subscriber is left.
+- **Its stored position** stays, one small record. Added again under the same name, it goes on from there. Events dropped in between don't come, and `missed` doesn't count them: list the pending holds to resynchronise.
+
 ### Receiving webhooks: `verifyHoldWebhook`
 
 ```ts

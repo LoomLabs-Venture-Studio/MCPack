@@ -262,6 +262,30 @@ export function takeToken(user: UserAdmission, limits: AdmissionLimits, now: num
 }
 
 /**
+ * The limits of every role a person's record can be read with: the rulebook's own, and each role's. One person can come
+ * with another role tomorrow.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function everyLimit(rulebook: NormalisedRulebook | undefined): readonly AdmissionLimits[] {
+  return [undefined, ...Object.keys(rulebook?.admission.perRole ?? {})].map((role) => limitsFor(rulebook, role));
+}
+
+/**
+ * Whether the record limits nobody at `at`, nor at any later time: nothing in it counts, its last token was taken by then,
+ * and the bucket is full for each of `limits`. Every function here then answers as it does for no record
+ * ({@link EMPTY_USER}), so the record can be deleted. An auto-approved plan inside the unused-burst window keeps it, used or
+ * not: only the copy that saw the call knows. A bucket that never refills (`perMinute: 0`) keeps it for good.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function isSpentAdmission(user: UserAdmission, at: number, limits: readonly AdmissionLimits[], burst: UnusedBurstSetting): boolean {
+  const left = pruneUser(user, at, () => false, burst);
+  if (left.open.length + left.holds.length + left.aboveCap.length + left.unused.length > 0) return false;
+  return user.rate.at <= at && limits.every((limit) => tokensAt(user, limit, at) >= limit.burst);
+}
+
+/**
  * The record after a refusal without a token was recorded: later refusals
  * write nothing until a token is taken again (R1-B-15).
  *
