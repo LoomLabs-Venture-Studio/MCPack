@@ -504,6 +504,24 @@ describe('IG-4: Host and Origin are checked first (TM-09, P-05)', () => {
     expectUntouched(h);
   });
 
+  it.each([
+    ['both allowed', '127.0.0.1', 'localhost'],
+    ['the first allowed', '127.0.0.1', 'evil.example'],
+    ['the second allowed', 'evil.example', '127.0.0.1'],
+    ['the second empty', '127.0.0.1', ''],
+  ])('IG-4: two Host lines (%s) get a bare 400 before authentication', async (_label, first, second) => {
+    const h = await startEdge();
+    const raw = await rawExchange(
+      h.port,
+      `POST /mcp HTTP/1.1\r\nHost: ${first}\r\nContent-Type: application/json\r\nhost: ${second}\r\n` +
+        `Authorization: Bearer good\r\nContent-Length: ${CALL_BODY.length}\r\n\r\n${CALL_BODY}`,
+    );
+    expect(statusOf(raw)).toBe(400);
+    expect(bodyOf(raw)).toBe('');
+    expect(raw.toLowerCase()).toContain('connection: close');
+    expectUntouched(h);
+  });
+
   it('IG-4: no Origin is allowed (non-browser clients send none)', async () => {
     const h = await startEdge();
     const reply = await send(h.port, { body: CALL_BODY });

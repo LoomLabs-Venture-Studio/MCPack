@@ -367,6 +367,30 @@ describe('SS-3: the hour, without the hook', () => {
   });
 });
 
+describe("SS-3: an answer's settlement takes its time in the person's turn", () => {
+  it('a clock that moves while it waits for the turn is the time the session gets', async () => {
+    const d = deployment(cleanups);
+    const a = await d.start();
+    const [first, second] = [later<CallToolResult>(), later<CallToolResult>()];
+    const ahead = a.call('send_email', { answer: first.promise });
+    const behind = a.call('read_crm', { answer: second.promise });
+    await until(() => a.started.length).toBe(2);
+    let holds = false;
+    const held = later<void>();
+    a.beforeBatch((batch) => (!holds && Object.keys(batch.put).some((k) => k.endsWith('/completed')) ? ((holds = true), held.promise) : undefined));
+    first.resolve(answerOf('send_email data'));
+    // The first answer's settlement has the person's turn, and keeps it until its batch is queued.
+    await until(() => holds).toBe(true);
+    second.resolve(answerOf(DATA));
+    await aMoment();
+    d.time.now += 10 * 60_000;
+    held.resolve();
+    expect([await ahead.done, await behind.done]).toEqual(['send_email data', DATA]);
+    await a.store.flush();
+    expect((await a.session())!.lastActivity).toBe(T0 + 10 * 60_000);
+  });
+});
+
 describe('SS-11: turns', () => {
   const MANY = 128;
   const burst = async (copies: number) => {
