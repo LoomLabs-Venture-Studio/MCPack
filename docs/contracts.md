@@ -987,7 +987,7 @@ interface MCPackHandlerContext {
 
 ## 5. Plans, targets and quotas, as an engine sees them
 
-An agent declares a plan with `declare_intent`; the gate checks each call against it, and against the rulebook's targets, caps and rolling windows, before an engine runs (§3.3 rule 11). An engine sees the result through these views. The rulebook itself is configuration, sealed in the manifest (§12, [docs/manifest.md](manifest.md)); plan caps are secret and never reach the wire. Where neither the caller's role nor `'*'` has a cap for a tool that needs a plan, the request must give `max_calls` for it, or the plan is refused (`plan.no_limit`) before an engine sees it; in watch mode it is recorded as a would-be denial.
+An agent declares a plan with `declare_intent`; the gate checks each call against it, and against the rulebook's targets, caps and rolling windows, before an engine runs (§3.3 rule 11). An engine sees the result through these views. The rulebook itself is configuration, sealed in the manifest (§12, [docs/manifest.md](manifest.md)); no answer names a plan cap, though approved or held says which side of one a request was on ([known limits](limits.md#what-the-gate-doesnt-cover)). Where neither the caller's role nor `'*'` has a cap for a tool that needs a plan, the request must give `max_calls` for it, or the plan is refused (`plan.no_limit`) before an engine sees it; in watch mode it is recorded as a would-be denial.
 
 <!-- contract -->
 ```ts

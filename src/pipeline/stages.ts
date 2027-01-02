@@ -107,7 +107,7 @@ export interface PlanQuery {
  * rule behind it (evidence only, never the wire). A failed check with
  * `generic: true` is answered with the generic refusal instead of its hint:
  * the plan store sets it when the exceeded limit came from a secret cap,
- * not from the agent's request, so no answer depends on a cap (D-18-41).
+ * not from the agent's request, so no answer's text depends on a cap (D-18-41).
  *
  * @since v2.0 (Phase 18)
  */
