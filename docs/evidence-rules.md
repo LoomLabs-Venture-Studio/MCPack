@@ -80,7 +80,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.deployment_limit` | `plan` (deny) | The deployment's open plans and pending holds are at their limit (10,000 by default). |
 | `plan.approvers_incompatible` | `plan` (deny) | The caps hold the plan for one set of approver roles and the risk engine holds it naming a role that isn't exactly that set, so one hold can't ask both. The engine's rule IDs are kept after this rule. |
 | `plan.engine_deny` | `plan` (deny) | The risk engine denied the plan, or failed: an engine error or timeout fails closed. The engine's own rule IDs are kept after this rule. |
-| `plan.expired` | `denied`; `completed`, `dead_letter` (deny) | The plan has expired. Also on a run on approval whose plan expired before it ran, and on a retried uncertain call whose plan expired. |
+| `plan.expired` | `denied`; `completed`, `dead_letter` (deny) | The plan has expired. Once a compaction has dropped the plan, its handle gives `plan.unknown`. Also on a run on approval whose plan expired before it ran, and on a retried uncertain call whose plan expired. |
 | `plan.expired_at_commit` | `denied` | The plan expired between the plan check and the reservation's commit. Nothing was reserved. |
 | `plan.handle_not_string` | `denied` | The tool needs a plan, and the call's `plan_handle` isn't a string. |
 | `plan.invalid_request` | `plan` (deny) | The `declare_intent` arguments aren't a valid plan request. |
@@ -94,7 +94,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.not_the_holds` | `completed`, `dead_letter` (deny) | A run on approval: the held request has no plan handle, or its handle names another plan than the hold's. With `hold.plan_expired`. |
 | `plan.not_usable` | `denied` | A retry of an uncertain call found its plan gone, not approved, under another rulebook, without the tool, or replaced. Nothing ran again. |
 | `plan.open_limit` | `plan` (deny) | The person already has the most open plans allowed (32 by default). |
-| `plan.other_principal_or_closed` | `denied`; `completed`, `dead_letter` (deny) | The handle names another caller's plan, or a closed one: its plan hold was denied, or a key switch closed it. |
+| `plan.other_principal_or_closed` | `denied`; `completed`, `dead_letter` (deny) | The handle names another caller's plan, or a closed one that hasn't expired: its plan hold was denied, a key switch closed it, or it had expired by a clock that ran ahead and was reset since. |
 | `plan.over_cap_limit` | `denied`; `completed`, `dead_letter` (deny) | The call would go over a plan limit the agent didn't ask for: one taken from the role's cap, or a default. The caller gets the generic refusal, so the cap stays secret. |
 | `plan.over_limits` | `denied`; `completed`, `dead_letter` (deny) | The call would go over the calls or the measure the agent asked for in its plan. |
 | `plan.pending` | `denied` | The plan is still waiting for approval. |
@@ -112,7 +112,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.tool_forbidden` | `plan` (deny) | The rulebook forbids a tool in the plan for the caller's role. |
 | `plan.tool_not_in_plan` | `denied` | The called tool isn't in the plan. |
 | `plan.tool_not_visible` | `plan` (deny) | The plan names a tool the caller's role can't see, or one MCPack doesn't serve. |
-| `plan.unknown` | `denied`; `completed`, `dead_letter` (deny) | No plan has this handle. |
+| `plan.unknown` | `denied`; `completed`, `dead_letter` (deny) | No plan has this handle: it was never given out, or its plan ended and a compaction dropped it. |
 | `plan.unused_burst` | `plan` (allow) | An alert, in the same batch as the declare's own record: the person had let the burst count of approved plans expire unused (10 in an hour by default). The declare goes on, and the count starts again. |
 | `plan.upstream_changed` | `expired`, `plan` (deny); `denied` | The same as `hold.upstream_changed`, for a plan hold or a plan. A call naming such a plan is refused, and the agent declares again. |
 | `plan.watch_only` | `denied`; `completed`, `dead_letter` (deny) | An enforcing deployment found a plan that a watch copy approved, which no person did. The plan is refused as an expired one and nothing runs: the agent declares again. Also on a run on approval and on a retried uncertain call. |
