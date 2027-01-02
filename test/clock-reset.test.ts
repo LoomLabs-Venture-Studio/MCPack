@@ -46,7 +46,7 @@ import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { DEFAULT_UNUSED_BURST, everyLimit, USER_ADMISSION_PREFIX } from '../src/plans/admission.js';
-import { RESET_REACH_MS, sweepAdmission, sweepPlans } from '../src/plans/over-time.js';
+import { sweepAdmission, sweepPlans } from '../src/plans/over-time.js';
 import { expirePlansAtReset, planKeyOf } from '../src/plans/plan-store.js';
 import { PLAN_HINT_TEXTS, CLOCK_UNAVAILABLE_TEXT } from '../src/pipeline/refusals.js';
 import { snapshotRoleConfig } from '../src/roles.js';
@@ -889,11 +889,11 @@ describe("FU-07: a person's admission record and the sweep around a clock jump",
   }
 
   it("the day's above-cap requests still count after a jump of a month, the sweep and the reset", async () => {
-    expect(await afterReset(RESET_REACH_MS)).toEqual({ swept: false, answer: 'Plan denied.' });
+    expect(await afterReset(31 * DAY)).toEqual({ swept: false, answer: 'Plan denied.' });
   });
 
   it('a limit of 2.0: after a jump of more than a month they are gone, as an ended window is', async () => {
-    expect(await afterReset(RESET_REACH_MS + DAY)).toEqual({ swept: true, answer: 'held' });
+    expect(await afterReset(32 * DAY)).toEqual({ swept: true, answer: 'held' });
   });
 });
 

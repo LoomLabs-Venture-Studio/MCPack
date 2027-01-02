@@ -991,13 +991,16 @@ describe('holds through the gate, and the hold sweep', () => {
     expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 0, skipped: 0 });
     expect(batches).toHaveLength(0);
     current = fence;
+    // And a person whom nothing limits any more.
+    expect((await g.memory.commit({ put: { 'admission/user/gone': { open: [], holds: [], aboveCap: [], unused: [], rate: { tokens: 20, at: 0 } } } })).ok).toBe(true);
     await g.tick(1000);
     expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 1, expired: 2, errors: 0 });
-    // The two holds, then their plan, which expired with them.
-    expect(batches).toHaveLength(3);
+    // The two holds, then their plan, which expired with them, and that person's record.
+    expect(batches).toHaveLength(4);
     for (const batch of batches) expect(batch.expect).toMatchObject(fence);
     expect(await statuses()).toEqual(['expired', 'expired']);
     expect(Object.values(batches[2]!.put)).toMatchObject([{ status: 'closed', tools: ['push'] }]);
+    expect(batches[3]!.put).toEqual({ 'admission/user/gone': null });
   });
 
   it('19-FIX-duties I-2: the fence reads null in the middle of a sweep: it stops there, and no error is counted', async () => {

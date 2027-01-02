@@ -336,6 +336,57 @@ describe('a gate without a rulebook or a risk engine', () => {
     expect(await g.declare('busy')).toContain('Plan denied');
   });
 
+  it('a plan stays until the ms it expires', async () => {
+    const g = gate();
+    await g.declare('a');
+    for (const [ms, plans] of [[MINUTE - 1, 2], [1, 2]] as const) {
+      g.advance(ms);
+      await g.declare('b', { ...NOTE, expires_in_seconds: 3_600 });
+      expect((await g.left()).plans).toBe(plans);
+    }
+  });
+
+  it("a person's record written anew while another declare's look deletes it stays as written", async () => {
+    let between: (() => Promise<void>) | undefined;
+    const g = gate((memory) => ({
+      ...memory,
+      commit: async (batch, options) => {
+        if (Object.values(batch.put).includes(null)) await between?.();
+        return memory.commit(batch, options);
+      },
+    }) as StateStore);
+    await g.declare('a');
+    const [name] = await keysOf(g.memory, WATCH_USER_ADMISSION_PREFIX);
+    const written = admission({ aboveCap: [T0 + 3 * HOUR] });
+    between = async () => void (await g.memory.commit({ put: { [name!]: written } }));
+    g.advance(3 * HOUR);
+    await g.declare('b');
+    expect((await g.memory.get(name!))?.value).toEqual(written);
+  });
+
+  it('a plan whose write takes long, while others declare and look, is let go of like any other', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let slow = true;
+    const g = gate((memory) => ({
+      ...memory,
+      commit: async (batch, options) => {
+        if (slow && Object.keys(batch.put).some((name) => name.startsWith('plan/'))) {
+          slow = false;
+          await held;
+        }
+        return memory.commit(batch, options);
+      },
+    }) as StateStore);
+    const first = g.declare('a');
+    for (let i = 0; i < 5; i += 1) await g.declare('b', { goal: 'refused' });
+    release();
+    expect(await first).toContain('approved');
+    g.advance(3 * HOUR);
+    for (let i = 0; i < 3; i += 1) await g.declare('b', { goal: 'refused' });
+    expect(await g.left()).toEqual({ plans: 0, people: 1 });
+  });
+
   it('forgets none of the plans declared at the same moment', async () => {
     const g = gate();
     const answers: string[] = [];
