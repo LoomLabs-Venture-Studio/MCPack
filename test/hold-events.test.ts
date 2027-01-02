@@ -19,7 +19,7 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
 import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
-import { CURSOR_PREFIX, createHoldEventDelivery, HOLD_EVENT_DEFAULTS, parseHoldEvent } from '../src/events/delivery.js';
+import { CURSOR_PREFIX, createHoldEventDelivery, HOLD_EVENT_DEFAULTS, outboxRetention, parseHoldEvent } from '../src/events/delivery.js';
 import type { HoldEventDelivery, HoldEventDeliveryOptions, HoldEventSubscriber } from '../src/events/delivery.js';
 import { DEFAULT_TOLERANCE_SECONDS, verifyHoldWebhook } from '../src/events/verify.js';
 import type { VerifyHoldWebhookResult } from '../src/events/verify.js';
@@ -1315,3 +1315,137 @@ async function scanAll(store: StateStore, prefix: string) {
   for await (const [key, entry] of store.scan(prefix)) out.push([key, entry]);
   return out;
 }
+
+describe('a quiet subscriber does not hold every event for ever', () => {
+  const cursor = async (store: StateStore, name: string): Promise<number> =>
+    ((await store.get(`${CURSOR_PREFIX}${name}`))?.value as { seq: number } | undefined)?.seq ?? 0;
+  const ACTIVE = { tenant: T1, roles: ['finance'] } as const;
+  const QUIET = { tenant: T1, roles: ['legal'] } as const;
+
+  /** The store, counting commits that write the quiet subscriber's position. */
+  function counting(count: { n: number }) {
+    return (memory: MemoryStateStore): StateStore => ({
+      ...fromMemory(memory),
+      commit: (b, o) => {
+        if (Object.hasOwn(b.put ?? {}, `${CURSOR_PREFIX}quiet`)) count.n += 1;
+        return memory.commit(b, o);
+      },
+    });
+  }
+
+  it('its position passes events outside its scope, without a delivery, with one commit for many', async () => {
+    const writes = { n: 0 };
+    const h = synthetic(counting(writes));
+    const active = recorder('active', ACTIVE);
+    const quiet = recorder('quiet', QUIET);
+    const delivery = deliver(h.store, [active.sub, quiet.sub], { contentKey: h.content, now: h.now });
+    let last = 0;
+    for (let i = 0; i < 30; i += 1) await h.emit({ holdId: `hold_${i}` });
+    await delivery.start();
+    await flush();
+    await delivery.stop();
+    last = active.events().at(-1)!.seq;
+    expect(quiet.deliveries).toEqual([]);
+    expect(await cursor(h.memory, 'quiet')).toBe(last);
+    expect(writes.n).toBe(1);
+    expect((await outboxRetention(h.memory, ['active', 'quiet'])).ackedThroughSeq).toBe(last);
+  });
+
+  it('never passes an event in its scope that it has not acknowledged, and passes what comes before and after once it has', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: T0 });
+    const h = synthetic();
+    let down = true;
+    const quiet = recorder('quiet', QUIET, { ack: (d) => (down ? 'no' : Math.max(0, ...d.events.map((e) => e.seq))) });
+    const active = recorder('active', ACTIVE);
+    const delivery = deliver(h.store, [active.sub, quiet.sub], { contentKey: h.content, now: h.now });
+    await h.emit({ holdId: 'before' });
+    await delivery.start();
+    await flush();
+    const passed = await cursor(h.memory, 'quiet');
+    expect(passed).toBeGreaterThan(0);
+    await h.emit({ holdId: 'mine', approverRole: 'legal' });
+    await h.emit({ holdId: 'after' });
+    await vi.advanceTimersByTimeAsync(HOLD_EVENT_DEFAULTS.pollIntervalMs * 5);
+    // The one beside a failing subscriber goes on; the failing one stays before its own event.
+    expect(active.holds()).toEqual(['before', 'after']);
+    expect(await cursor(h.memory, 'quiet')).toBe(passed);
+    expect(await cursor(h.memory, 'active')).toBeGreaterThan(passed);
+    down = false;
+    await vi.advanceTimersByTimeAsync(HOLD_EVENT_DEFAULTS.retryMaxMs);
+    expect(await cursor(h.memory, 'quiet')).toBe(await cursor(h.memory, 'active'));
+    expect(quiet.holds().every((id) => id === 'mine')).toBe(true);
+  });
+
+  it('does not pass events dropped into `missed` until the count is acknowledged', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: T0 });
+    const h = synthetic();
+    let down = true;
+    const s = recorder('quiet', QUIET, { ack: (d) => (down ? 'no' : Math.max(0, ...d.events.map((e) => e.seq))) });
+    const delivery = deliver(h.store, [s.sub], { contentKey: h.content, now: h.now, backlog: 1 });
+    await h.emit({ holdId: 'a', approverRole: 'legal' });
+    await h.emit({ holdId: 'b', approverRole: 'legal' });
+    await h.emit({ holdId: 'c' });
+    await delivery.start();
+    await vi.advanceTimersByTimeAsync(HOLD_EVENT_DEFAULTS.pollIntervalMs * 3);
+    expect(await cursor(h.memory, 'quiet')).toBe(0);
+    down = false;
+    await vi.advanceTimersByTimeAsync(HOLD_EVENT_DEFAULTS.retryMaxMs);
+    expect(s.deliveries.at(-1)).toMatchObject({ missed: 1 });
+    expect(await cursor(h.memory, 'quiet')).toBeGreaterThan(0);
+  });
+
+  it('a restart with a wider scope goes on from the passed position: old events are not sent', async () => {
+    const h = synthetic();
+    const quiet = recorder('quiet', QUIET);
+    const d1 = deliver(h.store, [quiet.sub], { contentKey: h.content, now: h.now });
+    await h.emit({ holdId: 'old' });
+    await d1.start();
+    await flush();
+    await d1.stop();
+    const wider = recorder('quiet', { tenant: T1, roles: ['legal', 'finance'] });
+    const d2 = deliver(h.store, [wider.sub], { contentKey: h.content, now: h.now });
+    await h.emit({ holdId: 'new' });
+    await d2.start();
+    await flush();
+    expect(wider.holds()).toEqual(['new']);
+  });
+
+  it('two copies: only the one with the duty moves the position', async () => {
+    const h = synthetic();
+    await h.memory.commit({ put: { 'duty/x': 1 } });
+    const version = (await h.memory.get('duty/x'))!.version;
+    const a = recorder('quiet', QUIET);
+    const lost = deliver(h.store, [a.sub], { contentKey: h.content, now: h.now, fence: () => null });
+    await h.emit({ holdId: 'hold_1' });
+    await lost.poll();
+    await flush();
+    expect(await cursor(h.memory, 'quiet')).toBe(0);
+    const stale = deliver(h.store, [a.sub], { contentKey: h.content, now: h.now, fence: () => ({ 'duty/x': version + 100 }) });
+    await stale.poll();
+    await flush();
+    expect(await cursor(h.memory, 'quiet')).toBe(0);
+    const holder = deliver(h.store, [a.sub], { contentKey: h.content, now: h.now, fence: () => ({ 'duty/x': version }) });
+    await holder.poll();
+    await flush();
+    await holder.stop();
+    expect(await cursor(h.memory, 'quiet')).toBeGreaterThan(0);
+  });
+
+  it('a position that could not be stored is stored at a later read', async () => {
+    let fail = true;
+    const h = synthetic((memory) => ({
+      ...fromMemory(memory),
+      commit: (b, o) => (fail ? Promise.reject(new Error('disk')) : memory.commit(b, o)),
+    }));
+    const delivery = deliver(h.store, [recorder('quiet', QUIET).sub], { contentKey: h.content, now: h.now });
+    await h.emit({ holdId: 'hold_1' });
+    await delivery.poll();
+    await flush();
+    expect(await cursor(h.memory, 'quiet')).toBe(0);
+    fail = false;
+    await delivery.poll();
+    await flush();
+    await delivery.stop();
+    expect(await cursor(h.memory, 'quiet')).toBeGreaterThan(0);
+  });
+});
