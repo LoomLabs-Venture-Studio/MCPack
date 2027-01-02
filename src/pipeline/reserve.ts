@@ -1752,6 +1752,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const expect: Record<string, number> = { [opKey]: found.version };
       const charge = op.charges.plan;
       if (charge !== null) {
+        // Asked of the operation, which keeps its plan's expiry: the sweep closes an expired plan, and compaction drops it.
+        if (op.notAfter !== null && call.now >= op.notAfter) return refused('plan.expired');
         const planFound = await store.get<PlanRecord>(charge.key, { fresh: true });
         const plan = planFound?.value;
         if (

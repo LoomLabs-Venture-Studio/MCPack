@@ -134,11 +134,39 @@ async function inBatches(changes: readonly Change[], commit: (batch: Change) => 
 /** Whether another batch changed something that this one expected. */
 export const isLost = (conflict: string): boolean => conflict.startsWith('version:') || conflict === 'cross_copy';
 
-/** What the sweep of sessions needs of the sweep duty (`SweepOptions` in src/holds/hold-store.ts). */
-export interface SessionSweepOptions {
-  readonly now: number;
+/** What a sweep needs of the sweep duty (`SweepOptions` in src/holds/hold-store.ts). */
+export interface SweepFence {
   readonly fence?: () => Readonly<Record<string, number>> | null;
   readonly fenceRefused?: (fence: Readonly<Record<string, number>>) => void;
+}
+
+/** The journal won't take the record itself, now or at the next start. */
+const OF_THE_RECORD: ReadonlySet<string> = new Set(['record_invalid', 'record_too_large', 'batch_too_large']);
+
+/**
+ * Write what a sweep changes, {@link SESSION_BATCH} at a time, each batch with the sweep duty's fence: a copy that lost
+ * the duty writes nothing more. A change that loses alone, or that the journal won't take, is left for the next sweep and
+ * holds up no other; after any other refusal nothing more is sent.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export async function sweepInBatches(store: StateStore, changes: readonly Change[], { fence, fenceRefused }: SweepFence): Promise<void> {
+  await inBatches(changes, async ({ expect, put }) => {
+    const held = fence === undefined ? {} : fence();
+    if (held === null) return 'stop';
+    const done = await store.commit({ expect: { ...held, ...expect }, put });
+    if (done.ok) return 'written';
+    if (Object.keys(held).some((key) => done.conflict === `version:${key}`)) {
+      fenceRefused?.(held);
+      return 'stop';
+    }
+    return isLost(done.conflict) || OF_THE_RECORD.has(done.conflict) ? 'lost' : 'stop';
+  });
+}
+
+/** What the sweep of sessions needs. */
+export interface SessionSweepOptions extends SweepFence {
+  readonly now: number;
   /** What this copy remembers of the records that nobody can read; without it they are left. */
   readonly unreadable?: UnreadableSessions;
 }
@@ -149,7 +177,7 @@ export interface SessionSweepOptions {
  *
  * @since v2.0 (Phase 21)
  */
-export async function sweepSessions(store: StateStore, { now, fence, fenceRefused, unreadable }: SessionSweepOptions): Promise<void> {
+export async function sweepSessions(store: StateStore, { now, unreadable, ...duty }: SessionSweepOptions): Promise<void> {
   const ended = new Map<string, number>();
   const damaged = new Map<string, Versioned<unknown>>();
   for await (const [key, entry] of store.scan(SESSION_PREFIX)) {
@@ -160,17 +188,7 @@ export async function sweepSessions(store: StateStore, { now, fence, fenceRefuse
   const gone = unreadable?.spent(new Map([...damaged].map(([key, { value }]) => [key, value])), now) ?? [];
   for (const key of gone) ended.set(key, damaged.get(key)!.version);
   const spent = [...ended].slice(0, SWEEP_SESSIONS).map(([key, version]): Change => ({ expect: { [key]: version }, put: { [key]: null } }));
-  await inBatches(spent, async ({ expect, put }) => {
-    const held = fence === undefined ? {} : fence();
-    if (held === null) return 'stop';
-    const done = await store.commit({ expect: { ...held, ...expect }, put });
-    if (done.ok) return 'written';
-    if (Object.keys(held).some((key) => done.conflict === `version:${key}`)) {
-      fenceRefused?.(held);
-      return 'stop';
-    }
-    return isLost(done.conflict) ? 'lost' : 'stop';
-  });
+  await sweepInBatches(store, spent, duty);
 }
 
 /** The operator's request at the version read: whoever processes it changes that. */
@@ -210,9 +228,6 @@ export async function commitAtReset(store: StateStore, batch: CommitBatch, guard
   const request = await store.get(guard.key, { fresh: true });
   return request?.version === guard.version ? { ok: false, conflict: FELL_WITH_EARLIER } : done;
 }
-
-/** The journal won't take the record itself, now or at the next start. */
-const OF_THE_RECORD: ReadonlySet<string> = new Set(['record_invalid', 'record_too_large', 'batch_too_large']);
 
 /**
  * {@link commitAtReset} for the hold sweep and the plans' expiry at a clock reset. They write one batch for each hold or

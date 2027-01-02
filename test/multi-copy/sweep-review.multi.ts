@@ -14,7 +14,8 @@
  *   execution running (T3a's order);
  * - the old holder first, its fence stale, then the new one.
  * Either way the execution is marked uncertain once: one `uncertain`
- * evidence record and one `hold.uncertain` event in the journal.
+ * evidence record and one `hold.uncertain` event in the journal. And an
+ * expired plan is closed once, by the new holder alone.
  *
  * Each process runs the built package (`dist/`: `npm run build` first): the
  * file store, the hold store and the duties, with shortened duty timings
@@ -48,6 +49,7 @@ const { createFileStateStore } = await load('journal/file-store.js');
 const { createDuties } = await load('journal/duties.js');
 const { createHoldStore, holdKeyOf } = await load('holds/hold-store.js');
 const { validateRing } = await load('keys/provider.js');
+const { sweepPlans } = await load('plans/over-time.js');
 
 const fileOps = createFileOps();
 const dir = await prepareJournalDir(cfg.journalDir, { fileOps });
@@ -93,6 +95,11 @@ const ops = {
   },
   // One sweep with this copy's fence, as the gate's timer runs it in the duty's holder.
   sweep: () => holds.sweep({ fence: () => duty.fence() }),
+  seedPlan: () => store.commit({ expect: { 'plan/ended': 0 }, put: { 'plan/ended': { v: 2, id: 'plan_ended', status: 'approved', expiresAt: Date.now() - 1 } } }),
+  sweepPlans: async () => {
+    await sweepPlans(store, { now: Date.now(), fence: () => duty.fence() });
+    return (await store.get('plan/ended', { fresh: true })).value.status;
+  },
 };
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
 createInterface({ input: process.stdin }).on('line', async (line) => {
@@ -168,6 +175,15 @@ async function overlap(): Promise<{ readonly journalDir: string; readonly a: Cop
   return { journalDir: d.journalDir, a, b };
 }
 
+/** How often the journal writes the plan, its first time included. */
+async function planWrites(journalDir: string): Promise<number> {
+  let writes = 0;
+  await inspectJournal(join(journalDir, 'journal'), createFileOps(), {
+    onBatch: ({ records }) => void (writes += records.filter((r) => r.kind === 'state' && r.key === 'plan/ended').length),
+  });
+  return writes;
+}
+
 /** The journal's `uncertain` evidence records and `hold.uncertain` events. */
 async function uncertainRecords(journalDir: string): Promise<{ readonly evidence: number; readonly events: string[] }> {
   let evidence = 0;
@@ -203,5 +219,15 @@ describe('the expiry sweep during a duty overlap (I-2)', () => {
     const found = await uncertainRecords(journalDir);
     expect(found.evidence).toBe(1);
     expect(found.events).toHaveLength(1);
+  });
+
+  it('an expired plan: the old holder\'s stale fence refuses to close it; the new holder closes it, once', async () => {
+    const { journalDir, a, b } = await overlap();
+    expect(await b.request('seedPlan')).toEqual({ ok: true });
+    expect(await a.request('sweepPlans')).toBe('approved');
+    expect(await b.request('sweepPlans')).toBe('closed');
+    expect(await a.request('sweepPlans')).toBe('closed');
+    expect(await b.request('sweepPlans')).toBe('closed');
+    expect(await planWrites(journalDir)).toBe(2);
   });
 });

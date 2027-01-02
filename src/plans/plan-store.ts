@@ -455,7 +455,8 @@ export function admissionKeyOfPerson(person: KeyedDigest, prefix: string = USER_
  * reset by the copy that processes it. Plans expire when they are read
  * (`now >= expiresAt`), with no record of their own, so a plan that had
  * expired at the old high-water mark `mark` would come back to life once the
- * gate's time drops to `to`. Every plan (not closed) whose `expiresAt` is in
+ * gate's time drops to `to`, unless the sweep has closed it already
+ * (`sweepPlans`). Every plan (not closed) whose `expiresAt` is in
  * (`to`, `mark`] gets `expiresAt: to`, so it stays expired; the gate's time
  * after the reset is never below `to`. The admission records' open-plan
  * entries and pending-hold instants in that range move to `to` too, so a
@@ -659,9 +660,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   // ─── Stage 6 (checks 1 to 5) ─────────────────────────────────────────────────
 
   /**
-   * A closed plan of the caller's: an approver denied it, or a start ended it. The agent is told only once that is on
-   * disk: a denial that is only queued, or that another copy hasn't flushed, can still be lost, and another approver may
-   * then approve the plan.
+   * A closed plan of the caller's that hasn't expired: an approver denied it, or a start ended it. The agent is told only
+   * once that is on disk: a denial that is only queued, or that another copy hasn't flushed, can still be lost, and
+   * another approver may then approve the plan.
    */
   const closedCheck = async (key: string): Promise<PlanCheck> => {
     const onDisk = await store.get<PlanRecord>(key, { onDisk: true }).then((entry) => entry?.value.status ?? 'closed', () => undefined);
@@ -680,12 +681,15 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     if (record === undefined || !samePrincipal(principalRing(), query.principal, record.principalKey)) {
       return { ok: false, hint: 'invalid', rule: record === undefined ? 'plan.unknown' : 'plan.other_principal_or_closed' };
     }
-    if (record.status === 'closed') return closedCheck(key);
+    // The sweep closes a plan once it has expired, maybe while this call was under way, so the time is read again: such a
+    // plan still answers as an expired one, until a compaction drops it.
+    const closed = record.status === 'closed';
+    if (closed && Math.max(query.now, clock()) < record.expiresAt) return closedCheck(key);
     // A watch copy reads the disposition it stored (21A-19; contracts draft 2.3): a plan enforce would have denied is a plan
     // enforce would not have, and one it would have held is still waiting for an approver.
     if (watching && record.watch?.wouldBe === 'deny') return { ok: false, hint: 'invalid', rule: 'plan.unknown' };
     if (record.status === 'pending' || (watching && record.watch?.wouldBe === 'hold')) return { ok: false, hint: 'pending', rule: 'plan.pending' };
-    if (query.now >= record.expiresAt) return { ok: false, hint: 'expired', rule: 'plan.expired' };
+    if (closed || query.now >= record.expiresAt) return { ok: false, hint: 'expired', rule: 'plan.expired' };
     if (underAnotherRulebook(record, query.policyHash)) return { ok: false, hint: 'expired', rule: 'plan.policy_changed' };
     // Plans outlive generations and bind only to the policy hash, which the mode doesn't change: an enforce copy never
     // accepts a plan a watch copy approved, which no person did (21A-19, G21A-6). The agent declares again.

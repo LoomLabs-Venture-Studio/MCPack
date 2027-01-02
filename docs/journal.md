@@ -210,7 +210,7 @@ Five jobs run in one copy at a time, whichever copy holds that **duty**:
 | `listener` | Listens on the approver socket ([approvals](approvals.md#several-copies)) |
 | `events` | Delivers hold events to webhooks and subscribers ([approvals](approvals.md)) |
 | `drain` | Sends evidence to the sink, and appends checkpoints ([evidence](evidence.md#several-copies)) |
-| `sweep` | Expires plans and holds, and deletes what is past its retention and people's sessions that have ended |
+| `sweep` | Expires holds, closes plans that have expired, and deletes what is past its retention and people's sessions that have ended |
 | `compaction` | [Compacts](#compaction) the journal |
 
 - A duty's holder touches its heartbeat file, `duties/<name>.hb`, every second. The other copies read it every second too, and try for the duty every 5 seconds.
@@ -454,7 +454,7 @@ The journal only grows, so MCPack compacts it. One copy of the deployment does i
 - an hour has passed since the file started and it holds deleted sealed data (requests and results of finished holds, kept results of operations; deleting an operation record that kept no result doesn't count);
 - a day has passed since the file started.
 
-The snapshot leaves out what has ended, such as closed plans and sessions past their end.
+The snapshot leaves out what has ended, such as closed plans and sessions past their end. The sweep, which runs once a minute, closes a plan that has expired. A plan that a hold still shows is closed only once that hold is deleted or has finished: the plan's own request for approval (deleted about a day after the plan's expiry), a call that is running, or a dead letter.
 
 Comparing the file with its own snapshot means a large live state can't make compaction run at every check: compaction by size waits until at least as much has been written since the snapshot as the snapshot holds. The file stays under 100 MiB or twice the live state, whichever is larger, plus the few seconds of writes before the next check (about 30 MiB at 1,000 calls a second). Compaction wants that much free space plus 128 MiB, and `journal.kept` takes as much again while it waits (below). Without the room, a due compaction is skipped and the journal keeps growing: the gate logs a warning when that starts, then at most once an hour while it lasts. For the usual small live state, allow about 400 MiB for the journal directory. A restart after a crash reads the whole file: about 2 to 2.5 seconds for 100 MiB of gated calls on a fast machine with the file in the page cache, longer on a slower CPU or from a cold disk.
 
@@ -730,7 +730,7 @@ To recover in minutes instead (board decision Q8 (a)):
 1. Stop every copy of the deployment (for a desktop client, quit it).
 2. With the clock fixed, run `mcpack journal clock-reset <dir>`. It prints the gate's time and the system clock, asks for "yes" (or takes `--yes`), and records a reset request in the journal (a batch under writer 0). It refuses (exit 1) while any copy runs, when the system clock isn't behind the gate's time, and when the journal ends in an incomplete batch (start one copy and stop it to repair the tail, then run it again); a damaged journal exits 3.
 3. Start the gate again. Before it serves, the first copy to start:
-   - expires, at the old gate time, every plan and hold that had expired by then: holds get their usual `expired` evidence records and `hold.expired` events, and plans are set to expire at the request's time (when `clock-reset` ran), so nothing comes back to life when the gate's time goes back;
+   - expires, at the old gate time, every plan and hold that had expired by then: holds get their usual `expired` evidence records and `hold.expired` events, and plans are set to expire at the request's time (when `clock-reset` ran; a plan the sweep had closed stays closed), so nothing comes back to life when the gate's time goes back;
    - when the journal holds people's sessions, lowers what would otherwise last too long. A session that had ended at the old gate time is deleted. In every other one, no time stays later than the request's time, and a mark for an answer that wasn't checked ends at most 48 hours after it. The stored answer of an approved call can be collected for at most 24 hours after the request's time, so that it doesn't outlive its session;
    - writes a `clock` evidence record, `{ event: 'reset', wall, highWater, stepMs, expiredAtReset }`, and logs `MCPack: clock reset: the gate's time was 2026-12-10T09:00:00.000Z, 79200000 ms ahead of the time it resets to (2026-12-09T11:00:00.000Z). 3 plans and holds that had expired by then stay expired; the gate's time is the system clock again.`;
    - from then on runs on the system clock. Every other copy does the same where it reads the record: at startup, or while catching up. When two copies start at once, one of them performs the reset and the other reads it.
@@ -756,7 +756,7 @@ At most 20 IDs of each kind are listed, then how many more. Review them: deny th
 
 A start that stops half way leaves the rest to the next one, and `clock-reset` can be run again before a start has finished. What was lowered already carries the old gate time and isn't taken for ended. When the second request has an earlier time than the first (the system clock was still wrong), those answers and sessions are lowered again, to the earlier time; otherwise they are left alone.
 
-Also left as they were: rolling caps, usage windows and per-person counters that started during the jump keep counting until the system clock passes them, so those refuse more, not less. `expiredAtReset` counts what the copy that wrote the record expired; when two copies start at once, the other may have expired some first.
+Also left as they were: rolling caps, usage windows and per-person counters that started during the jump keep counting until the system clock passes them, so those refuse more, not less. `expiredAtReset` counts what the copy that wrote the record expired; when two copies start at once, the other may have expired some first. Nor does it count what the sweep had already ended. The sweep runs all through a jump, so it may have closed the plans the jump ended, and the line after the reset can then say `0 plans and holds`.
 
 On a slow disk the start waits until each expired plan and hold, each lowered answer and session, and then the reset itself, is on disk, since before that the gate still has the old time. For what takes longer than `durableWaitTimeoutMs` it waits up to a minute more, one minute for the whole reset. If the copy can't complete the reset (the journal refuses a record, fails, or doesn't confirm one in that time), it doesn't start, and the next start goes on where it stopped. The refusal reads: `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be recorded (the journal refused it: …), so the gate won't start. Check the journal with mcpack journal verify <dir>, then start again.`
 
