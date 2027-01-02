@@ -81,6 +81,7 @@ What MCPack 2.0 doesn't cover or can't do, and where to read more. Start with th
 ## The journal, copies and clocks
 
 - **A second busy copy adds to the tail latency** ([what it costs](journal.md#what-a-second-busy-copy-costs)). <!-- changelog: A second busy copy adds to the tail. -->
+- **On a copy with few calls, a new plan or held call can wait for seconds** while another copy makes plans or holds without a pause. Beside 200 callers that never stopped it took about 0.2 s as a rule and 5.5 s at most, measured on a laptop. One that isn't through after 10 seconds is refused ([new plans and holds take turns](journal.md#how-copies-share-the-journal)).
 - **A compaction holds the write lock** for a time that grows with the live state; near 186 MiB of small window records on a fast desktop it passes the 2 s default wait. <!-- changelog: A compaction holds the write lock for a time that grows with the live state: -->
 - **Low disk space skips compaction,** with a warning. With under 64 MiB free, gated calls are refused ([evidence](evidence.md#the-buffer-and-when-evidence-cant-be-written-d9)). <!-- changelog: Low disk space skips compaction, -->
 - **`journal.kept` is kept past its deadline** while its evidence isn't sent, and no compaction runs meanwhile. A deadline never removes evidence that wasn't sent. <!-- changelog: Evidence before deadlines. -->

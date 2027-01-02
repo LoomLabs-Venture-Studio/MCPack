@@ -104,7 +104,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.required` | `denied` | The tool needs a plan, and the call has no `plan_handle`. |
 | `plan.seal_limit` | `plan` (deny) | Sealing the held plan's request failed: the request key's seal budget is used up, or the store failed. |
 | `plan.sensitive_without_targets` | `plan` (deny) | The plan includes a tool whose target is marked sensitive, without naming targets for it. |
-| `plan.store_contention` | `plan` (deny) | The gate was too busy to create the plan; no limit refused it. Other writes came first 64 times, it took more than 10 seconds, or too many requests for plans and holds waited in this copy: 256 of one person, or 2,048 in all. |
+| `plan.store_contention` | `plan` (deny) | The gate was too busy to create the plan; no limit refused it. Other writes came first 256 times, it took more than 10 seconds, or too many requests for plans and holds waited in this copy: 256 of one person, or 2,048 in all. |
 | `plan.store_refused` | `plan` (deny) | The store refused the batch that creates the plan. This record is written as best it can be. |
 | `plan.target_not_in_plan` | `denied` | The call's target, or one of its elements, isn't among the plan's targets for the tool. |
 | `plan.target_pattern` | `plan` (deny) | A target in the plan doesn't fit the tool's target rule: its pattern, its parts or its length, or it isn't a scalar. |

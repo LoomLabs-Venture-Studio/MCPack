@@ -30,8 +30,11 @@
  * @since v2.0 (Phase 22)
  */
 
-/** The most turns one plan or hold gets: each after the first because another writer changed a record first. */
-export const ADMISSION_TRIES = 64;
+/**
+ * The most turns one plan or hold gets: each after the first because another writer changed a record first. On a quiet copy
+ * beside one that never rests, 64 left 3 of 331 held calls refused, and none of 336 needed more than 80.
+ */
+export const ADMISSION_TRIES = 256;
 /** How long one plan or hold may take to be admitted, from its first turn asked for (ms, steady clock). */
 export const ADMISSION_WAIT_MS = 10_000;
 /** How long one turn may keep the others waiting (ms, steady clock). */
