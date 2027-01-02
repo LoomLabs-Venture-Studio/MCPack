@@ -733,8 +733,8 @@ export interface AssembleInput extends AssembleInternals {
  *    a tool that no server lists (21D);
  * 3. the role snapshot (RR-1 to RR-4), shared by the engine and the gate,
  *    then the rulebook (`config.rulebook` or `manifest.rulebook`) against the
- *    tools and roles (18-06; in enforce mode every tool needs an entry and
- *    `config.keys` must be set); then the manifest's tool pins against the
+ *    tools and roles (18-06; in watch and enforce mode every tool needs an
+ *    entry and `config.keys` must be set); then the manifest's tool pins against the
  *    served tools (§5.4 step 4), under each `input.upstream`'s ID, else
  *    `input.toolUpstream`, else `'local'`;
  * 4. `defaultRole` together with `identity` (ambiguous; refused);
@@ -1403,7 +1403,7 @@ function readDeveloperApprover(value: unknown, roles: RoleConfig | undefined, id
   const options = readOptions(value, ['principal', 'tokenFile'], 'config.developerApprover');
   if (identity.resources.mcp !== undefined) {
     throw new Error(
-      'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP in enforce mode ' +
+      'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP, in watch or enforce mode ' +
         '(identity.resources.mcp is set); approvers there present verified tokens.',
     );
   }

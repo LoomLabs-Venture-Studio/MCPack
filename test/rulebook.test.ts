@@ -834,7 +834,7 @@ describe('rulebook: startup (assemble)', () => {
     const context = { tools: TOOLS, roles: ROLES, mode: 'enforce', keys: true, path: 'manifest.rulebook', warn: () => undefined } as const;
     expect(() => normaliseRulebook({ ...clone(), version: 2 }, context)).toThrow('MCPack: manifest.rulebook.version must be 1');
     expect(() => normaliseRulebook(clone(), { ...context, keys: false })).toThrow(
-      'MCPack: manifest.rulebook is set in enforce mode, but config.keys is missing',
+      'MCPack: manifest.rulebook is set, but config.keys is missing',
     );
     const capped = clone();
     capped.planCaps['*'].tools.nowhere = { calls: 1 };
@@ -850,7 +850,7 @@ describe('rulebook: startup (assemble)', () => {
     const { store: _store, ...noStore } = input();
     expect(() => assembleEnforcing({ roles: ROLES, keys, rulebook: EXAMPLE }, noStore)).toThrow('config.journal.dir is required');
     expect(() => assembleEnforcing({ roles: ROLES, rulebook: EXAMPLE }, input())).toThrow(
-      'MCPack: config.rulebook is set in enforce mode, but config.keys is missing',
+      'MCPack: config.rulebook is set, but config.keys is missing',
     );
   });
 

@@ -974,7 +974,7 @@ export function normaliseRulebook(raw: unknown, context: RulebookContext): Norma
       );
     }
     if (!context.keys) {
-      fail(path, 'is set in enforce mode, but config.keys is missing; plans and holds need the deployment keys.');
+      fail(path, 'is set, but config.keys is missing; plans and holds need the deployment keys, in watch and enforce mode.');
     }
   }
 

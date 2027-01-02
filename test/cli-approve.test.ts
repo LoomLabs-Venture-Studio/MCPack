@@ -932,7 +932,7 @@ describe('CLI-3: the static approver is refused over HTTP in enforce mode', { ti
     await expect(
       deployment({ identity: httpIdentity(), extra: { developerApprover: { principal: DEVELOPER, tokenFile: file.path } }, listener: false }),
     ).rejects.toThrow(
-      'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP in enforce mode (identity.resources.mcp is set); approvers there present verified tokens.',
+      'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP, in watch or enforce mode (identity.resources.mcp is set); approvers there present verified tokens.',
     );
   });
 
