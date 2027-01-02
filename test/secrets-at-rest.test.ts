@@ -169,7 +169,9 @@ describe('the secrets check', () => {
     const path = join(memory, 'keys.json');
     const cannotTell = { id: 'secrets', status: 'fail', detail: `${path}: MCPack can't tell on this system whether a file is in memory` };
     const config = { keys: fileKeyProvider({ path }) };
-    expect(secrets(config, degrade({ fileSystem: () => ({ error: 'EACCES' }) }))).toEqual(cannotTell);
+    const denied = { ...cannotTell, detail: `${path}: MCPack was refused permission to ask whether a file is in memory` };
+    for (const error of ['EACCES', 'EPERM']) expect(secrets(config, degrade({ fileSystem: () => ({ error }) })), error).toEqual(denied);
+    expect(secrets(config, degrade({ fileSystem: () => ({ error: 'EIO' }) }))).toEqual(cannotTell);
     expect(secrets(config, degrade({ fileSystem: () => { throw new Error('no'); } }))).toEqual(cannotTell);
     for (const platform of ['darwin', 'freebsd']) expect(secrets(config, degrade({ platform })), platform).toEqual(cannotTell);
     // Without a file to judge there is nothing to tell: a KeyProvider of one's own starts there.
@@ -282,6 +284,19 @@ describe('MCPack\'s readers judge the open file again', () => {
     expect(await refusal(build(wrap(file(path).load), enforceFixture(), disk()))).toBe('started');
     const blind = degrade({ fileSystem: () => ({ error: 'ENOENT' }) });
     expect(await refusal(build(wrap(file(path).load), enforceFixture(), blind))).toBe(`MCPack: ${path}: MCPack can't tell on this system whether a file is in memory. See docs/enforce-mode.md.`);
+  });
+
+  it('where the system refuses permission to ask, the key file and a credential file say so and are refused', async () => {
+    const [keys, token] = [join(memory, 'keys.json'), join(memory, 'token')];
+    /** Memory by path, permission refused for every open file: the second look's own answer. */
+    const late = (): EnforceIo => {
+      const io = disk();
+      return { ...io, fileSystem: (at) => (typeof at === 'number' ? { error: 'EACCES' } : io.fileSystem!(at)) };
+    };
+    const why = 'MCPack was refused permission to ask whether a file is in memory';
+    expect(await refusal(build(file(keys), enforceFixture(), late()))).toBe(`MCPack: ${keys}: ${why}. See docs/enforce-mode.md.`);
+    const start = startProxy({ allowAll: true, enforce: enforceFixture(), upstreams: [stdio(token)] } as unknown as MCPackProxyConfig, { enforceIo: late() });
+    expect(await refusal(start)).toBe(`MCPack: upstream "files": secret file for TOKEN (${token}) may be on a disk: ${why}; see docs/proxy.md.`);
   });
 
   it('the second look comes before any byte is read: the key file and a stdio and a remote server\'s credential', async () => {

@@ -55,6 +55,10 @@ export function scoreAndRank(
     let score = 0;
     const nameLower = entry.name.toLowerCase();
     const descLower = entry.description.toLowerCase();
+    // Joined once per tool, so each token is one search. A token has no
+    // whitespace, so it can't match across the '\n' between two words.
+    const keywords = entry.keywords.join('\n');
+    const schemaKeywords = entry.schemaKeywords.join('\n');
 
     for (const token of queryTokens) {
       // Name matching: exact vs partial (mutually exclusive)
@@ -70,12 +74,12 @@ export function scoreAndRank(
       }
 
       // Keyword matching
-      if (entry.keywords.some((k) => k.includes(token))) {
+      if (keywords.includes(token)) {
         score += KEYWORD;
       }
 
       // Schema property matching
-      if (entry.schemaKeywords.some((k) => k.includes(token))) {
+      if (schemaKeywords.includes(token)) {
         score += SCHEMA_PROPERTY;
       }
     }
@@ -130,6 +134,8 @@ export function keywordScoreForEntry(
   let score = 0;
   const nameLower = entry.name.toLowerCase();
   const descLower = entry.description.toLowerCase();
+  const keywords = entry.keywords.join('\n');
+  const schemaKeywords = entry.schemaKeywords.join('\n');
 
   for (const token of queryTokens) {
     // Name matching: exact vs partial (mutually exclusive — same as scoreAndRank).
@@ -145,12 +151,12 @@ export function keywordScoreForEntry(
     }
 
     // Keyword matching.
-    if (entry.keywords.some((k) => k.includes(token))) {
+    if (keywords.includes(token)) {
       score += KEYWORD;
     }
 
     // Schema property matching.
-    if (entry.schemaKeywords.some((k) => k.includes(token))) {
+    if (schemaKeywords.includes(token)) {
       score += SCHEMA_PROPERTY;
     }
   }

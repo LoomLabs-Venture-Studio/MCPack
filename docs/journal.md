@@ -396,7 +396,7 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 
 | Case | Text |
 |---|---|
-| Journal missing | `MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.` |
+| Journal missing | `MCPack: config.journal.dir is required when a rulebook or a risk engine is configured, in watch and enforce mode: quotas, holds and evidence are kept on disk.` |
 | Not absolute | `MCPack: config.journal.dir must be an absolute path, but it is "…".` |
 | Ownership or mode | `MCPack: the journal directory must belong to this user with mode 0700, but it has mode 0755.` |
 | Network or virtual filesystem | `MCPack: the journal directory is on a network or virtual filesystem (9p), where locks and flushes aren't reliable. Use a local disk (for example ext4, xfs or APFS).` |
