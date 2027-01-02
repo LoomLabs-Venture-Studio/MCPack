@@ -68,23 +68,23 @@ export type ManifestHook = (typeof MANIFEST_HOOKS)[number];
 const PROFILES = ['minimal', 'facts', 'raw'] as const;
 
 /**
- * The refusal of an inline rulebook in enforce mode outside tests (§11.1; board Q3 (b)).
+ * The refusal of an inline rulebook outside tests, in watch and enforce mode (§11.1; board Q3 (b)).
  *
  * @since v2.0 (Phase 19)
  */
 export const UNSEALED_RULEBOOK =
-  'MCPack: config.rulebook is inline, but enforce mode needs a sealed rulebook: put it in the manifest and set ' +
+  'MCPack: config.rulebook is inline, but a gate needs a sealed rulebook, in watch and enforce mode: put it in the manifest and set ' +
   'config.manifest = { file, hash }. Run: mcpack manifest hash <file>.';
 
 /**
- * The refusal of a risk engine in enforce mode, outside tests, without a
- * manifest: its version and the policy hash it decides under are sealed
+ * The refusal of a risk engine outside tests, in watch and enforce mode,
+ * without a manifest: its version and the policy hash it decides under are sealed
  * there (§5.3).
  *
  * @since v2.0 (Phase 19)
  */
 export const UNSEALED_RISK_ENGINE =
-  'MCPack: config.riskEngine is set, but enforce mode needs a sealed manifest: name the engine\'s version in ' +
+  'MCPack: config.riskEngine is set, but a gate needs a sealed manifest, in watch and enforce mode: name the engine\'s version in ' +
   'hooks.riskEngine (with "rulebook": null when there is no rulebook) and set config.manifest = { file, hash }. ' +
   'Run: mcpack manifest hash <file>.';
 

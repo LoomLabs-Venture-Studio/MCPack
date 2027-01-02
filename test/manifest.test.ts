@@ -448,7 +448,7 @@ describe('manifest: sealing in enforce mode (SL-1)', () => {
   it('SL-1: an inline rulebook is refused outside tests, and accepted with the test store', () => {
     expect(() => assembleEnforcing({ roles: ROLES, keys, rulebook: RULEBOOK }, input(productionStore()))).toThrow(new Error(UNSEALED_RULEBOOK));
     expect(UNSEALED_RULEBOOK).toBe(
-      'MCPack: config.rulebook is inline, but enforce mode needs a sealed rulebook: put it in the manifest and set ' +
+      'MCPack: config.rulebook is inline, but a gate needs a sealed rulebook, in watch and enforce mode: put it in the manifest and set ' +
         'config.manifest = { file, hash }. Run: mcpack manifest hash <file>.',
     );
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
