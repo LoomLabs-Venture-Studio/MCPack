@@ -930,6 +930,8 @@ perl -V
 python3 -c 'import sys; print(sys.path)'
 ```
 
+On Debian, make a declared Python program's virtual environment with `python3 -m venv --copies`, and list in `code` the environment, `/usr/lib/python3.11` and `/etc/python3.11` (your version). Without these the `owner` check fails, saying a link in the code tree "leads outside it".
+
 A Python-aware form that finds the interpreter and its packages itself isn't built; a declared Python program runs in enforce mode as `declared`.
 
 ## A remote tool server
@@ -1291,6 +1293,8 @@ It needs a root-owned Node and a layout outside Homebrew's prefix (Homebrew's be
 **Native Windows** isn't supported; the journal is POSIX only. Run the server inside WSL, where enforce mode is **experimental, not verified on a real machine**.
 
 ### A service manager
+
+Give the service a pause between restarts (`RestartSec=`): a start that fails and is restarted at once holds the journal's write lock for most of the time, and the copies that serve refuse calls.
 
 An HTTP gate starts the same launcher from a root-owned unit file that sets the gate's user. Name the unit in `launcher.serviceFile`, so the check requires it to be root's and not writable by group or others. **Unverified on a real machine** (the CI job tries a transient system service as a spike):
 

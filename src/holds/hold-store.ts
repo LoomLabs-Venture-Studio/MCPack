@@ -438,7 +438,7 @@ export interface CallHoldRecord {
   /**
    * A run refused by a secret limit (a cap-derived plan limit or a rolling
    * cap): the check-back answers the generic refusal instead of the
-   * over-limits hint, so no answer to the agent depends on a cap (D-18-41).
+   * over-limits hint, so no text the agent reads depends on a cap (D-18-41).
    */
   readonly genericAnswer?: true;
   readonly finishedAt?: number;

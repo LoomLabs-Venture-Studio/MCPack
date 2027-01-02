@@ -11,7 +11,7 @@
  *   in neither, or a measured tool whose cap has no measure, is always
  *   plan-held. Missing limits take the cap's value, never shown on the wire
  *   (RT-08).
- * - Caps stay secret (D-18-41): a call over a limit the agent didn't request
+ * - No answer names a cap (D-18-41): a call over a limit the agent didn't request
  *   gets a check marked `generic`, so stage 6 answers the generic refusal, not
  *   the over-limits hint; a plan that asks for no expiry gets the fixed public
  *   {@link DEFAULT_PLAN_EXPIRES_SECONDS}, judged against the role's maximum
@@ -97,7 +97,7 @@ export const PLAN_HANDLE_PREFIX = 'pln_';
 export const HOLD_ID_PREFIX = 'hold_';
 /**
  * The expiry of a plan that asks for none: fixed and public, the same for
- * every role, so the reply's `expires_at` reveals no cap (D-18-41). Also the
+ * every role, so the reply's `expires_at` says nothing about a cap (D-18-41). Also the
  * maximum when no cap table gives one.
  */
 export const DEFAULT_PLAN_EXPIRES_SECONDS = 3600;
