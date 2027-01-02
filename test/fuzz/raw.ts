@@ -9,6 +9,7 @@ import { setImmediate as turn } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { Server } from '@modelcontextprotocol/server';
 import type { Principal } from '../../src/contracts.js';
+import { createAnswers } from '../../src/transport/answers.js';
 import { principalFromAuthInfo } from '../../src/transport/auth-info.js';
 import { createHttpEdge, createHttpServer } from '../../src/transport/http-edge.js';
 import { idEchoSteps } from '../../src/transport/id-echo.js';
@@ -19,7 +20,7 @@ import { EMPTY_ANSWER, FORBIDDEN_ANSWER, HOOK_MARK, SIGNED_TEXTS, TOO_LARGE_ANSW
 import { cuts, messageBytes, mutate, split } from './generate.js';
 import type { Random } from './generate.js';
 import { check, exactly, judge } from './model.js';
-import { answersIn, exchange } from './wire.js';
+import { allLeft, answersIn, exchange } from './wire.js';
 import type { Answer as WireAnswer } from './wire.js';
 
 /** The size limit of every edge here: past the first buffer's 16 KiB, so the buffers grow. */
@@ -311,7 +312,9 @@ function checkAnswers(answers: readonly string[], refusals: readonly RegExp[], l
 // ─── HTTP ──────────────────────────────────────────────────────────────────────
 
 async function startHttp() {
+  const answers = createAnswers();
   const edge = await createHttpEdge({
+    answers,
     factory: () => {
       seen.built += 1;
       const server = new Server({ name: 'fuzz', version: '1.0.0' }, { capabilities: { tools: {} } });
@@ -340,7 +343,7 @@ async function startHttp() {
   });
   const server = createHttpServer(edge).listen(0, '127.0.0.1');
   await once(server, 'listening');
-  return { edge, server, place: { host: '127.0.0.1', port: (server.address() as AddressInfo).port } };
+  return { answers, edge, server, place: { host: '127.0.0.1', port: (server.address() as AddressInfo).port } };
 }
 let http: Awaited<ReturnType<typeof startHttp>>;
 
@@ -577,6 +580,7 @@ export const raw = {
     else if (c.via === 'http') await runHttp(c);
     else if (c.via === 'fetch') await runFetch(c);
     else await runHead(c);
+    if (c.via === 'http' || c.via === 'head') await allLeft(http.answers);
     check(idEchoSteps() <= 3 * (LIMIT + 64), 'finding the id takes steps in proportion to the message', idEchoSteps());
   },
   close: async (): Promise<void> => {

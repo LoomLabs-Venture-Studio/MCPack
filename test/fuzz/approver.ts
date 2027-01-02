@@ -18,6 +18,7 @@ import { startApproverListener } from '../../src/approver/listener.js';
 import { createBuildBackend } from '../../src/backend.js';
 import type { BuildToolDefinition } from '../../src/backend.js';
 import type { Principal } from '../../src/contracts.js';
+import { createAnswers } from '../../src/transport/answers.js';
 import { startAssembled } from '../../src/serve.js';
 import type { Assembled } from '../../src/serve.js';
 import { createGateClock } from '../../src/state/memory-store.js';
@@ -30,7 +31,7 @@ import { cuts, mutate, render, twist } from './generate.js';
 import type { Json, Random } from './generate.js';
 import { check } from './model.js';
 import { HOSTS, ORIGINS, TYPES } from './raw.js';
-import { answersIn, exchange } from './wire.js';
+import { allLeft, answersIn, exchange } from './wire.js';
 import type { Answer } from './wire.js';
 
 const TOKEN = 'canary-token-9c2e';
@@ -316,6 +317,8 @@ async function meet(): Promise<void> {
 
 let places: Promise<Readonly<Record<'socket' | 'tcp', NetConnectOpts>>> | undefined;
 let stop: () => Promise<void> = async () => undefined;
+/** Where both listeners enter their requests. */
+const entered = createAnswers();
 /** One listener of each kind for the whole campaign, each asking the deployment of the case that runs. */
 async function listen(): NonNullable<typeof places> {
   const dir = mkdtempSync(join(tmpdir(), 'mcpack-fz-'));
@@ -327,7 +330,7 @@ async function listen(): NonNullable<typeof places> {
     },
   });
   const authenticate = (authorization: string | undefined): Promise<Principal> => world.assembled.runtime.authenticate('approver', authorization);
-  const start = (options: object) => startApproverListener({ queue, authenticate, options: { maxBodyBytes: LIMIT, ...options } });
+  const start = (options: object) => startApproverListener({ queue, authenticate, answers: entered, options: { maxBodyBytes: LIMIT, ...options } });
   const [socket, tcp] = [await start({ socketPath: join(dir, 'a.sock') }), await start({ tcp: {} })];
   stop = async () => void (await Promise.all([socket.close(), tcp.close()]));
   return { socket: { path: (socket.address as { socketPath: string }).socketPath }, tcp: tcp.address as { host: string; port: number } };
@@ -378,6 +381,16 @@ function fits(answer: Answer, { status, body }: Outcome): boolean {
   if (body === undefined || answer.body === '') return body === undefined && answer.body === '';
   const value = JSON.parse(answer.body) as unknown;
   return typeof body === 'function' ? (body as (value: unknown) => boolean)(value) : isDeepStrictEqual(value, body);
+}
+
+/**
+ * Two requests in one piece, without a token: the refusal of the first ends the connection while the second, already
+ * taken, waits for its turn. Every request above has a connection of its own, which leaves none waiting.
+ */
+async function pipelined(via: 'socket' | 'tcp'): Promise<void> {
+  const one = 'GET /v0/holds HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n';
+  const { answers } = answersIn((await exchange((await (places ??= listen()))[via], Buffer.from(one + one), [])).received);
+  check(answers.length === 1 && answers[0]!.status === 401, 'nothing is answered after a refusal that ends the connection', answers);
 }
 
 /** The `approval` and `dead_letter` records written since the last look. None may hold a token or an argument. */
@@ -506,6 +519,8 @@ async function runCase(c: ApproverCase): Promise<void> {
   }
   const more = await written();
   check(more.length === 0, 'every decision and action is recorded once, refused ones too', more);
+  await pipelined(c.via);
+  await allLeft(entered);
   await world.assembled.handle.destroy();
 }
 

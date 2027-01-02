@@ -35,6 +35,8 @@ const ALLOWED = /(every answer|a page) is one the rules allow/;
 const MODEL_OR_CALLER = new RegExp(`${MODEL.source}|runs for its own caller`);
 /** The connection is let go of while the client still sends. */
 const RESET = /taken, not reset/;
+/** Something is still held for a connection that has closed. */
+const KEPT = /nothing is kept for a connection that is gone/;
 /** The same for the whole gate: on the answer to a call or a plan, or on the run of an approved call. */
 const JUDGED = /every answer is one the rules allow|an approved call runs once/;
 /** A reply of the remote server is taken for more than it is worth, or holds a secret. */
@@ -65,6 +67,7 @@ const FAULTS: readonly Fault[] = [
   { name: 'closing: a 413 in mid-read lets go of the connection', file: 'transport/http-edge', from: 'lingerOnClose(req.socket);\n  writeAnswer(res, TOO_LARGE);', to: 'writeAnswer(res, TOO_LARGE);', found: RESET },
   { name: 'text: a second low surrogate passes', file: 'transport/raw-scan', from: 'unit <= 0xdbff && bytes', to: 'bytes', found: MODEL },
   { name: 'host: a second Host line is served', file: 'transport/http-edge', from: '(req.headersDistinct?.host?.length ?? 0) > 1', to: '(req.headersDistinct?.host?.length ?? 0) > 2', found: MODEL },
+  { name: 'kept: an answer that never gets its turn stays entered', file: 'transport/http-edge', from: 'closeWithConnection(req, res);', to: '', found: KEPT },
   { name: 'origin: the fetch face does not look', file: 'transport/http-edge', from: "origin: request.headers.get('origin'),", to: 'origin: undefined,', found: MODEL },
   { name: "tenant: another tenant's hold is shown", file: 'approvals/rule-ar', from: 'actor.tenant !== input.tenant)', to: 'false)', found: ALLOWED },
   { name: "self: a caller's own approval counts", file: 'approvals/rule-ar', from: "self: input.decision === 'approve',", to: 'self: false,', found: ALLOWED },
@@ -81,6 +84,7 @@ const FAULTS: readonly Fault[] = [
   { name: 'cookie: a token in a cookie signs in', file: 'approver/listener', from: 'await authenticate(req.headers.authorization)', to: "await authenticate(req.headers.authorization ?? req.headers.cookie?.replace(/^token=/, 'Bearer '))", found: ALLOWED },
   { name: 'browser: an Origin passes on the socket', file: 'approver/listener', from: '} else if (req.headers.origin !== undefined) {', to: '} else if (false) {', found: ALLOWED },
   { name: 'host: a second Host line is served by the approver API', file: 'approver/listener', from: '(req.headersDistinct.host?.length ?? 0) > 1', to: '(req.headersDistinct.host?.length ?? 0) > 2', found: ALLOWED },
+  { name: 'kept: an approver request behind a refusal stays entered', file: 'approver/listener', from: 'closeWithConnection(req, res);', to: '', found: KEPT },
   { name: 'cap: one call past a rolling cap runs', file: 'pipeline/rolling', from: 'sum.calls + 1 > cap.calls', to: 'sum.calls > cap.calls', found: JUDGED },
   { name: 'cap: a use stops counting before its window ends', file: 'pipeline/rolling', from: 'start + bucketWidth(windowSeconds) > now', to: 'start > now', found: JUDGED },
   { name: 'threshold: what a target had before is not counted', file: 'engine/rule-engine', from: 'measure + used > threshold', to: 'measure > threshold', found: JUDGED },
