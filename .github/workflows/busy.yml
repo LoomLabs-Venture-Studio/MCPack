@@ -12,8 +12,10 @@ name: Busy server
 # the rate the runner carries, then it runs at that rate with bursts at twice it.
 #
 # This repository's logs are public. A fault prints its name, a count and
-# decision IDs, and nothing that says how to repeat it: nothing is uploaded, and
-# `--details` stays off here. Uses no secrets.
+# decision IDs, and nothing that says how to repeat it: `--details` stays off
+# here. A failed run uploads what it left (the journal and the evidence, each
+# copy's errors, the tool server's list, what the callers were told), which is
+# the proof. Uses no secrets; the keys a run makes for itself stay behind.
 
 on:
   pull_request:
@@ -73,6 +75,19 @@ jobs:
       - name: 'Self-test: a clean run passes, and every planted fault is found'
         run: npm run busy:self-test
 
+      - name: What the failed runs left
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: busy-self-test
+          path: |
+            /tmp/mcpack-busy-*
+            !/tmp/mcpack-busy-*/*.pem
+            !/tmp/mcpack-busy-*/keys.json
+            !/tmp/mcpack-busy-*/token
+            !/tmp/mcpack-busy-*/server-token
+          retention-days: 14
+
   long:
     name: busy (${{ inputs.transport }}, ${{ inputs.minutes }} min)
     if: github.event_name == 'workflow_dispatch'
@@ -99,3 +114,16 @@ jobs:
           MOST: ${{ inputs.most }}
           TRANSPORT: ${{ inputs.transport }}
         run: npm run busy -- --transport "$TRANSPORT" --minutes "$MINUTES" --hold "$HOLD" ${RATE:+--rate "$RATE"} ${MOST:+--most "$MOST"}
+
+      - name: What the failed runs left
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: busy-${{ inputs.transport }}
+          path: |
+            /tmp/mcpack-busy-*
+            !/tmp/mcpack-busy-*/*.pem
+            !/tmp/mcpack-busy-*/keys.json
+            !/tmp/mcpack-busy-*/token
+            !/tmp/mcpack-busy-*/server-token
+          retention-days: 14
